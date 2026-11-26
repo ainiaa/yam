@@ -14,10 +14,12 @@ mod background_events;
 mod background_relay;
 mod background_wire;
 mod claude_context;
+mod cli_conversation;
 mod claude_resume;
 mod cli;
 mod codex_context;
 mod codex_conversation;
+mod codex_quota;
 #[cfg(any(target_os = "macos", test))]
 mod codex_outcome;
 mod codex_routing;
@@ -246,7 +248,7 @@ fn agent_command(executable: &Path, launch: &AgentLaunch) -> Result<CommandBuild
     }
     if !matches!(
         launch.adapter.as_str(),
-        "codex" | "claude" | "gemini" | "opencode"
+        "codex" | "claude" | "gemini" | "opencode" | "dsh"
     ) || !matches!(launch.mode.as_str(), "task" | "interactive")
     {
         return Err("Unknown agent or launch mode".into());
@@ -268,7 +270,12 @@ fn agent_command(executable: &Path, launch: &AgentLaunch) -> Result<CommandBuild
     if prompt.is_some_and(|prompt| prompt.contains('\0') || prompt.len() > 1024 * 1024) {
         return Err("Invalid agent prompt".into());
     }
-    let extra_args = parse_agent_args(&launch.extra_args)?;
+    let mut extra_args = parse_agent_args(&launch.extra_args)?;
+    if cli_conversation::enabled(launch) {
+        if prompt.is_some() { return Err("Write the initial prompt in the Conversation view".into()); }
+        extra_args.retain(|arg| arg != "--yam-chat");
+        cli_conversation::validate_args(&launch.adapter, &extra_args)?;
+    }
     let explicit_model = extra_args.iter().enumerate().any(|(index, arg)| {
         let name = arg.split('=').next().unwrap_or_default();
         if matches!(name, "--model" | "-m") || (arg.starts_with("-m") && !arg.starts_with("--")) {
@@ -300,26 +307,34 @@ fn agent_command(executable: &Path, launch: &AgentLaunch) -> Result<CommandBuild
         let directory = executable
             .parent()
             .ok_or_else(|| "Invalid CLI wrapper path".to_string())?;
-        let script = directory.join(if launch.adapter == "codex" {
-            "node_modules/@openai/codex/bin/codex.js"
-        } else if launch.adapter == "claude" {
-            "node_modules/@anthropic-ai/claude-code/cli.js"
-        } else if launch.adapter == "gemini" {
-            "node_modules/@google/gemini-cli/bundle/gemini.js"
+        let opencode_v2 = directory.join("node_modules/@opencode/cli/bin/opencode.exe");
+        if launch.adapter == "opencode" {
+            if !opencode_v2.is_file() {
+                return Err("OpenCode v2 is required. Install it and check again.".into());
+            }
+            builder = CommandBuilder::new(opencode_v2);
         } else {
-            "node_modules/opencode-ai/bin/opencode"
-        });
-        if !script.is_file() {
-            return Err("This batch wrapper cannot be launched safely. Select a native CLI executable or use Custom command.".into());
+            let script = directory.join(if launch.adapter == "codex" {
+                "node_modules/@openai/codex/bin/codex.js"
+            } else if launch.adapter == "claude" {
+                "node_modules/@anthropic-ai/claude-code/cli.js"
+            } else if launch.adapter == "gemini" {
+                "node_modules/@google/gemini-cli/bundle/gemini.js"
+            } else {
+                "node_modules/@deepseek-ai/dsh/lib/bin.js"
+            });
+            if !script.is_file() {
+                return Err("This batch wrapper cannot be launched safely. Select a native CLI executable or use Custom command.".into());
+            }
+            let node = if directory.join("node.exe").is_file() {
+                directory.join("node.exe")
+            } else {
+                find_executable("node")
+                    .ok_or_else(|| "Node.js is required for this npm-installed agent".to_string())?
+            };
+            builder = CommandBuilder::new(node);
+            builder.arg(script);
         }
-        let node = if directory.join("node.exe").is_file() {
-            directory.join("node.exe")
-        } else {
-            find_executable("node")
-                .ok_or_else(|| "Node.js is required for this npm-installed agent".to_string())?
-        };
-        builder = CommandBuilder::new(node);
-        builder.arg(script);
     }
     builder.env("PATH", agent_path());
     if let Some(provider) = &launch.provider {
@@ -349,6 +364,8 @@ fn agent_command(executable: &Path, launch: &AgentLaunch) -> Result<CommandBuild
             builder.args(["--print", "--output-format", "stream-json", "--verbose"]);
         } else if launch.adapter == "gemini" {
             builder.args(["--output-format", "stream-json"]);
+        } else if launch.adapter == "dsh" {
+            builder.args(["--profile", "headless", "--json"]);
         } else {
             builder.args(["run", "--format", "json"]);
         }
@@ -404,10 +421,8 @@ fn resume_record_source(record: SessionRecord) -> Result<(String, AgentLaunch, S
         .launch
         .ok_or("This history has no supported Agent conversation")?;
     if record.summary.command.is_some()
-        || !matches!(
-            launch.adapter.as_str(),
-            "codex" | "claude" | "gemini" | "pi" | "omp"
-        )
+        || !(matches!(launch.adapter.as_str(), "codex" | "claude" | "gemini" | "pi" | "omp")
+            || launch.adapter == "opencode" && cli_conversation::enabled(&launch))
         || launch.mode != "interactive"
     {
         return Err(
@@ -427,7 +442,7 @@ fn resume_record_source(record: SessionRecord) -> Result<(String, AgentLaunch, S
     let id = record
         .agent
         .agent_session_id
-        .filter(|id| valid_resume_id(id))
+        .filter(|id| if launch.adapter == "opencode" { cli_conversation::valid_opencode_id(id) } else { valid_resume_id(id) })
         .ok_or("No trusted native conversation ID is available")?;
     if record.agent.generation.is_empty() {
         return Err("Conversation identity was not established by a YAM launch".into());
@@ -2001,6 +2016,12 @@ fn create_session_arguments(
     .map_err(|_| "command_reporting_invalid_combination")?;
     let mut arguments =
         serde_json::json!({"cwd":cwd,"command":command,"launch":launch,"resume_from":resume_from});
+    // Older owners reject unknown fields before launch. A trusted project or resume can also select OpenCode.
+    if launch.as_ref().is_some_and(|launch| launch.adapter == "opencode")
+        || resume_from.is_some() || project_config.is_some()
+    {
+        arguments["opencode_v2_required"] = serde_json::json!(true);
+    }
     if launch
         .as_ref()
         .is_some_and(|launch| launch.provider.is_some() || !launch.env_refs.is_empty())
@@ -2227,8 +2248,9 @@ fn agent_adapters() -> Vec<AgentAdapter> {
         ("codex", "OpenAI Codex", Some("codex")),
         ("claude", "Claude Code", Some("claude")),
         ("gemini", "Gemini CLI", Some("gemini")),
-        ("opencode", "OpenCode", Some("opencode")),
-        ("pi", "Pi 自动路由", Some("pi")),
+        ("opencode", "OpenCode v2", Some("opencode")),
+        ("dsh", "DeepSeek Harness (dsh)", Some("dsh")),
+        ("pi", "Pi", Some("pi")),
         ("omp", "OMP", Some("omp")),
     ]
     .into_iter()
@@ -3314,8 +3336,8 @@ fn health_check() -> HealthReport {
 }
 
 #[tauri::command]
-fn list_adapters() -> Vec<AgentAdapter> {
-    agent_adapters()
+async fn list_adapters() -> Result<Vec<AgentAdapter>, String> {
+    tauri::async_runtime::spawn_blocking(agent_adapters).await.map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -3342,7 +3364,7 @@ fn claim_resume_source(
         .agent
         .agent_session_id
         .as_deref()
-        .filter(|id| valid_resume_id(id))
+        .filter(|id| if record.summary.launch.as_ref().is_some_and(|launch| launch.adapter == "opencode" && cli_conversation::enabled(launch)) { cli_conversation::valid_opencode_id(id) } else { valid_resume_id(id) })
         .ok_or("No trusted native conversation ID is available")?
         .to_owned();
     if !held.insert(id.clone()) {
@@ -3417,7 +3439,41 @@ fn preview_archive_deletion<R: tauri::Runtime>(
         args["validate_only"] = serde_json::json!(true);
     }
     proxy!(manager, "preview_archive_deletion", args);
-    let history = manager.history(&app)?;
+    preview_owned_history_deletion(&app, &manager, &session_ids, validate_only, false)
+}
+#[tauri::command]
+fn preview_project_deletion<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    manager: State<'_, SessionManager>,
+    session_ids: Vec<String>,
+    validate_only: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let validate_only = validate_only.unwrap_or(false);
+    let client = manager
+        .background_client
+        .lock()
+        .map_err(|_| "Background client lock poisoned")?
+        .clone();
+    if let Some(client) = client {
+        let status = client.call("background_status", serde_json::json!({}))?;
+        if status["project_history_deletion_v1"] != true {
+            return Ok(serde_json::json!({"supported": false}));
+        }
+        return client.call(
+            "preview_project_deletion",
+            serde_json::json!({"session_ids":session_ids,"validate_only":validate_only}),
+        );
+    }
+    preview_owned_history_deletion(&app, &manager, &session_ids, validate_only, true)
+}
+fn preview_owned_history_deletion<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &SessionManager,
+    session_ids: &[String],
+    validate_only: bool,
+    project: bool,
+) -> Result<serde_json::Value, String> {
+    let history = manager.history(app)?;
     let active = manager
         .sessions
         .lock()
@@ -3432,7 +3488,11 @@ fn preview_archive_deletion<R: tauri::Runtime>(
         .resume_claims
         .lock()
         .map_err(|_| "Resume claim lock poisoned")?;
-    history.preview_archive_deletion(&session_ids, &claims, &active, validate_only)
+    if project {
+        history.preview_project_deletion(session_ids, &claims, &active, validate_only)
+    } else {
+        history.preview_archive_deletion(session_ids, &claims, &active, validate_only)
+    }
 }
 #[tauri::command]
 fn cancel_archive_deletion_preview<R: tauri::Runtime>(
@@ -3601,6 +3661,7 @@ fn cleanup_worktree(
 async fn get_git_context(
     manager: State<'_, SessionManager>,
     path: String,
+    include_worktrees: Option<bool>,
 ) -> Result<git_context::GitContext, String> {
     let client = manager
         .background_client
@@ -3608,13 +3669,16 @@ async fn get_git_context(
         .map_err(|_| "git_query_failed")?
         .clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let include = include_worktrees == Some(true);
         if let Some(client) = client {
-            serde_json::from_value(
-                client.call("get_git_context", serde_json::json!({"path":path}))?,
-            )
-            .map_err(|_| "git_query_failed".into())
+            let mut args = serde_json::json!({"path":path});
+            if include {
+                args["include_worktrees"] = true.into();
+            }
+            serde_json::from_value(client.call("get_git_context", args)?)
+                .map_err(|_| "git_query_failed".into())
         } else {
-            git_context::query(Path::new(&path))
+            git_context::query_with_worktrees(Path::new(&path), include)
         }
     })
     .await
@@ -3775,13 +3839,10 @@ fn create_session(
     if directory_reporting == Some(true) {
         arguments["directory_reporting"] = serde_json::json!(true);
     }
-    if command_reporting == Some(true) {
-        let client = manager
-            .background_client
-            .lock()
-            .map_err(|_| "Background client lock poisoned")?
-            .clone();
-        if let Some(client) = client {
+    let client = manager.background_client.lock()
+        .map_err(|_| "Background client lock poisoned")?.clone();
+    if let Some(client) = client {
+        if command_reporting == Some(true) {
             return match desktop_windows::ssh_create(&client, arguments, ssh.is_some()) {
                 background::CallOutcome::Completed(Ok(value)) => serde_json::from_value(value)
                     .map_err(|_| "terminal_start_outcome_unknown".into()),
@@ -3790,8 +3851,16 @@ fn create_session(
                 background::CallOutcome::Unknown(_) => Err("terminal_start_outcome_unknown".into()),
             };
         }
+        let requires_v2 = arguments.get("opencode_v2_required").is_some();
+        let result = client.call("create_session", arguments).map_err(|error| {
+            if requires_v2 && error == "Invalid background command arguments" {
+                "Update the YAM background after running tasks finish to continue.".into()
+            } else {
+                error
+            }
+        })?;
+        return serde_json::from_value(result).map_err(|_| "Invalid background command result".into());
     }
-    proxy!(manager, "create_session", arguments);
     let private_root = app
         .path()
         .app_data_dir()
@@ -4424,10 +4493,12 @@ fn create_session_with_effects<R: tauri::Runtime>(
     if command.is_some() && launch.is_some() {
         return Err("Choose either an agent or a custom command".into());
     }
+    let native_chat = launch.as_ref().is_some_and(cli_conversation::enabled);
+    let acp_chat = native_chat && launch.as_ref().is_some_and(|launch| launch.adapter != "claude");
     let gemini_identity = launch
         .as_ref()
         .filter(|launch| {
-            launch.adapter == "gemini" && launch.mode == "interactive" && resume_id.is_none()
+            launch.adapter == "gemini" && launch.mode == "interactive" && resume_id.is_none() && !acp_chat
         })
         .map(|_| gemini_resume::new_id())
         .transpose()?;
@@ -4441,11 +4512,19 @@ fn create_session_with_effects<R: tauri::Runtime>(
                 .unwrap_or_else(gemini_resume::new_id)
         })
         .transpose()?;
+    let claude_conversation_id = launch.as_ref().filter(|launch| native_chat && launch.adapter == "claude")
+        .map(|_| resume_id.clone().map(Ok).unwrap_or_else(gemini_resume::new_id)).transpose()?;
+    if native_chat && resume_picker {
+        return Err("Select the exact native conversation before opening it in this view".into());
+    }
     let mut launch_executable = None;
     let mut builder = if let Some(builder) = ssh_builder {
         builder
     } else if let Some(launch) = &launch {
         let executable = lookup_executable(&launch.adapter).ok_or_else(|| {
+            if launch.adapter == "opencode" {
+                return "OpenCode v2 is required. Install it and check again.".into();
+            }
             format!(
                 "{} was not found or is not executable on PATH",
                 launch.adapter
@@ -4482,6 +4561,8 @@ fn create_session_with_effects<R: tauri::Runtime>(
                 }
             } else if launch.adapter == "pi" {
                 pi_router::validate_session(&history.root, id, directory)?;
+            } else if acp_chat && launch.adapter == "opencode" {
+                if !cli_conversation::valid_opencode_id(id) { return Err("Invalid OpenCode conversation identity".into()); }
             } else {
                 agent_bridge::validate_resume(
                     &executable,
@@ -4491,7 +4572,7 @@ fn create_session_with_effects<R: tauri::Runtime>(
                     provider_environment.as_ref(),
                 )?;
             }
-            resume_command(&executable, launch, id)?
+            if acp_chat { agent_command(&executable, launch)? } else { resume_command(&executable, launch, id)? }
         } else if resume_picker {
             resume_picker_command(&executable, launch)?
         } else {
@@ -4551,7 +4632,8 @@ fn create_session_with_effects<R: tauri::Runtime>(
         .as_ref()
         .filter(|launch| launch.mode == "interactive")
         .map(|launch| {
-            if codex_routing::route(launch).is_some() {
+            // OpenCode 2 uses ACP for events. Its terminal must not load the old V1 plugin.
+            if codex_routing::route(launch).is_some() || cli_conversation::enabled(launch) || launch.adapter == "opencode" {
                 return agent_bridge::Prepared::lifecycle();
             }
             launch_executable
@@ -4700,6 +4782,10 @@ fn create_session_with_effects<R: tauri::Runtime>(
                             pi_router::control_file(&history.root, &summary.session_id)?,
                         );
                     }
+                    if summary.launch.as_ref().is_some_and(|launch| launch.adapter == "omp") {
+                        builder.env("YAM_OMP_GENERATION", &prepared.generation);
+                        builder.env("YAM_OMP_CONVERSATION_FILE", pi_router::control_file(&history.root, &summary.session_id)?);
+                    }
                     if let Err(reason) = connect_agent(
                         &app,
                         history.clone(),
@@ -4710,8 +4796,12 @@ fn create_session_with_effects<R: tauri::Runtime>(
                         history.unavailable_agent(&summary.session_id, &reason)?;
                         history.agent_shell(&summary.session_id)?;
                     }
+                    if let Some(launch) = summary.launch.as_ref().filter(|_| native_chat) {
+                        let native_id = if acp_chat { resume_id.as_deref() } else { claude_conversation_id.as_deref() };
+                        cli_conversation::wrap(&mut builder, &history.root, &summary.session_id, &launch.adapter, native_id, &prepared.generation)?;
+                    }
                     #[cfg(unix)]
-                    {
+                    if !native_chat {
                         let (shell, assets) = interactive_shell::wrap(
                             &history.root,
                             builder,
@@ -4754,7 +4844,7 @@ fn create_session_with_effects<R: tauri::Runtime>(
         }
         if let Some(native_id) = resume_id
             .as_deref()
-            .filter(|_| !managed_codex)
+            .filter(|_| !managed_codex && !acp_chat)
             .or(gemini_identity.as_deref())
             .or(pi_identity.as_deref())
         {
@@ -5465,7 +5555,34 @@ fn read_agent_receipt<R: tauri::Runtime>(
         args
     });
     let history = manager.history(&app)?;
-    agent_events::read_receipt(&history, &session_id, &receipt, revision, only_current)
+    agent_events::read_receipt(&history, &session_id, &receipt, revision, only_current)?;
+    notify_inbox_update(&app, &manager);
+    Ok(())
+}
+
+fn notify_inbox_update<R: tauri::Runtime>(app: &AppHandle<R>, manager: &SessionManager) {
+    if let Ok(mut relay) = manager.relay.lock() {
+        relay.push("inbox-updated", "{}".into());
+    }
+    let _ = app.emit("inbox-updated", ());
+}
+
+#[tauri::command]
+fn read_all_agent_receipts<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    manager: State<'_, SessionManager>,
+    snapshot: String,
+) -> Result<usize, String> {
+    proxy!(
+        manager,
+        "read_all_agent_receipts",
+        serde_json::json!({"snapshot":snapshot})
+    );
+    let marked = manager.history(&app)?.read_all_agent_receipts(&snapshot)?;
+    if marked > 0 {
+        notify_inbox_update(&app, &manager);
+    }
+    Ok(marked)
 }
 
 #[tauri::command]
@@ -5480,6 +5597,51 @@ fn list_session_summaries<R: tauri::Runtime>(
         serde_json::json!({"request":request})
     );
     manager.history(&app)?.page(request)
+}
+#[derive(Serialize)]
+struct ProjectDeletionSessions {
+    recent: Vec<history::HistoryItem>,
+    archived: Vec<history::HistoryItem>,
+}
+
+#[tauri::command]
+async fn list_project_deletion_sessions<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    path: String,
+) -> Result<ProjectDeletionSessions, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let manager = app.state::<SessionManager>();
+        let client = manager
+            .background_client
+            .lock()
+            .map_err(|_| "Background client lock poisoned")?
+            .clone();
+        let records = if let Some(client) = client {
+            serde_json::from_value(client.call("list_sessions", serde_json::json!({}))?)
+                .map_err(|_| "Invalid session history inventory")?
+        } else {
+            manager.history(&app)?.list()?
+        };
+        let windows = cfg!(windows);
+        let recent = history::deletion_history_items(&records, &path, windows);
+        let key = history::deletion_project_path(&path, windows);
+        let mut archived = Vec::new();
+        let mut request = history::PageRequest {
+            page_size: Some(100),
+            ..Default::default()
+        };
+        loop {
+            let page = list_archived_sessions(app.clone(), app.state(), request.clone())?;
+            archived.extend(page.items.into_iter().filter(|row| {
+                history::deletion_project_path(&row.summary.cwd, windows) == key
+            }));
+            let Some(cursor) = page.next_cursor else { break; };
+            request.cursor = Some(cursor);
+        }
+        Ok(ProjectDeletionSessions { recent, archived })
+    })
+    .await
+    .map_err(|_| "Cannot read session history inventory".to_owned())?
 }
 #[tauri::command]
 fn copy_codex_routing(
@@ -5630,7 +5792,7 @@ fn list_unread_receipts<R: tauri::Runtime>(
     app: AppHandle<R>,
     manager: State<'_, SessionManager>,
     request: history::PageRequest,
-) -> Result<history::HistoryPage<history::InboxItem>, String> {
+) -> Result<history::InboxPage, String> {
     proxy!(
         manager,
         "list_unread_receipts",
@@ -6408,6 +6570,9 @@ pub fn run() {
                     file_preview::choose_project_file_preview,
                     file_preview::cancel_file_preview,
                     codex_conversation::read_codex_conversation,
+                    codex_quota::read_codex_quota,
+                    preview_project_deletion,
+                    list_project_deletion_sessions,
                     codex_conversation::cancel_codex_conversation,
                     native_menu::native_menu_labels,
                     native_menu::native_close_window,
@@ -6433,6 +6598,8 @@ pub fn run() {
                     codex_routing_catalog,
                     pi_packages,
                     pi_cli_version,
+                    desktop_windows::managed_conversation_control,
+                    read_all_agent_receipts,
                 ],
                 |invoke| invoke.resolver.reject("webview_command_forbidden"),
             )
@@ -7497,7 +7664,7 @@ mod tests {
     #[test]
     fn built_in_adapters_include_shell_and_agent_entries() {
         let adapters = agent_adapters();
-        assert_eq!(adapters.len(), 7);
+        assert_eq!(adapters.len(), 8);
         assert_eq!(adapters[0].id, "shell");
         assert!(adapters[0].available);
         assert!(adapters.iter().any(|adapter| adapter.id == "codex"));
@@ -7505,6 +7672,7 @@ mod tests {
         assert!(adapters.iter().any(|adapter| adapter.id == "gemini"));
         assert!(adapters.iter().any(|adapter| adapter.id == "pi"));
         assert!(adapters.iter().any(|adapter| adapter.id == "omp"));
+        assert!(adapters.iter().any(|adapter| adapter.id == "dsh"));
     }
 
     #[test]
@@ -8535,6 +8703,48 @@ mod tests {
                 "literal $(ignored) 中文"
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opencode_discovery_requires_v2_in_any_path_position() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("yam-cli-discovery-{}", next_session_id()));
+        std::fs::create_dir(&root).unwrap();
+        let v1 = root.join("opencode");
+        let other = root.join("later");
+        std::fs::create_dir(&other).unwrap();
+        let v2 = other.join("opencode");
+        let alias = root.join("opencode2");
+        for (file, version) in [(&v1, "1.19.6"), (&v2, "2.3.2"), (&alias, "not a version")] {
+            std::fs::write(file, format!("#!/bin/sh\nprintf '%s\\n' '{version}'\n")).unwrap();
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let path = std::env::join_paths([&root, &other]).unwrap();
+        let lookup = |name: &str| super::agent_cli::find(name, &path, None);
+        assert_eq!(lookup("opencode"), Some(v2.clone()));
+        std::fs::remove_file(v2).unwrap();
+        assert_eq!(lookup("opencode"), None);
+        std::fs::write(&alias, "#!/bin/sh\nprintf 'opencode v2.0.0\\n'\n").unwrap();
+        assert_eq!(lookup("opencode"), Some(alias));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn opencode_v2_requirement_fences_launches_through_an_old_owner() {
+        let launch = Some(serde_json::from_value(serde_json::json!({
+            "adapter":"opencode", "mode":"interactive", "extra_args":""
+        })).unwrap());
+        let args = |launch: &Option<super::AgentLaunch>, resume: &Option<String>| {
+            super::create_session_arguments(&None, &None, launch, resume, &None, &None,
+                &None, &None, &None, &None, &None, &None).unwrap()
+        };
+        for request in [args(&launch, &None), args(&None, &Some("s-old".into()))] {
+            assert_eq!(request["opencode_v2_required"], true);
+            assert!(super::background::validate_command("create_session", &request).is_ok());
+        }
+        assert!(args(&None, &None).get("opencode_v2_required").is_none());
+        assert!(super::background::validate_command("create_session", &serde_json::json!({"opencode_v2_required":false})).is_err());
     }
 
     #[test]

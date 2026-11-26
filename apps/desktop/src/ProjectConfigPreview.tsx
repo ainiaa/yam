@@ -6,7 +6,10 @@ type Props={preview:ProjectPreview|null;busy:boolean;error:string|null;template:
 // Author: Jeff.Liu. Approval never starts a task.
 export function ProjectConfigPreview({preview,busy,error,template,onTemplate,onPreview,onTrust,onCancel}:Props) {
  return <section className="project-config-preview" aria-label={t("Project launch configuration")}>
-  <div className="dialog-actions"><button type="button" disabled={busy} onClick={onPreview}>{t("Preview yam.json")}</button><button type="button" disabled={busy} onClick={onCancel}>{t("Cancel preview")}</button></div>
+  <div className="project-config-preview-actions">
+   <button type="button" disabled={busy} onClick={onPreview}>{t("Preview yam.json")}</button>
+   {(preview||error)&&<button type="button" disabled={busy} onClick={onCancel}>{t("Cancel preview")}</button>}
+  </div>
   {busy&&<p role="status">{t("Checking project configuration…")}</p>}
   {error&&<p role="alert">{t(error)}</p>}
   {preview&&<><p>{preview.root}</p><p>{preview.config?preview.trusted?t("Trusted exact configuration. Start session is a separate action."):t("Untrusted configuration. Review before allowing it to affect a launch."):t("No yam.json. Application defaults remain available.")}</p>

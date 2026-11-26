@@ -281,6 +281,58 @@ test('desktop terminal dispatches through the selected route and reopens the sam
  assert.deepEqual(turns.map(event=>event.params.input[0].text),['Implement fixture','Follow-up','After reopening']);
 });
 
+test('desktop composer exposes the selected route and interrupts its own native Codex turn',async t=>{
+ const {config,desktop,events}=await fixture(t);
+ config.connections={native:{native:true,billing:'subscription'}};
+ config.classifiers=['native/fast'];
+ config.executionGroups=[{small:'native/fast',medium:'native/fast',strong:'native/fast'}];
+ config.model='native/fast';config.effort='high';
+ const requestId='11111111-1111-4111-8111-111111111112',text='请检查 Codex\n    保留多行';
+ const notifications=[],owner=createTcpServer(socket=>{
+  let wire='';socket.setEncoding('utf8').on('data',chunk=>wire+=chunk).on('end',()=>{
+   notifications.push(JSON.parse(wire).event);socket.end('{"accepted":true}');
+  });
+ });
+ owner.listen(0,'127.0.0.1');await once(owner,'listening');t.after(()=>new Promise(resolve=>owner.close(resolve)));
+ const result=await desktop(['/exit'],'interrupt',async(controlFile,generation)=>{
+  let descriptor;
+  for(let attempt=0;attempt<200;attempt++){
+   descriptor=await readFile(controlFile,'utf8').then(JSON.parse,error=>{if(error.code!=='ENOENT')throw error;});
+   if(descriptor?.state.threadId===threadId)break;
+   await delay(20);
+  }
+  assert.equal(descriptor?.state.threadId,threadId);
+  async function call(action,data){
+   const socket=connect({host:'127.0.0.1',port:descriptor.port});socket.setTimeout(2000,()=>socket.destroy(Error('Desktop request timed out')));
+   await once(socket,'connect');socket.end(JSON.stringify({token:descriptor.token,generation,action,data}));
+   socket.setEncoding('utf8');let raw='';for await(const chunk of socket)raw+=chunk;
+   const reply=JSON.parse(raw);assert.equal(reply.ok,true);return reply.conversation;
+  }
+  const data={nativeId:threadId,requestId,text};
+  assert.equal((await call('conversation-send',data)).receipt,'pending');
+  assert.ok(['pending','accepted'].includes((await call('conversation-send',data)).receipt));
+  let turn;
+  for(let attempt=0;attempt<100;attempt++){
+   const state=await call('conversation-state',{nativeId:threadId,requestId});
+   if(state.receipt==='accepted'&&state.turnId){turn=state;break;}
+   await delay(20);
+  }
+  assert.ok(turn,'The App Server did not confirm the original request');
+  assert.deepEqual(turn.execution,{turnId:turn.turnId,model:'native/fast',effort:'high'});
+  assert.deepEqual(turn.messages,[]);
+  assert.equal((await call('conversation-interrupt',{nativeId:threadId,turnId:turn.turnId})).receipt,'accepted');
+  for(let attempt=0;attempt<100;attempt++){
+   if((await call('conversation-state',{nativeId:threadId})).ready&&notifications.some(event=>event.kind==='Interrupt'))return;
+   await delay(20);
+  }
+  assert.fail('The App Server did not confirm the interrupt');
+ },{YAM_AGENT_ADDRESS:'127.0.0.1:'+owner.address().port,YAM_AGENT_TOKEN:'a'.repeat(64)});
+ assert.equal(result.code,0,result.stderr);
+ const turns=(await events()).filter(row=>row.method==='turn/start');
+ assert.deepEqual(turns.map(row=>[row.params.threadId,row.params.input[0].text]),[[threadId,text]]);
+ assert.deepEqual(notifications.filter(event=>event.kind==='Interrupt').map(event=>event.turn_id),[turns[0].turnId]);
+});
+
 test('desktop relay delivers an early pending approval after registering the exact turn with the owner',async t=>{
  const {desktop}=await fixture(t);
  const accepted=[],attempts=[];

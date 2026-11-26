@@ -7,6 +7,7 @@ export const zhModelLabels={
  'Automatic routing':'自动路由',
  'Model not recorded':'模型未记录',
  'Reasoning unconfirmed':'推理尚未确认',
+ 'Local reply':'本地回复',
 };
 
 export function piModelCatalogSource(key){
@@ -14,6 +15,10 @@ export function piModelCatalogSource(key){
 }
 
 export function modelPresentation(key,model,connections,t){
+ if(key==='yam-local/greeting'){
+  const label=t('Local reply');
+  return {source:label,modelId:label,label};
+ }
  const provider=key.split('/',1)[0],id=key.slice(key.indexOf('/')+1),catalog=piModelCatalogSource(key);
  const connection=connections&&Object.prototype.hasOwnProperty.call(connections,provider)?connections[provider]:null;
  const gateway=connection?'gateway' in connection:!connections&&catalog!=='pi';
@@ -34,5 +39,5 @@ export function modelPresentation(key,model,connections,t){
  }else if(!connections){
   supplier=provider==='openai'?'OpenAI':['yam-codex','yam-gateway'].includes(provider)?model?.billing==='api'?t('API'):'':provider;
  }
- return {source,label:[source,supplier,modelId].filter(Boolean).join(' · ')};
+ return {source,modelId,label:[source,supplier,modelId].filter(Boolean).join(' · ')};
 }

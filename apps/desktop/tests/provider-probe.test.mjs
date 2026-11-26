@@ -18,7 +18,7 @@ const provider={id:'custom',model:'gateway/model',base_url:'http://127.0.0.1:342
 const template={id:'11111111-1111-4111-8111-111111111111',name:'Magpie',adapter:'claude',mode:'interactive',extra_args:'',prompt:null,command:null,provider};
 test('T4 existing template can be applied repeatedly with only credential references',()=>{
  const saved=templates.decodeLaunchTemplates(templates.encodeLaunchTemplates([templates.createLaunchTemplate('Magpie',{...template,env:{GATEWAY_API_KEY:'SECRET_VALUE'}},()=>template.id)]))[0];
- let state={},edits={};const bindings={projectLaunchFields:templates.projectLaunchFields,launchSettingsDialog:{current:null},launchDialog:{current:null},setRoutingPolicySelection(){},editLaunch:fields=>{Object.assign(state,fields);Object.assign(edits,fields);}};
+ let state={},edits={};const bindings={projectLaunchFields:templates.projectLaunchFields,launchSettingsDialog:{current:null},launchDialog:{current:null},setRoutingPolicySelection(){},setLaunchPolicySnapshot(){},editLaunch:fields=>{Object.assign(state,fields);Object.assign(edits,fields);}};
  const apply=actual('applyLaunchTemplate',bindings);apply(saved);apply(saved);
  assert.deepEqual(state.provider,provider);assert.deepEqual(edits.provider,provider);assert.equal(state.adapter,'claude');assert.equal(JSON.stringify(saved).includes('SECRET_VALUE'),false);
 });

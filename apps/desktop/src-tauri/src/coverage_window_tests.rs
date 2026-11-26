@@ -1460,11 +1460,16 @@ fn session_preferences_allow_secondary_names_but_reject_global_writes_and_stale_
     );
     assert!(publish(fixture.secondary_epoch(), "yam.sessionName.s-test-1", "\"Named\"").is_ok());
     assert!(publish(fixture.secondary_epoch(), "yam.sessionLaunch.s-test-1", "{\"terminal\":\"yam\"}").is_ok());
+    assert!(publish(fixture.secondary_epoch(), "yam.sessionLaunch.s-test-1", "{\"terminal\":\"yam\",\"view\":\"conversation\"}").is_ok());
+    assert!(publish(fixture.secondary_epoch(), "yam.sessionLaunch.s-test-1", "{\"terminal\":\"yam\",\"view\":\"terminal\"}").is_ok());
+    for value in ["{\"terminal\":\"iterm2\",\"view\":\"conversation\"}", "{\"terminal\":\"terminal\",\"view\":\"terminal\"}", "{\"terminal\":\"yam\",\"view\":\"unknown\"}", "{\"terminal\":\"yam\",\"view\":null}"] {
+        assert!(publish(fixture.secondary_epoch(), "yam.sessionLaunch.s-test-1", value).is_err());
+    }
     for (key,value) in [("yam.sessionTitles","{}"),("yam.sessionName.../bad","null"),("yam.sessionName.s-test-1","\"\""),("yam.sessionLaunch.s-test-1","secret")] {
         assert!(publish(fixture.secondary_epoch(), key, value).is_err());
     }
     assert!(publish(0, "yam.sessionName.s-test-1", "\"Named\"").is_err());
-    assert_eq!(fixture.manager().desktop_windows.lock().unwrap().preference_revision,2);
+    assert_eq!(fixture.manager().desktop_windows.lock().unwrap().preference_revision,4);
 }
 
 #[test]

@@ -546,6 +546,15 @@ impl Table {
             Ok(())
         }
     }
+    fn preference_peer(&self, source: Slot, epoch: u64) -> Result<Option<(Slot, u64)>, String> {
+        self.valid(source, epoch)?;
+        let peer = match source {
+            Slot::Main => Slot::Secondary,
+            Slot::Secondary => Slot::Main,
+        };
+        let target = &self.slots[peer.index()];
+        Ok(target.alive.then_some((peer, target.epoch)))
+    }
     pub(super) fn note_status(&mut self, id: &str, status: &str) {
         if !super::is_terminal(status) {
             return;
@@ -1634,6 +1643,24 @@ pub(super) fn write_session<R: tauri::Runtime>(
             expected_agent,
         )
     })
+}
+#[tauri::command(async)]
+pub(super) fn managed_conversation_control<R: tauri::Runtime>(
+    window: Webview<R>,
+    manager: State<'_, SessionManager>,
+    desktop_epoch: u64,
+    desktop_generation: u64,
+    session_id: String,
+    generation: String,
+    request: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let mut ticket = Ticket::begin(&window, &manager, desktop_epoch, &session_id, desktop_generation)?;
+    ticket.call(
+        &manager,
+        "managed_conversation_control",
+        serde_json::json!({"session_id":session_id,"generation":generation,"request":request}),
+        || Err("Pi conversation requires the background owner".into()),
+    )
 }
 #[tauri::command(async)]
 pub(super) fn resize_session<R: tauri::Runtime>(
@@ -2805,15 +2832,17 @@ pub(super) fn commit_window_preferences<R: tauri::Runtime>(
             }
         } else if !parsed.is_null()
             && !parsed.as_object().is_some_and(|o| {
+                let terminal = o.get("terminal").and_then(|v| v.as_str());
                 o.keys().all(|k| {
                     matches!(
                         k.as_str(),
-                        "terminal" | "ordinary" | "appearance" | "envRefs"
+                        "terminal" | "view" | "ordinary" | "appearance" | "envRefs"
                     )
-                }) && o
-                    .get("terminal")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|v| matches!(v, "yam" | "terminal" | "iterm2"))
+                }) && terminal.is_some_and(|v| matches!(v, "yam" | "terminal" | "iterm2"))
+                    && o.get("view").is_none_or(|view| {
+                        terminal == Some("yam")
+                            && matches!(view.as_str(), Some("conversation" | "terminal"))
+                    })
             })
         {
             return Err(ERROR.into());
@@ -2838,17 +2867,21 @@ pub(super) fn commit_window_preferences<R: tauri::Runtime>(
     {
         return Err(ERROR.into());
     }
-    let (revision, main_epoch) = {
+    let (peer, peer_epoch, revision, main_epoch) = {
         let mut table = manager.desktop_windows.lock().map_err(|_| ERROR)?;
-        table.valid(slot, desktop_epoch)?;
+        let Some((peer, peer_epoch)) = table.preference_peer(slot, desktop_epoch)? else {
+            return Ok(());
+        };
         table.preference_revision = table
             .preference_revision
             .checked_add(1)
             .filter(|revision| *revision <= 9_007_199_254_740_991)
             .ok_or(ERROR)?;
-        (table.preference_revision, table.slots[0].epoch)
+        (peer, peer_epoch, table.preference_revision, table.slots[0].epoch)
     };
-    let shared_session = session_preference.is_some();
+    if app.get_webview_window(peer.label()).is_none() {
+        return Ok(());
+    }
     let commit = PreferenceCommit {
         source_epoch: main_epoch,
         revision,
@@ -2856,15 +2889,11 @@ pub(super) fn commit_window_preferences<R: tauri::Runtime>(
         value,
         appearance_action,
     };
-    app.emit_to(
-        Slot::Secondary.label(),
-        "terminal-window-preferences",
-        &commit,
-    )
-    .map_err(|_| ERROR)?;
-    if shared_session {
-        app.emit_to(Slot::Main.label(), "terminal-window-preferences", &commit)
-            .map_err(|_| ERROR)?;
+    if app.emit_to(peer.label(), "terminal-window-preferences", &commit).is_err()
+        && app.get_webview_window(peer.label()).is_some()
+        && manager.desktop_windows.lock().map_err(|_| ERROR)?.valid(peer, peer_epoch).is_ok()
+    {
+        return Err(ERROR.into());
     }
     Ok(())
 }
@@ -2892,6 +2921,25 @@ pub(super) fn request_main_terminal_zoom<R: tauri::Runtime>(
 #[cfg(test)]
 mod b05b_tests {
     use super::*;
+    #[test]
+    fn window_preference_peer_requires_a_current_source_and_open_target() {
+        let mut table = Table::default();
+        table.bootstrap(&[], &[], &[]).unwrap();
+        assert_eq!(table.preference_peer(Slot::Main, 1).unwrap(), None);
+        let epoch = table.open_secondary().unwrap();
+        assert_eq!(
+            table.preference_peer(Slot::Main, 1).unwrap(),
+            Some((Slot::Secondary, epoch))
+        );
+        assert_eq!(
+            table.preference_peer(Slot::Secondary, epoch).unwrap(),
+            Some((Slot::Main, 1))
+        );
+        assert!(table.preference_peer(Slot::Secondary, epoch + 1).is_err());
+        table.close(Slot::Secondary.label());
+        assert_eq!(table.preference_peer(Slot::Main, 1).unwrap(), None);
+        assert!(table.preference_peer(Slot::Secondary, epoch).is_err());
+    }
     fn source() -> (Table, u64) {
         let mut t = Table::default();
         t.bootstrap(&["s-1-1".into()], &[], &["s-1-1".into()])

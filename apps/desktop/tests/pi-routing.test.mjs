@@ -172,6 +172,89 @@ function classifierChain(options={}){
  f.flags['yam-classifier']='p/a';f.flags['yam-classifier-fallbacks']='["p/b","p/c"]';
  return f;
 }
+test('Pi keeps a first-turn greeting on the lightweight model without calling the classifier',async()=>{
+ const facts={intent:'unknown',task:'other',context:'insufficient',action:'none',depth:'normal',uncertain:true,readOnly:true};
+ for(const text of ['Hi','你好！']){
+  const f=fixture({answer:facts}),api=await f.ready;
+  await f.handlers.session_start({},f.ctx);
+  const result=await f.route({messages:[{role:'user',content:text}]});
+  assert.equal(result.model.id,'small');
+  assert.equal(result.thinkingLevel,'medium');
+  assert.equal(f.calls,0);
+  assert.equal(api.snapshot().decision.classificationSource,'rule');
+  assert.equal(api.snapshot().decision.classifierCost,0);
+ }
+ for(const messages of [[{role:'user',content:'Hi! Fix the routing code.'}],[{role:'user',content:[{type:'text',text:'Hi'},{type:'image',data:'fixture'}]}],[{role:'user',content:'Earlier instructions'},{role:'assistant',content:[]},{role:'user',content:'Hi'}]]){
+  const f=fixture({answer:facts});await f.ready;await f.handlers.session_start({},f.ctx);
+  await f.route({messages});assert.equal(f.calls,1);
+ }
+});
+test('native lightweight routing covers factual answers and transformations and preserves selected reasoning',async()=>{
+ for(const [content,task,selected,expected] of [['Hi','answer','off','medium'],['What is HTTP 404?','answer','off','medium'],['Translate good morning to Chinese','transform','high','high']]){
+  let nativeRoute;
+  const native={initialize:async()=>{},resolveModel:(_ctx,model)=>model,setRoute:route=>nativeRoute=route};
+  const f=fixture({native,selected,answer:{...fallbackFacts,task}});
+  f.models.small.provider='yam-codex';
+  f.flags['yam-small']='yam-codex/small';
+  f.flags['yam-classifier']='p/strong';
+  await f.ready;await f.handlers.session_start({},f.ctx);
+  const result=await f.route({messages:[{role:'user',content}]});
+  assert.equal(result.model.id,'small');
+  assert.equal(result.thinkingLevel,expected);
+  assert.equal(nativeRoute.mode,'readonly');
+  assert.equal(nativeRoute.compactContext,true);
+  assert.equal(result.state.mode,'readonly');
+  assert.equal(f.calls,content==='Hi'?0:1);
+ }
+});
+test('native lightweight sessions start a fresh business phase when a follow-up needs project tools',async()=>{
+ const routes=[];
+ const native={resolveModel:(_ctx,model)=>model,setRoute:route=>routes.push(route)};
+ const answer={...fallbackFacts,intent:'continue',task:'coding',context:'dependent',action:'write',readOnly:false,requires:['files']};
+ const f=fixture({answer,native});
+ for(const model of [f.models.small,f.models.strong])model.provider='yam-codex';
+ f.flags['yam-small']='yam-codex/small';f.flags['yam-strong']='yam-codex/strong';
+ native.stream=(m,c,o)=>f.ctx.modelRegistry.streamSimple(m,c,o);
+ await f.ready;await f.handlers.session_start({},f.ctx);
+ const result=await f.route({messages:[{role:'user',content:'Save the earlier explanation to notes.md'}],state:{v:1,model:'small',mode:'readonly',executionModel:'yam-codex/small',executionBilling:'subscription',effort:'medium'}});
+ assert.equal(result.model.id,'strong');
+ assert.equal(routes.at(-1).mode,'task');
+ assert.equal(routes.at(-1).intent,'new');
+ assert.equal(routes.at(-1).compactContext,undefined);
+});
+test('an attached image cannot use the compact text path even when the classifier misses the attachment',async()=>{
+ const routes=[];
+ const f=fixture({answer:fallbackFacts,native:{resolveModel:(_ctx,model)=>model,setRoute:route=>routes.push(route)}});
+ f.models.small.provider='yam-codex';
+ f.flags['yam-small']='yam-codex/small';f.flags['yam-classifier']='p/strong';
+ await f.ready;await f.handlers.session_start({},f.ctx);
+ await f.route({messages:[{role:'user',content:[{type:'text',text:'Describe this'},{type:'image',mimeType:'image/png',data:'AAAA'}]}]});
+ assert.equal(routes.at(-1).compactContext,undefined);
+ assert.equal(routes.at(-1).mode,'task');
+});
+test('Pi desktop keeps reply model receipts without drawing duplicate terminal labels',async()=>{
+ const f=fixture({budget:{desktopPresentation:true}});await f.ready;await f.handlers.session_start({},f.ctx);
+ await f.route();
+ assert.ok(!f.statuses.some(([id,value])=>id==='yam-route'&&value));
+ const recorded=f.handlers.turn_end({messageEntryId:'response',message:{role:'assistant',provider:'p',model:'small',thinkingLevel:'medium',content:[{type:'text',text:'Hi'}]}});
+ assert.equal(recorded.entries[0].data.model,'p/small');
+ assert.equal(f.renderers['yam.reply-model.v1'](recorded.entries[0],{},{fg:(_color,text)=>text}),undefined);
+});
+test('Pi repeats an isolated greeting in the same conversation on the configured lightweight model',async()=>{
+ const f=fixture({answer:{intent:'unknown',task:'other',context:'insufficient',action:'none',depth:'normal',uncertain:true,readOnly:true}}),api=await f.ready;
+ await f.handlers.session_start({},f.ctx);
+ const greeting={role:'user',content:'HI'};
+ const second={role:'user',content:[{type:'text',text:'Hi'}]};
+ const answer={role:'assistant',content:[{type:'thinking',thinking:'fixture'},{type:'text',text:'Hello'}]};
+ const state={v:1,model:'strong',effort:'high',executionModel:'p/strong',executionBilling:'api'};
+ const selected=await f.route({messages:[greeting,answer,second],state});
+ assert.equal(selected.model.id,'small');
+ assert.equal(selected.thinkingLevel,'medium');
+ assert.equal(api.snapshot().decision.classificationSource,'rule');
+ assert.equal(f.calls,0);
+ await f.route({messages:[greeting,{...answer,content:[{type:'toolCall',name:'fixture'}]},second],state});
+ assert.equal(f.calls,1);
+});
 test('Pi subscription classifiers share 45 seconds without changing the API budget',async()=>{
  for(const [subscriptionOnly,backupCount,expected] of [
   [true,0,[45000,45000]],[true,2,[45000,15000,15000,15000]],[false,2,[15000,5000,5000,5000]],
@@ -1148,6 +1231,15 @@ function feedbackFixture(options={}) {
  const weak={role:'assistant',provider:'p',model:'small',api:'openai-responses',thinkingLevel:'medium',content:[{type:'text',text:'I need a stronger model to answer this.'}],stopReason:'stop',timestamp:Date.now()};
  return {...f,completions,weak};
 }
+test('Pi does not promote an incomplete first-turn greeting to a stronger model',async()=>{
+ const f=feedbackFixture(),api=await f.ready;
+ await f.handlers.before_agent_start({},f.ctx);
+ const result=await f.route({messages:[{role:'user',content:'Hi'}]});
+ assert.equal(result.model.id,'small');
+ await f.handlers.message_end({message:{...f.weak,stopReason:'length',content:[]}},f.ctx);
+ assert.equal(f.completions.length,0);
+ assert.equal(api.snapshot().target.model,'p/small');
+});
 test('Pi rejected correction retains all known usage costs instead of erasing them',async()=>{
  const f=feedbackFixture(),api=await f.ready,original=f.ctx.modelRegistry.complete;
  for(const m of [f.models.small,f.models.strong])m.cost={input:1,output:1,cacheRead:0,cacheWrite:0};
@@ -1834,6 +1926,56 @@ function liveFixture({off=true,entries=[],native}={}){
 }
 const switchPolicy=(api,policy,nativeModel)=>api.control({action:'mode',revision:api.snapshot().revision,data:{policy,...nativeModel?{nativeModel}:{}}});
 
+test('Pi composer changes the native model and effort independently and can restore automatic routing',async()=>{
+ const f=liveFixture({off:false}),api=await f.ready;
+ const nativeId='bd333267-e498-4fe8-a487-25ad9aa8aaaa';
+ f.pi.sendUserMessage=()=>{};
+ Object.assign(f.ctx,{hasUI:true,hasPendingMessages:()=>false});
+ f.ctx.ui.getEditorText=()=>'';
+ f.ctx.sessionManager.getSessionFile=()=>`/tmp/${nativeId}.jsonl`;
+ await f.handlers.session_start({},f.ctx);
+ const options=()=>api.control({action:'conversation-state',data:{nativeId}}).then(current=>current.controls);
+ const configure=(option,value)=>api.control({action:'conversation-config',data:{nativeId,option,value}});
+ assert.equal((await options())[0].value,'auto');
+ assert.ok(!(await options()).some(control=>control.id==='effort'));
+ const changedModel=await configure('model','p/strong');
+ assert.equal(changedModel.receipt,'accepted');
+ assert.equal(changedModel.ready,true);
+ assert.equal(changedModel.controls.find(control=>control.id==='model')?.value,'p/strong');
+ assert.equal(f.ctx.model.id,'strong');
+ assert.equal(api.snapshot().mode.enabled,false);
+ const changedEffort=await configure('effort','high');
+ assert.equal(changedEffort.receipt,'accepted');
+ assert.equal(changedEffort.controls.find(control=>control.id==='effort')?.value,'high');
+ assert.equal(f.pi.getThinkingLevel(),'high');
+ assert.deepEqual((await options()).map(({id,value})=>[id,value]),[['model','p/strong'],['effort','high']]);
+ assert.equal((await configure('effort','unsupported')).receipt,'rejected');
+ assert.equal((await configure('model','auto')).receipt,'accepted');
+ assert.equal(api.snapshot().mode.enabled,true);
+ assert.equal(f.calls,0);
+});
+
+test('Pi composer exposes the current Codex catalog aliases rather than the old OAuth registry defaults',async()=>{
+ const official={id:'gpt-6.2-sol',provider:'yam-codex',name:'Codex CLI · Sol'};
+ const f=liveFixture({off:false,native:{catalogModels:()=>[{...f.models.small,...official}]}}),api=await f.ready;
+ const nativeId='bd333267-e498-4fe8-a487-25ad9aa8aaaa';
+ f.pi.sendUserMessage=()=>{};
+ Object.assign(f.ctx,{hasUI:true,hasPendingMessages:()=>false});
+ f.ctx.ui.getEditorText=()=>'';
+ f.ctx.sessionManager.getSessionFile=()=>`/tmp/${nativeId}.jsonl`;
+ for(const [id,name] of [['chat-latest','Chat Latest'],['gpt-4','GPT-4'],['gpt-4-turbo','GPT-4 Turbo'],['gpt-4.1','GPT-4.1'],['gpt-4.1-mini','GPT-4.1 mini'],['gpt-4.1-nano','GPT-4.1 nano'],[official.id,'GPT-6.2 Sol']]){
+  f.models[id]={...f.models.small,provider:'openai',id,name};
+ }
+ f.ctx.modelRegistry.isUsingOAuth=model=>model.provider==='openai';
+ await f.handlers.session_start({},f.ctx);
+ const reply=await api.control({action:'conversation-state',data:{nativeId}});
+ assert.deepEqual(reply.controls.find(control=>control.id==='model').choices.map(choice=>choice.value),['auto','p/small','p/strong','openai/gpt-6.2-sol']);
+ const configure=value=>api.control({action:'conversation-config',data:{nativeId,option:'model',value}});
+ assert.equal((await configure('openai/gpt-4.1')).receipt,'rejected');
+ assert.equal((await configure('openai/gpt-6.2-sol')).receipt,'accepted');
+ assert.equal(f.ctx.model.id,'gpt-6.2-sol');
+});
+
 test('switching a Pi policy tolerates an offline gateway until an execution role depends on it',async()=>{
  const f=liveFixture(),api=await f.ready,originalFetch=globalThis.fetch;
  globalThis.fetch=async()=>{throw Error('gateway offline');};
@@ -2078,4 +2220,25 @@ test('a previous collaboration that needs inspection stays visible without becom
  await f.handlers.before_agent_start({},f.ctx);
  assert.equal(routing.snapshot().workflowReceipt.id,'inspect');
  assert.equal(routing.snapshot().workflowReceipt.current,false);
+});
+
+test('Pi publishes the selected route in the current turn before any assistant event',async()=>{
+ const f=fixture(),api=await f.ready;
+ await f.handlers.session_start({},f.ctx);
+ await f.handlers.before_agent_start({},f.ctx);
+ const first=api.snapshot().turnId;
+ assert.ok(first);
+ assert.equal(api.snapshot().target,null);
+ const plan=await f.route();
+ const selected=api.snapshot();
+ assert.equal(selected.turnId,first);
+ assert.equal(selected.phase,'selected');
+ assert.equal(selected.target.model,'p/'+plan.model.id);
+ assert.equal(selected.target.effort,plan.thinkingLevel);
+ assert.equal(selected.actual,null);
+ await f.handlers.agent_settled({aborted:false},f.ctx);
+ await f.handlers.before_agent_start({},f.ctx);
+ assert.notEqual(api.snapshot().turnId,first);
+ assert.equal(api.snapshot().target,null);
+ assert.notEqual(api.snapshot().phase,'selected');
 });

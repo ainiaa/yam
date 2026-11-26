@@ -170,6 +170,7 @@ pub(super) fn stage(root: &Path) -> Result<PathBuf, String> {
         ("policy.mjs", include_str!("../pi/policy.mjs")),
         ("task-rules.mjs", include_str!("../pi/task-rules.mjs")),
         ("control.mjs", include_str!("../pi/control.mjs")),
+        ("conversation.mjs", include_str!("../pi/conversation.mjs")),
         ("failure.mjs", include_str!("../pi/failure.mjs")),
         ("agent-plan.mjs", include_str!("../pi/agent-plan.mjs")),
         (
@@ -598,6 +599,53 @@ pub(super) fn control_request(
     generation: &str,
     request: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    control_request_inner(root, record, generation, request, false)
+}
+
+pub(super) fn conversation_request(
+    root: &Path,
+    record: &crate::SessionRecord,
+    generation: &str,
+    request: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let agent = &record.agent;
+    let action = request["action"].as_str();
+    let managed_codex = record.summary.launch.as_ref().is_some_and(|launch| crate::codex_routing::route(launch).is_some());
+    let managed_native_chat = record.summary.launch.as_ref().is_some_and(super::cli_conversation::enabled);
+    // Piped CLIs admit input inside their native bridge. A missed owner event cannot leave them busy.
+    let may_send = !agent.route_pending
+        && (managed_native_chat
+            || matches!(agent.phase.as_str(), "idle" | "response_finished" | "interrupted")
+            || (managed_codex && agent.phase == "failed"));
+
+    if !(matches!(action, Some("conversation-state" | "conversation-send" | "conversation-config" | "conversation-interrupt"))
+        || ((managed_codex || managed_native_chat) && action == Some("conversation-approval")))
+        || record.summary.ssh.is_some()
+        || !record.summary.launch.as_ref().is_some_and(|launch| {
+            (matches!(launch.adapter.as_str(), "pi" | "omp") || managed_codex || managed_native_chat) && launch.mode == "interactive"
+        })
+        || agent.integration != "connected"
+        || agent.agent_session_id.as_deref() != request["data"]["nativeId"].as_str()
+        || agent.agent_session_id.is_none()
+        || agent.phase == "shell"
+        || (matches!(action, Some("conversation-send" | "conversation-config")) && !may_send)
+    {
+        return Ok(serde_json::json!({"rejected":true}));
+    }
+    let mut result = control_request_inner(root, record, generation, request, true)?;
+    if !may_send && result.get("ready").is_some() {
+        result["ready"] = false.into();
+    }
+    Ok(result)
+}
+
+fn control_request_inner(
+    root: &Path,
+    record: &crate::SessionRecord,
+    generation: &str,
+    request: serde_json::Value,
+    conversation: bool,
+) -> Result<serde_json::Value, String> {
     use std::net::{Shutdown, SocketAddr, TcpStream};
     use std::time::Duration;
     let control_failure = |sent: bool| {
@@ -609,7 +657,7 @@ pub(super) fn control_request(
             "nextAction":"refresh-state"
         }})
     };
-    require_pi(record)?;
+    if !conversation { require_pi(record)?; }
     if record.status != "running" || record.agent.generation != generation {
         return Err("Pi runtime ended or changed; refresh before changing routing".into());
     }
@@ -617,8 +665,7 @@ pub(super) fn control_request(
     if object
         .keys()
         .any(|k| !["action", "revision", "data"].contains(&k.as_str()))
-        || request["revision"].as_u64().is_none()
-        || ![
+        || (!conversation && (request["revision"].as_u64().is_none() || ![
             "set",
             "reset",
             "retry",
@@ -629,7 +676,7 @@ pub(super) fn control_request(
             "native-reset",
             "mode",
         ]
-        .contains(&request["action"].as_str().unwrap_or(""))
+        .contains(&request["action"].as_str().unwrap_or(""))))
         || request.to_string().len() > 32768
     {
         return Err("Invalid Pi control".into());
@@ -685,6 +732,9 @@ pub(super) fn control_request(
         return Ok(control_failure(true));
     }
     // Never forward arbitrary fields (including a descriptor credential) to the webview.
+    if conversation {
+        return Ok(response["conversation"].clone());
+    }
     Ok(serde_json::json!({"state":response["state"],"models":response["models"]}))
 }
 static CATALOG_PROBE: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -986,6 +1036,53 @@ mod control_tests {
         assert!(read_state(&root, &record).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn pi_conversation_uses_owned_live_identity_and_returns_only_the_conversation_result() {
+        use std::net::TcpListener;
+        let root = std::env::temp_dir().join(format!("yam-pi-conversation-{}", crate::gemini_resume::new_id().unwrap()));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let token = "a".repeat(64);
+        let path = control_file(&root, "s-pi-chat").unwrap();
+        let descriptor = serde_json::json!({"v":1,"port":listener.local_addr().unwrap().port(),"token":token,"state":{"generation":"g","revision":1}});
+        crate::background::private_file(&path, true).unwrap().write_all(descriptor.to_string().as_bytes()).unwrap();
+        let mut record: crate::SessionRecord = serde_json::from_value(serde_json::json!({"summary":{"session_id":"s-pi-chat","cwd":"/tmp","status":"running","launch":{"adapter":"pi","mode":"interactive","extra_args":""}},"status":"running","started_at":0})).unwrap();
+        record.agent.generation = "g".into();
+        record.agent.integration = "connected".into();
+        record.agent.phase = "shell".into();
+        record.agent.agent_session_id = Some("native".into());
+        let request = serde_json::json!({"action":"conversation-send","data":{"nativeId":"native","requestId":"request","text":"你好"}});
+        assert_eq!(conversation_request(&root, &record, "g", request.clone()).unwrap()["rejected"], true);
+        record.agent.phase = "idle".into();
+        assert!(conversation_request(&root, &record, "old", request.clone()).is_err());
+        let mut foreign = request.clone();
+        foreign["data"]["nativeId"] = "foreign".into();
+        assert_eq!(conversation_request(&root, &record, "g", foreign).unwrap()["rejected"], true);
+        assert!(control_request(&root, &record, "g", request.clone()).is_err());
+        let worker = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut bytes = String::new();
+                stream.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+                stream.read_to_string(&mut bytes).unwrap();
+                let wire: serde_json::Value = serde_json::from_str(&bytes).unwrap();
+                assert_eq!(wire["token"], token);
+                assert_eq!(wire["data"]["text"], "你好");
+                let response = serde_json::json!({"ok":true,"token":token,"state":{"generation":"g","revision":2},"conversation":{"receipt":"pending"}});
+                stream.write_all(response.to_string().as_bytes()).unwrap();
+            }
+        });
+        assert_eq!(conversation_request(&root, &record, "g", request.clone()).unwrap(), serde_json::json!({"receipt":"pending"}));
+        for adapter in ["claude", "gemini", "opencode"] {
+            let launch = record.summary.launch.as_mut().unwrap();
+            launch.adapter = adapter.into();
+            launch.extra_args = "--yam-chat".into();
+            record.agent.phase = "working".into();
+            assert_eq!(conversation_request(&root, &record, "g", request.clone()).unwrap(), serde_json::json!({"receipt":"pending"}));
+        }
+        worker.join().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn pi_router_control_failure_distinguishes_pre_send_from_unknown_after_send() {
         use std::net::TcpListener;

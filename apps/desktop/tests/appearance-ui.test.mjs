@@ -40,3 +40,12 @@ test('saving a preview commits the selected theme and save failure keeps preview
   assert.equal(f.calls.at(-1).theme,'nord');assert.equal(f.previews.at(-1),'nord');assert.equal(f.closed,failure?0:1);cleanup();assert.equal(f.previews.at(-1),null);
  }
 });
+
+test('common settings are directly listed and the advanced disclosure uses normal text contrast',()=>{
+ const directory=new URL('../src/',import.meta.url);
+ const source=readFileSync(new URL('SettingsNavigation.tsx',directory),'utf8');
+ const basic=source.slice(source.indexOf('export const settingsPages'),source.indexOf("['profiles'"));
+ assert.ok(basic.includes("'launch-settings'")&&basic.includes("'support'"));
+ assert.match(source,/settingsPages\.slice\(0,7\)/);
+ assert.match(readFileSync(new URL('App.css',directory),'utf8'),/\.settings-navigation summary\s*\{[^}]*color:\s*var\(--text\)/);
+});

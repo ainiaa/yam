@@ -211,3 +211,14 @@ test('exported fixed-model policies accept empty unused tiers and skip classific
  for(const patch of [{model:'auto'},{classifierFallbacks:['yam-chatgpt/gpt-6-luna']},{executionFallbacks:{small:['yam-chatgpt/gpt-6-luna']}}])assert.throws(()=>readRoutingPolicy(JSON.stringify({...raw,...patch})));
  const rules={...defaultRules,executionRules:[{enabled:true,when:{task:'transform'},use:{workflow:'team'}}]};const z=setup({policy:readRoutingPolicy(JSON.stringify({...raw,rules}))});assert.equal((await collect(z.stream([user()]))).at(-1).type,'error');assert.equal(z.calls.length,0);
 });
+
+test('OMP auto routing publishes the selected model and strength before provider dispatch',async()=>{
+ const selected=[];
+ const x=setup({onSelection:(model,effort)=>selected.push([model.id,effort]),delegate:(model,_ctx,opts)=>{
+  assert.deepEqual(selected,[[model.id,opts.reasoning]]);
+  return (async function*(){yield {type:'done',reason:'stop',message:{role:'assistant',model:model.id,stopReason:'stop'}};})();
+ }});
+ const output=await collect(x.stream([user()]));
+ assert.equal(output.at(-1).type,'done');
+ assert.deepEqual(selected,[['gpt-6-luna','medium']]);
+});

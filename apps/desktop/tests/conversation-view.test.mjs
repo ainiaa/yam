@@ -5,6 +5,15 @@ const token='12345678-1234-4234-8234-123456789abc';
 const item=(id,extra={})=>({id,turn_id:'turn',kind:'agent',text:'<script>literal</script>',paths:[],truncated:false,...extra});
 const reply=(a,extra={})=>({query_token:a.query_token,session_id:a.session_id,thread_id:'native-one',generation:'g',read_at:1,direction:a.direction??'desc',items:[item('two'),item('one')],next_cursor:'opaque-next',...extra});
 const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b});return {promise,resolve,reject};};
+test('conversation search matches case-insensitively and literally with stable message offsets',async()=>{
+ const {conversationMatches}=await import('../src/conversation-find.ts');
+ const rows=[{id:'one',text:'你好 (API) api (api)'},{id:'two',text:'(Api)'}];
+ assert.deepEqual(conversationMatches(rows,' (api) ').matches,[
+  {id:'one',start:3,end:8},{id:'one',start:13,end:18},{id:'two',start:0,end:5},
+ ]);
+ assert.deepEqual(conversationMatches(rows,'[abc').matches,[]);
+ assert.equal(conversationMatches(rows,'').matches.length,0);
+});
 test('R3A native DTO accepts only bounded display projections, ordered IDs and opaque cursors',()=>{
  const r=reply({query_token:token,session_id:'s-one'});assert.ok(isConversationPage(r));
  for(const extra of [{secret:'HIDDEN'},{items:[item('one',{secret:'HIDDEN'})]},{items:[item('one',{kind:'reasoning'})]},{items:[item('one',{text:'x'.repeat(65537)})]},{items:[item('one'),item('one')]},{items:Array.from({length:51},(_,i)=>item(String(i)))},{next_cursor:'x'.repeat(8193)},{query_token:'bad'},{read_at:-1},{thread_id:''},{direction:'bad'},{items:[item('one',{paths:['bad\npath']})]}])assert.equal(isConversationPage({...r,...extra}),false,JSON.stringify(extra).slice(0,120));

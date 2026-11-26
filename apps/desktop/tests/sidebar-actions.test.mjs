@@ -33,9 +33,153 @@ test('project order skips removed groups and re-adding a directory restores it',
 });
 function projectDeletionFixture(){
  const intent={path:'/one',name:'One'},other={path:'/two',name:'Two'},errors=[],deleted=[];let rows=[intent,other],closed=0;
- const bindings={canArchiveSession,...workspaces,shellWindows:false,isMainWindow:true,projectDeleteRef:{current:intent},projectDeleteBusyRef:{current:false},sessionDeleteBusyRef:{current:false},projectsRef:{current:rows},setProjectDeleteBusy(){},setProjectDeleteError:e=>errors.push(e),setError:e=>errors.push(e),commitProjects:next=>{rows=next;bindings.projectsRef.current=next;},closeProjectDeletion:()=>closed++,setActiveProject(){},activeProject:'/one',collectProjectDeletionTargets:async()=>[],preflightProjectDeletion:async()=>{},deleteSessionTarget:async target=>deleted.push(target.id),refreshHistory:async()=>{}};
+ const bindings={canArchiveSession,...workspaces,shellWindows:false,isMainWindow:true,projectDeleteRef:{current:intent},projectDeleteBusyRef:{current:false},sessionDeleteBusyRef:{current:false},projectsRef:{current:rows},setProjectDeleteBusy(){},setProjectDeleteError:e=>errors.push(e),setError:e=>errors.push(e),commitProjects:next=>{rows=next;bindings.projectsRef.current=next;},closeProjectDeletion:()=>closed++,setActiveProject(){},setHistory(){},activeProject:'/one',collectProjectDeletionTargets:async()=>[],preflightProjectDeletion:async()=>{},deleteSessionTarget:async target=>deleted.push(target.id),refreshHistory:async()=>{}};
+ bindings.deleteProjectTargets=async project=>{for(const target of project.targets)await bindings.deleteSessionTarget(target);};
  return {intent,other,bindings,errors,deleted,get rows(){return rows;},get closed(){return closed;},run:()=>actual('confirmProjectDeletion',bindings)(intent)};
 }
+function projectArchiveCallbacks(bindings) {
+ bindings.projectDeletionBatchSize=20;
+ bindings.prepareSessionDeletion??=actual('prepareSessionDeletion',bindings);
+ for(const name of ['previewArchiveDeletion','deleteArchiveBatch','preflightProjectDeletion','deleteProjectTargets','deleteSessionTarget']){
+  bindings[name]=actual(name,bindings);
+ }
+}
+test('an ended project bypasses archival round trips when the owner can delete it directly',async()=>{
+ const h=projectDeletionFixture();
+ const targets=Array.from({length:16},(_,i)=>({id:'s-'+i,archived:false,stopBeforeDelete:false,previewId:null}));
+ const ids=targets.map(target=>target.id),calls=[];
+ let scans=0;
+ h.bindings.collectProjectDeletionTargets=async()=>scans++?[]:targets;
+ h.bindings.clearDeletedSessionNames=deleted=>h.deleted.push(...deleted);
+ h.bindings.invoke=async(name,args)=>{
+  calls.push([name,args]);
+  if(name==='preview_project_deletion')return args.validateOnly?null:{preview_id:'token',session_ids:ids};
+  if(name==='confirm_archive_deletion')return {deleted_ids:ids,complete:true};
+  throw Error('Unexpected command '+name);
+ };
+ h.bindings.prepareSessionDeletion=()=>assert.fail('ended sessions should bypass archive');
+ projectArchiveCallbacks(h.bindings);
+ await h.run();
+ assert.equal(h.closed,1);
+ assert.deepEqual(h.deleted,ids);
+ assert.deepEqual(calls.map(([name])=>name),['preview_project_deletion','preview_project_deletion','confirm_archive_deletion']);
+});
+test('project deletion can still use the old owner without skipping archival validation',async()=>{
+ const h=projectDeletionFixture(),calls=[];
+ const target={id:'s-one',archived:false,stopBeforeDelete:false,previewId:null};
+ let scans=0;
+ h.bindings.collectProjectDeletionTargets=async()=>scans++?[]:[target];
+ h.bindings.clearDeletedSessionNames=ids=>h.deleted.push(...ids);
+ h.bindings.prepareSessionDeletion=async row=>{calls.push('archive');row.archived=true;};
+ h.bindings.invoke=async(name,args)=>{
+  calls.push(name+(args.validateOnly?' validate':''));
+  if(name==='preview_project_deletion')return {supported:false};
+  if(name==='preview_archive_deletion')return args.validateOnly?null:{preview_id:'token',session_ids:[target.id]};
+  return {deleted_ids:[target.id],complete:true};
+ };
+ projectArchiveCallbacks(h.bindings);
+ await h.run();
+ assert.deepEqual(calls,['preview_project_deletion validate','archive','preview_archive_deletion validate','preview_archive_deletion','confirm_archive_deletion']);
+ assert.equal(h.closed,1);
+});
+test('a new active session discovered after direct deletion uses the stop and archive flow on reconfirmation',async()=>{
+ const h=projectDeletionFixture(),calls=[];
+ const ended={id:'s-ended',archived:false,stopBeforeDelete:false,previewId:null};
+ const running={id:'s-running',archived:false,stopBeforeDelete:true,previewId:null};
+ let scans=0;
+ h.bindings.collectProjectDeletionTargets=async()=>[[ended],[running],[running],[]][scans++];
+ h.bindings.clearDeletedSessionNames=ids=>h.deleted.push(...ids);
+ h.bindings.prepareSessionDeletion=async target=>{calls.push('stop '+target.id);target.archived=true;};
+ h.bindings.invoke=async(name,args)=>{
+  if(name==='confirm_archive_deletion')return {deleted_ids:[args.previewId],complete:true};
+  if(name==='preview_project_deletion'&&args.sessionIds.includes(running.id))throw Error('Session is not eligible for archive');
+  return {preview_id:args.sessionIds[0],session_ids:args.sessionIds};
+ };
+ projectArchiveCallbacks(h.bindings);
+ await h.run();
+ assert.equal(h.closed,0);
+ assert.deepEqual(h.deleted,[ended.id]);
+ await h.run();
+ assert.deepEqual(calls,['stop '+running.id]);
+ assert.deepEqual(h.deleted,[ended.id,running.id]);
+ assert.equal(h.closed,1);
+});
+test('a lost direct batch is recovered before preparing the following batch on retry',async()=>{
+ const h=projectDeletionFixture(),calls=[],targets=Array.from({length:21},(_,i)=>({id:'s-'+i,archived:false,stopBeforeDelete:false}));
+ const ids=targets.map(t=>t.id);
+ let confirm=0,scans=0;
+ h.bindings.collectProjectDeletionTargets=async()=>scans++?[]:targets;
+ h.bindings.clearDeletedSessionNames=rows=>h.deleted.push(...rows);
+ h.bindings.prepareSessionDeletion=async target=>{calls.push('archive '+target.id);target.archived=true;};
+ h.bindings.invoke=async(name,args)=>{
+  if(name==='confirm_archive_deletion'){
+   calls.push('confirm '+args.previewId);
+   if(confirm++===0)throw Error('connection lost');
+   return {deleted_ids:args.previewId==='first'?ids.slice(0,20):ids.slice(20),complete:true};
+  }
+  if(confirm>=1&&name==='preview_project_deletion')throw Error('Session has pending notifications');
+  return args.validateOnly?null:{preview_id:args.sessionIds.length===20?'first':'last',session_ids:args.sessionIds};
+ };
+ projectArchiveCallbacks(h.bindings);
+ await h.run();
+ await h.run();
+ assert.deepEqual(calls,['confirm first','confirm first','archive s-20','confirm last']);
+ assert.deepEqual(h.deleted,ids);
+ assert.equal(h.closed,1);
+});
+test('16 archived project sessions use one transaction and close before sidebar refresh settles',async()=>{
+ const h=projectDeletionFixture(),targets=Array.from({length:16},(_,i)=>({id:'s-'+i,archived:true,previewId:null}));
+ const ids=targets.map(target=>target.id),calls=[];
+ let scans=0,resolveRefresh;
+ h.bindings.collectProjectDeletionTargets=async()=>scans++?[]:targets;
+ h.bindings.clearDeletedSessionNames=deleted=>h.deleted.push(...deleted);
+ let visible=[...ids,'s-other'].map(session_id=>({summary:{session_id}}));
+ h.bindings.setHistory=update=>visible=update(visible);
+ h.bindings.refreshHistory=()=>new Promise(resolve=>resolveRefresh=resolve);
+ h.bindings.invoke=async(name,args)=>{
+  calls.push([name,args]);
+  if(name==='preview_archive_deletion')return {preview_id:'token',session_ids:args.sessionIds};
+  return {deleted_ids:ids,complete:true};
+ };
+ projectArchiveCallbacks(h.bindings);
+ const finished=h.run();
+ await new Promise(setImmediate);
+ try{
+  assert.deepEqual(calls,[
+   ['preview_archive_deletion',{sessionIds:ids,validateOnly:true}],
+   ['preview_archive_deletion',{sessionIds:ids}],
+   ['confirm_archive_deletion',{previewId:'token'}],
+  ]);
+  assert.equal(h.closed,1);
+  assert.deepEqual(h.deleted,ids);
+  assert.deepEqual(visible.map(row=>row.summary.session_id),['s-other']);
+ }finally{resolveRefresh?.();await finished;}
+});
+test('project batches keep an ambiguous confirmation token and never restart a completed batch',async()=>{
+ const h=projectDeletionFixture(),targets=Array.from({length:22},(_,i)=>({id:'s-'+i,archived:true,previewId:null}));
+ const ids=targets.map(target=>target.id),previews=[],confirmations=[];
+ h.bindings.collectProjectDeletionTargets=async()=>confirmations.length===3?[]:targets;
+ h.bindings.clearDeletedSessionNames=deleted=>h.deleted.push(...deleted);
+ h.bindings.invoke=async(name,args)=>{
+  if(name==='preview_archive_deletion'){
+   if(args.validateOnly)return;
+   previews.push(args.sessionIds);
+   return {preview_id:String(previews.length),session_ids:args.sessionIds};
+  }
+  confirmations.push(args.previewId);
+  if(confirmations.length===2)throw Error('connection lost');
+  return {deleted_ids:previews[Number(args.previewId)-1],complete:true};
+ };
+ projectArchiveCallbacks(h.bindings);
+ await h.run();
+ assert.equal(h.closed,0);
+ assert.deepEqual(h.deleted,ids.slice(0,20));
+ await h.run();
+ assert.deepEqual(previews,[ids.slice(0,20),ids.slice(20)]);
+ assert.deepEqual(confirmations,['1','2','2']);
+ assert.deepEqual(h.deleted,ids);
+ assert.equal(h.closed,1);
+});
 test('project deletion removes the entry only after all sessions are permanently deleted',async()=>{
  const h=projectDeletionFixture();let scans=0;h.bindings.collectProjectDeletionTargets=async()=>scans++?[]:[{id:'running'},{id:'ended'},{id:'archived'}];
  h.bindings.deleteSessionTarget=async target=>{assert.equal(h.rows.length,2);h.deleted.push(target.id);};
@@ -50,17 +194,25 @@ test('project deletion failures retain the project and reject duplicate or stale
 test('a session created during project deletion keeps the project available for another confirmation',async()=>{
  const h=projectDeletionFixture();h.bindings.collectProjectDeletionTargets=async()=>[{id:'new'}];await h.run();assert.equal(h.rows.length,2);assert.equal(h.closed,0);
 });
-test('project deletion enumerates every page, previous run and archive using exact directory identity',async()=>{
- const item=(id,cwd,previous_runs=[])=>({status:'succeeded',summary:{session_id:id,cwd},previous_runs});const calls=[];
- const targets=await actual('collectProjectDeletionTargets',{canArchiveSession,...workspaces,shellWindows:false,invoke:async(name,args)=>{calls.push([name,args]);if(name==='get_session')return item(args.sessionId,args.sessionId==='old'?'/one':'/one'+String.fromCharCode(92));if(name==='list_session_summaries')return args.request.cursor?{items:[item('two','/one-other'),item('backslash','/one'+String.fromCharCode(92)),item('space','/one ')],next_cursor:null}:{items:[item('one','/one/',['old','else'])],next_cursor:{offset:100}};return args.request.cursor?{items:[item('archive','/one')],next_cursor:null}:{items:[],next_cursor:{offset:100}};}})('/one');
- assert.deepEqual(targets.map(t=>[t.id,t.archived]),[['one',false],['old',false],['archive',true]]);assert.equal(calls.filter(([n])=>n==='list_archived_sessions').length,2);
+test('project deletion requests the exact project inventory once and refuses unrelated directory rows',async()=>{
+ const item=(id,cwd)=>({status:'succeeded',summary:{session_id:id,cwd}}),calls=[];
+ const targets=await actual('collectProjectDeletionTargets',{canArchiveSession,...workspaces,shellWindows:false,invoke:async(name,args)=>{
+  calls.push([name,args]);
+  assert.equal(name,'list_project_deletion_sessions');
+  return {
+   recent:[item('head-elsewhere','/two'),item('old','/one/'),item('new','/one'),item('prefix','/one-other'),item('backslash','/one'+String.fromCharCode(92)),item('space','/one ')],
+   archived:[item('archive','/one'),item('archived-elsewhere','/one-other')],
+  };
+ }})('/one');
+ assert.deepEqual(targets.map(t=>[t.id,t.archived]),[['old',false],['new',false],['archive',true]]);
+ assert.deepEqual(calls,[['list_project_deletion_sessions',{path:'/one'}]]);
 });
 test('project deletion preflights the entire target set before calling any delete command',async()=>{
  const h=projectDeletionFixture();
- h.bindings.invoke=async name=>name==='list_session_summaries'?{items:[
+ h.bindings.invoke=async()=>({recent:[
   {summary:{session_id:'safe',cwd:'/one'},status:'succeeded'},
   {summary:{session_id:'busy',cwd:'/one'},status:'needs_attention',ended_at:null},
- ],next_cursor:null}:{items:[],next_cursor:null};
+ ],archived:[]});
  h.bindings.collectProjectDeletionTargets=actual('collectProjectDeletionTargets',h.bindings);
  await h.run();
  assert.deepEqual(h.deleted,[]);
@@ -77,13 +229,27 @@ test('an unsafe archived target is found before project deletion stops or delete
   calls.push([name,args]);
   throw Error('Unsafe deletion file');
  };
- h.bindings.previewSessionDeletion=actual('previewSessionDeletion',h.bindings);
- h.bindings.preflightProjectDeletion=actual('preflightProjectDeletion',h.bindings);
+ projectArchiveCallbacks(h.bindings);
  await h.run();
  assert.deepEqual(calls,[['preview_archive_deletion',{sessionIds:['unsafe'],validateOnly:true}]]);
  assert.deepEqual(prepared,[]);
  assert.deepEqual(h.deleted,[]);
  assert.match(h.errors.at(-1),/Unsafe deletion file/);
+});
+test('project deletion validates each newly archived session before stopping the next one',async()=>{
+ const h=projectDeletionFixture(),prepared=[];
+ h.bindings.collectProjectDeletionTargets=async()=>[{id:'damaged',archived:false},{id:'live',archived:false}];
+ h.bindings.prepareSessionDeletion=async target=>{prepared.push(target.id);target.archived=true;};
+ h.bindings.invoke=async(name,args)=>{
+  assert.equal(name,'preview_archive_deletion');
+  assert.equal(args.validateOnly,true);
+  throw Error('Unsafe deletion file');
+ };
+ projectArchiveCallbacks(h.bindings);
+ await h.run();
+ assert.deepEqual(prepared,['damaged']);
+ assert.match(h.errors.at(-1),/Unsafe deletion file/);
+ assert.equal(h.closed,0);
 });
 test('project deletion checks archived files and prepares all remaining targets before confirming any deletion',async()=>{
  const h=projectDeletionFixture(),steps=[];
@@ -92,14 +258,15 @@ test('project deletion checks archived files and prepares all remaining targets 
  h.bindings.collectProjectDeletionTargets=async()=>scans++?[]:[live,saved];
  h.bindings.prepareSessionDeletion=async target=>{steps.push('prepare '+target.id);target.archived=true;};
  h.bindings.invoke=async (name,args)=>{
-  assert.equal(name,'preview_archive_deletion');assert.equal(args.validateOnly,true);
-  steps.push('validate '+args.sessionIds[0]);
+  if(name==='confirm_archive_deletion'){steps.push('delete live,saved');return {deleted_ids:['live','saved'],complete:true};}
+  assert.equal(name,'preview_archive_deletion');
+  if(args.validateOnly){steps.push('validate '+args.sessionIds.join(','));return;}
+  return {preview_id:'token',session_ids:args.sessionIds};
  };
- h.bindings.previewSessionDeletion=actual('previewSessionDeletion',h.bindings);
- h.bindings.preflightProjectDeletion=actual('preflightProjectDeletion',h.bindings);
- h.bindings.deleteSessionTarget=async target=>{assert.equal(target.archived,true);steps.push('delete '+target.id);};
+ h.bindings.clearDeletedSessionNames=()=>{};
+ projectArchiveCallbacks(h.bindings);
  await h.run();
- assert.deepEqual(steps,['validate saved','prepare live','validate live','delete live','delete saved']);
+ assert.deepEqual(steps,['validate saved','prepare live','validate live','delete live,saved']);
  assert.equal(h.closed,1);
 });
 test('project deletion revalidates untouched targets after an expired preview without deleting any',async()=>{
@@ -110,15 +277,15 @@ test('project deletion revalidates untouched targets after an expired preview wi
   if(name==='confirm_archive_deletion'){confirmations++;throw 'Deletion preview expired; preview again';}
   const id=args.sessionIds[0];
   if(args.validateOnly){
-   if(unsafe&&id==='later')throw Error('Unsafe deletion file');
+   if(unsafe&&args.sessionIds.includes('later'))throw Error('Unsafe deletion file');
    return;
   }
-  return {preview_id:id,session_ids:[id]};
+  return {preview_id:id,session_ids:args.sessionIds};
  };
  h.bindings.prepareSessionDeletion=async()=>{};
- for(const name of ['previewSessionDeletion','preflightProjectDeletion','deleteSessionTarget'])h.bindings[name]=actual(name,h.bindings);
+ projectArchiveCallbacks(h.bindings);
  await h.run();
- assert.equal(targets[0].previewId,null);
+ assert.equal(h.intent.pendingBatch.previewId,null);
  unsafe=true;
  await h.run();
  assert.equal(confirmations,1);
@@ -127,7 +294,8 @@ test('project deletion revalidates untouched targets after an expired preview wi
 function deletionFixture(invoke){const target={id:'s-one',title:'One',archived:false,previewId:null};const calls=[],deleted=[],errors=[];let closed=0;
  const bindings={canArchiveSession,sessionDeleteRef:{current:target},sessionDeleteBusyRef:{current:false},projectDeleteBusyRef:{current:false},isMainWindow:true,setSessionDeleteBusy(){},setTimeout:callback=>callback(),setSessionDeleteError:e=>errors.push(e),invoke:async(name,args)=>{calls.push([name,args]);if(name==='get_session'){const value=await invoke(name,args);return value??{summary:{session_id:args.sessionId},status:'succeeded',agent:{inbox:[]}};}return invoke(name,args);},clearDeletedSessionNames:ids=>deleted.push(...ids),refreshHistory:async()=>calls.push(['refresh']),closeSessionDeletion:()=>closed++};
  bindings.prepareSessionDeletion=target=>actual('prepareSessionDeletion',bindings)(target);
- bindings.previewSessionDeletion=target=>actual('previewSessionDeletion',bindings)(target);
+ bindings.previewArchiveDeletion=actual('previewArchiveDeletion',bindings);
+ bindings.deleteArchiveBatch=actual('deleteArchiveBatch',bindings);
  bindings.deleteSessionTarget=target=>actual('deleteSessionTarget',bindings)(target);return {target,bindings,calls,deleted,errors,get closed(){return closed;},run:()=>actual('confirmSessionDeletion',bindings)()};}
 test('session deletion uses the captured ID, confirms its exact preview, and cleans actual IDs only',async()=>{
  const h=deletionFixture(async name=>name==='preview_archive_deletion'?{preview_id:'token',session_ids:['s-one']}:name==='confirm_archive_deletion'?{deleted_ids:['s-one'],complete:true,issues:[]}:null);
@@ -244,14 +412,14 @@ test('expired deletion preview can be regenerated on retry',async()=>{
  let attempts=0;const h=deletionFixture(async name=>name==='preview_archive_deletion'?{preview_id:'token',session_ids:['s-one']}:name==='confirm_archive_deletion'?(attempts++===0?Promise.reject('Deletion preview expired; preview again'):{deleted_ids:['s-one'],complete:true}):null);
  await h.run();assert.equal(h.target.previewId,null);await h.run();assert.equal(h.closed,1);assert.equal(h.calls.filter(([n])=>n==='preview_archive_deletion').length,2);
 });
-test('project deletion retry keeps completed targets and failed target preview',async()=>{
+test('project deletion retry keeps the token after a partially completed batch',async()=>{
  const h=projectDeletionFixture();let scans=0,attempts=0;
  h.bindings.collectProjectDeletionTargets=async()=>scans++?[]:[{id:'a',archived:true},{id:'b',archived:true}];
- h.bindings.invoke=async(name,args)=>name==='preview_archive_deletion'?{preview_id:args.sessionIds[0],session_ids:args.sessionIds}:args.previewId==='b'&&attempts++===0?{deleted_ids:[],complete:false}:{deleted_ids:[args.previewId],complete:true};
+ h.bindings.invoke=async(name,args)=>name==='preview_archive_deletion'?{preview_id:'token',session_ids:args.sessionIds}:attempts++===0?{deleted_ids:['a'],complete:false}:{deleted_ids:['a','b'],complete:true};
  h.bindings.clearDeletedSessionNames=ids=>h.deleted.push(...ids);
- h.bindings.prepareSessionDeletion=actual('prepareSessionDeletion',h.bindings);h.bindings.previewSessionDeletion=actual('previewSessionDeletion',h.bindings);
- h.bindings.deleteSessionTarget=target=>actual('deleteSessionTarget',h.bindings)(target);
- await h.run();assert.deepEqual(h.deleted,['a']);assert.equal(h.closed,0);await h.run();assert.deepEqual(h.deleted,['a','b']);assert.equal(h.closed,1);
+ projectArchiveCallbacks(h.bindings);
+ await h.run();assert.deepEqual(h.deleted,['a']);assert.equal(h.closed,0);assert.equal(h.intent.pendingBatch.previewId,'token');
+ await h.run();assert.deepEqual([...new Set(h.deleted)],['a','b']);assert.equal(h.closed,1);
 });
 test('project storage failure preserves retry and cancel while deleting keeps intent',async()=>{
  const h=projectDeletionFixture();h.bindings.commitProjects=()=>{throw Error('storage');};await h.run();assert.equal(h.closed,0);assert.equal(h.rows.length,2);

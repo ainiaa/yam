@@ -692,7 +692,7 @@ pub(crate) fn validate_command(command: &str, args: &serde_json::Value) -> Resul
     if command == "set_history_policy" && !args["auto_archive_30_days"].is_boolean() {
         return Err("Invalid retention policy".into());
     }
-    if command == "preview_archive_deletion"
+    if matches!(command, "preview_archive_deletion" | "preview_project_deletion")
         && args["session_ids"].as_array().is_none_or(|ids| {
             ids.is_empty()
                 || ids.len() > 20
@@ -715,9 +715,10 @@ pub(crate) fn validate_command(command: &str, args: &serde_json::Value) -> Resul
         return Err("Invalid deletion preview".into());
     }
     if command == "get_git_context"
-        && args["path"]
+        && (args["path"]
             .as_str()
             .is_none_or(|path| path.is_empty() || path.len() > 4096 || path.contains('\0'))
+            || args.get("include_worktrees").is_some_and(|value| !value.is_boolean()))
     {
         return Err("Invalid Git directory argument".into());
     }
@@ -738,6 +739,9 @@ pub(crate) fn validate_command(command: &str, args: &serde_json::Value) -> Resul
                 .map_err(|_| "Invalid launch defaults")?;
     }
     if command == "create_session" {
+        if args.get("opencode_v2_required").is_some_and(|value| value.as_bool() != Some(true)) {
+            return Err("Invalid background command arguments".into());
+        }
         let provider_required = args.get("launch").is_some_and(|launch| {
             launch.get("provider").is_some_and(|value| !value.is_null())
                 || launch
@@ -1659,11 +1663,17 @@ mod tests {
         assert!(
             validate_command("get_git_context", &serde_json::json!({"path":"/fixture"})).is_ok()
         );
+        assert!(validate_command(
+            "get_git_context",
+            &serde_json::json!({"path":"/fixture","include_worktrees":true}),
+        )
+        .is_ok());
         for value in [
             serde_json::json!({}),
             serde_json::json!({"path":3}),
             serde_json::json!({"path":""}),
             serde_json::json!({"path":"/fixture","command":"status"}),
+            serde_json::json!({"path":"/fixture","include_worktrees":"true"}),
             serde_json::json!({"path":"x".repeat(4097)}),
         ] {
             assert!(validate_command("get_git_context", &value).is_err());
@@ -2005,6 +2015,16 @@ mod tests {
     }
     #[test]
     fn t04_archive_rpc_validates_only_bounded_id_and_page_arguments() {
+        assert!(validate_command(
+            "preview_project_deletion",
+            &serde_json::json!({"session_ids":["s-valid"],"validate_only":true})
+        )
+        .is_ok());
+        assert!(validate_command(
+            "preview_project_deletion",
+            &serde_json::json!({"session_ids":["../s-valid"]})
+        )
+        .is_err());
         assert!(validate_command(
             "archive_session",
             &serde_json::json!({"session_id":"s-valid"})
@@ -3614,6 +3634,7 @@ mod cli_event_tests {
             ..Default::default()
         };
         agent.inbox.push(super::super::agent_events::AgentReceipt {
+            arrival_revision: 0,
             permission_key: None,
             id: "SECRET_RECEIPT".into(),
             revision: 1,

@@ -9,10 +9,49 @@ function fixture({error,restricted=false,notice,persistAt=Infinity,now,onDiscove
  const pi={getActiveTools:()=>restricted?['read']:['read','bash','edit','write'],registerProvider:(...v)=>providers.push(v),appendEntry:(customType,data)=>{if(++writes>=persistAt)throw Error('receipt disk write failed');entries.push({type:'custom',customType,data});},registerCommand:(n,c)=>commands[n]=c};
  const ctx={cwd:'/repo',ui:{setStatus(){},notify(){},confirm:async()=>true},isIdle:()=>true,sessionManager:{getBranch:()=>entries,getSessionFile:()=>'/owned/parent.jsonl'},modelRegistry:{isUsingOAuth:()=>true,getAll:()=>[original,...extraModels]}};
  const createStream=()=>{let resolve;const promise=new Promise(r=>resolve=r);return {events:[],push(e){this.events.push(e);if(e.type==='done')resolve(e.message);if(e.type==='error')resolve(e.error);},end(){},result:()=>promise};};
- const bridge=api.createNativeCodex?.(pi,{now,createStream,getTools:c=>c.tools??[],getSystemPrompt:c=>c.systemPrompt??c.messages.filter(m=>m.role==='system').map(m=>m.content).join('\n'),loadModels,executable:configuredExecutable,discover:discovery??(async()=>{onDiscover?.();return [profile];}),execute:async(a,o)=>{calls.push({a,o});if(onExecute)return onExecute(o);o.onLine?.(JSON.stringify({type:'thread.started',thread_id:id}));if(notice)o.onLine?.(JSON.stringify({type:'item.completed',item:{type:notice}}));if(error)throw typeof error==='string'?Error(error):error;return {text:'native commentary\nFinal answer',finalText:'Final answer',sessionId:id,usage:{input_tokens:20,cached_input_tokens:5,output_tokens:4}};}});
+ const bridge=api.createNativeCodex?.(pi,{now,createStream,getTools:c=>c.tools??[],getSystemPrompt:c=>c.systemPrompt??c.messages.filter(m=>m.role==='system').flatMap(m=>[m.content,...Object.values(m.sections??{})]).join('\n'),loadModels,executable:configuredExecutable,discover:discovery??(async()=>{onDiscover?.();return [profile];}),execute:async(a,o)=>{calls.push({a,o});if(onExecute)return onExecute(o);o.onLine?.(JSON.stringify({type:'thread.started',thread_id:id}));if(notice)o.onLine?.(JSON.stringify({type:'item.completed',item:{type:notice}}));if(error)throw typeof error==='string'?Error(error):error;return {text:'native commentary\nFinal answer',finalText:'Final answer',sessionId:id,usage:{input_tokens:20,cached_input_tokens:5,output_tokens:4}};}});
  return {bridge,entries,calls,providers,commands,ctx,original,profile};
 }
 const context={messages:[{role:'user',content:'Write the article with a cover'}],tools:[{name:'read'}]};
+test('lightweight requests call the selected model with conversation and instructions, omitting tool-only sections',async()=>{
+ const f=fixture();
+ await f.bridge.initialize(f.ctx);
+ for(const question of ['Hi','What is HTTP 404?','Translate this: good morning']){
+  const observed=[];
+  f.bridge.observeExecution(value=>observed.push(value));
+  f.bridge.beginTurn(f.ctx);
+  f.bridge.setRoute({mode:'readonly',compactContext:true});
+  const model=f.bridge.resolveModel(f.ctx,f.original);
+  const sections={rules:'PROJECT_RULES',docs:'DOCS',skills:'SKILL_CATALOG'.repeat(2600),tools:'TOOL_CATALOG',mcp_servers:'MCP_CATALOG',project_context:'PROJECT_CONTEXT',custom:'CUSTOM_RULE'};
+  const transcript={...context,messages:[{role:'system',content:'USER_RULE',sections},{role:'assistant',content:'PREVIOUS_REPLY'},{role:'user',content:question}]};
+  const answer=await f.bridge.stream(model,transcript,{reasoning:'medium'}).result();
+  const {a,o}=f.calls.at(-1);
+  assert.equal(answer.provider,'yam-codex');assert.equal(answer.model,model.id);
+  assert.equal(a.thinking,'medium');
+  assert.equal(o.mode,'readonly');
+  assert.equal(o.resume,null);
+  assert.doesNotMatch(o.prompt,/SKILL_CATALOG|TOOL_CATALOG|MCP_CATALOG/);
+  for(const retained of ['PROJECT_RULES','DOCS','PROJECT_CONTEXT','CUSTOM_RULE','USER_RULE','PREVIOUS_REPLY',question])assert.ok(o.prompt.includes(retained));
+  assert.ok(o.prompt.length<1000);
+  assert.equal(observed.at(-1).stage,'completed');
+  assert.equal(observed.at(-1).handoff.characters,o.prompt.length);
+ }
+ assert.equal(f.calls.length,3);
+ assert.equal(f.entries.length,0);
+});
+test('native business work and classifier-specific instructions retain their context',async()=>{
+ const f=fixture();
+ await f.bridge.initialize(f.ctx);
+ const model=f.bridge.resolveModel(f.ctx,f.original);
+ for(const [mode,options] of [['task',{}],['readonly',{toolChoice:'none'}]]){
+  f.bridge.beginTurn(f.ctx);
+  f.bridge.setRoute({mode,compactContext:mode==='readonly'});
+  const transcript={...context,messages:[{role:'system',content:'CLASSIFIER_CONTRACT',sections:{skills:'SKILL_CATALOG'}},...context.messages]};
+  assert.equal((await f.bridge.stream(model,transcript,options).result()).stopReason,'stop');
+  assert.equal(f.calls.at(-1).o.mode,mode);
+  assert.match(f.calls.at(-1).o.prompt,/SKILL_CATALOG/);
+ }
+});
 test('native execution diagnostics distinguish discovery, startup, first reply and completion without task content',async()=>{
  let clock=0;const observed=[],f=fixture({now:()=>clock,onDiscover:()=>clock=20,onExecute:o=>{clock=60;o.onLine(JSON.stringify({type:'thread.started',thread_id:id}));clock=90;o.onLine(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'PRIVATE_REPLY'}}));clock=100;return {finalText:'Done',sessionId:id};}});
  await f.bridge.initialize(f.ctx);f.bridge.observeExecution(value=>observed.push(structuredClone(value)));f.bridge.beginTurn(f.ctx);clock=0;

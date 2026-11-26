@@ -164,7 +164,7 @@ fn validate_settings(value: &Value, template: bool) -> Result<(), String> {
             }
             if key == "adapter"
                 && ![
-                    "shell", "custom", "codex", "claude", "gemini", "opencode", "pi", "omp",
+                    "shell", "custom", "codex", "claude", "gemini", "opencode", "pi", "omp", "dsh",
                 ]
                 .contains(&text)
             {

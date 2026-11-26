@@ -26,8 +26,8 @@ test('the primary new-session button opens the same session dialog',()=>{
  assert.equal(entries.length,2,'one primary entry plus the project action');
  for(const entry of entries){
   const click=entry.openingElement.attributes.properties.find(a=>a.name?.getText(source)==='onClick').initializer.expression;
-  const calls=[];new Function('newSession','project',ts.transpile('return ('+click.getText(source)+');',{target:ts.ScriptTarget.ES2022}))(path=>calls.push(path),{path:'/project'})();
-  assert.deepEqual(calls,[entry.getText(source).includes('project.path')?'/project':undefined]);assert.match(entry.getText(source),/New session/);
+  const calls=[];new Function('newSession','project','closeInbox',ts.transpile('return ('+click.getText(source)+');',{target:ts.ScriptTarget.ES2022}))(path=>calls.push(path),{path:'/project'},()=>calls.push('close inbox'))();
+  assert.deepEqual(calls,entry.getText(source).includes('project.path')?['/project']:['close inbox',undefined]);assert.match(entry.getText(source),/New session/);
  }
  assert.equal(buttons.filter(n=>n.openingElement.attributes.properties.some(a=>a.name?.getText(source)==='className'&&a.initializer?.text==='new-session-button')).length,1);
  assert.equal(source.text.includes('New Agent / command'),false);
@@ -74,8 +74,8 @@ test('secondary window preserves the available CLI selection without redirecting
  const result=preparation({secondary:true,preferred:'codex'});assert.equal(result.draft.adapter,'codex');assert.equal(result.opens,1);assert.deepEqual(result.errors,[]);
 });
 
-test('startup control uses a program label that includes Terminal',()=>{
- const select=nodes(n=>ts.isJsxElement(n)&&n.openingElement.tagName.getText(source)==='div'&&n.openingElement.attributes.properties.some(a=>a.name?.getText(source)==='aria-label'&&a.initializer?.text==='Startup program'))[0];assert.ok(select);assert.match(select.getText(source),/Terminal/);
+test('startup control uses the same CLI names as session rows',()=>{
+ const select=nodes(n=>ts.isJsxElement(n)&&n.openingElement.tagName.getText(source)==='div'&&n.openingElement.attributes.properties.some(a=>a.name?.getText(source)==='aria-label'&&a.initializer?.text==='Startup program'))[0];assert.ok(select);assert.match(select.getText(source),/sessionCliName\(adapter\.id\)/);
 });
 
 test('directory picker records an explicit override so profile defaults cannot replace the selection',async()=>{

@@ -119,11 +119,15 @@ pub(crate) async fn open_external_terminal(
             &descriptor.instance,
         )?;
         let client = super::background::Client::new(descriptor)?;
-        let record = client.call("cli_show", serde_json::json!({"session_id":session_id}))?;
-        if record["session_id"] != session_id
-            || !matches!(record["status"].as_str(), Some("starting" | "running"))
+        let record: super::SessionRecord = serde_json::from_value(client.call("get_session", serde_json::json!({"session_id":session_id}))?)
+            .map_err(|_| "Managed session is unavailable")?;
+        if record.summary.session_id != session_id
+            || !matches!(record.status.as_str(), "starting" | "running")
         {
             return Err("The managed session is no longer running".into());
+        }
+        if record.summary.launch.as_ref().is_some_and(super::cli_conversation::enabled) {
+            return Err("Open this session in the YAM conversation view".into());
         }
         open(&terminal, &command)
     })

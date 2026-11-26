@@ -124,7 +124,7 @@ test('owner preparation reuses the executable resolved for the native launch',()
  const end=rust.indexOf('    let summary = SessionSummary {',start);
  assert.ok(start>=0&&end>start);
  const setup=rust.slice(start,end);
- assert.equal((setup.match(/lookup_executable\(&launch\.adapter\)/g)??[]).length,1,'one executable resolution is shared by launch and hook/version preparation');
+ assert.equal((setup.match(/let executable = lookup_executable\(&launch\.adapter\)/g)??[]).length,1,'one executable resolution is shared by launch and hook/version preparation');
 });
 
 test('runtime disclosure exposes native identity and safe credential source while refusing effective model claims',()=>{

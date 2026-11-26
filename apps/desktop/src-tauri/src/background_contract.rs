@@ -50,7 +50,7 @@ pub(super) fn command_fields(
             &["session_id", "adapter", "mode", "extra", "cwd"],
             &["session_id", "adapter", "mode", "extra", "cwd"],
         ),
-        "pi_routing_control" => (
+        "pi_routing_control" | "managed_conversation_control" => (
             &["session_id", "generation", "request"],
             &["session_id", "generation", "request"],
         ),
@@ -59,7 +59,9 @@ pub(super) fn command_fields(
         "cli_start" => (&["request_key", "start"], &["request_key", "start"]),
         "cli_events" => (&["cursor"], &["cursor"]),
         "set_history_policy" => (&["auto_archive_30_days"], &["auto_archive_30_days"]),
-        "preview_archive_deletion" => (&["session_ids", "validate_only"], &["session_ids"]),
+        "preview_archive_deletion" | "preview_project_deletion" => {
+            (&["session_ids", "validate_only"], &["session_ids"])
+        }
         "cancel_archive_deletion_preview" | "confirm_archive_deletion" => {
             (&["preview_id"], &["preview_id"])
         }
@@ -90,6 +92,7 @@ pub(super) fn command_fields(
         "set_agent_notification_context" => {
             (&["selected", "paused", "pause_revision"], &["selected"])
         }
+        "read_all_agent_receipts" => (&["snapshot"], &["snapshot"]),
         "read_agent_receipt" => (
             &["session_id", "receipt", "revision", "only_current"],
             &["session_id", "receipt", "revision"],
@@ -114,7 +117,7 @@ pub(super) fn command_fields(
         ),
         "create_worktree" | "preview_worktree_cleanup" => (&["attempt"], &["attempt"]),
         "cleanup_worktree" => (&["attempt", "preview"], &["attempt", "preview"]),
-        "get_git_context" => (&["path"], &["path"]),
+        "get_git_context" => (&["path", "include_worktrees"], &["path"]),
         "preview_project_config" => (&["cwd"], &["cwd"]),
         "trust_project_config" => (&["cwd", "preview"], &["cwd", "preview"]),
         "set_launch_defaults" => (&["defaults"], &["defaults"]),
@@ -127,6 +130,7 @@ pub(super) fn command_fields(
                 "project_config",
                 "worktree_attempt",
                 "provider_protocol",
+                "opencode_v2_required",
                 "shell",
                 "env_refs",
                 "directory_reporting",

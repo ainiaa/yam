@@ -1058,6 +1058,18 @@ fn compatible_opencode_version(output: &str) -> bool {
     // ponytail: OpenCode has no plugin capability query; confirm native message/event binding at launch.
     values.is_some_and(|v| v[0] == 1 && (v[1], v[2]) >= (18, 34))
 }
+
+pub(super) fn opencode_v2_version(executable: &std::path::Path) -> Option<String> {
+    measured_version_checked(executable.as_os_str(), &[], |output| {
+        let version = output.strip_prefix("opencode ").unwrap_or(output);
+        let version = version.strip_prefix('v').unwrap_or(version);
+        let mut parts = version.split('.');
+        parts.next() == Some("2")
+            && parts.next().is_some_and(|part| part.parse::<u32>().is_ok())
+            && parts.next().is_some_and(|part| part.parse::<u32>().is_ok())
+            && parts.next().is_none()
+    }).ok()
+}
 fn opencode_config(original: Option<&str>, plugin: &str) -> Result<String, String> {
     let mut value: serde_json::Value =
         serde_json::from_str(original.filter(|s| !s.is_empty()).unwrap_or("{}"))

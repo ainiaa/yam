@@ -42,20 +42,35 @@ function reviewStorage(){
 }
 function feedbackFixture(storage=reviewStorage()){
  const body=compileFeedback(readFileSync(new URL('../src/ReviewFeedback.tsx',import.meta.url),'utf8'));
- const slots=[],effects=[];let at=0,queue=[],tree;const fills=[];
+ const slots=[],effects=[];let at=0,queue=[],tree;const fills=[],copies=[];
+ const clipboard={writeText:async text=>copies.push(text)};
  const React={createElement:(type,props,...children)=>({type,props:{...props,children:children.flat(Infinity)}})};
  const useRef=value=>{const i=at++;return slots[i]??(slots[i]={current:value});};
  const useState=value=>{const i=at++;if(!(i in slots))slots[i]=typeof value==='function'?value():value;return[slots[i],v=>slots[i]=typeof v==='function'?v(slots[i]):v];};
  const useEffect=(fn,deps)=>{const i=at++;if(!effects[i]||deps.some((v,k)=>v!==effects[i].deps[k]))queue.push(()=>{effects[i]?.cleanup?.();effects[i]={deps,cleanup:fn()};});};
- const scope={React,useRef,useState,useEffect,...review,t:v=>v};
+ const scope={React,useRef,useState,useEffect,...review,t:v=>v,navigator:{clipboard}};
  const component=new Function(...Object.keys(scope),body+';return ReviewFeedback;')(...Object.values(scope));
  const props={active:true,origin:reviewOrigin(record()),ready:true,location:anchoredLocation,storage,onCheck:async(_origin,locations)=>locations.map(()=> 'current'),onFill:async(...args)=>fills.push(args)};
  const nodes=n=>[n,...(n?.props?.children??[]).flatMap(c=>c&&typeof c==='object'?nodes(c):[])];
  const render=()=>{at=0;tree=component(props);const batch=queue;queue=[];batch.forEach(fn=>fn());};
  const button=label=>nodes(tree).find(n=>n.type==='button'&&n.props.children.filter(c=>typeof c==='string').join('')===label);
  const settle=async()=>{await new Promise(r=>setImmediate(r));render();};
- render();return{props,fills,render,settle,button,field:()=>nodes(tree).find(n=>n.type==='textarea'),text:()=>JSON.stringify(tree),cleanup:()=>effects.forEach(e=>e?.cleanup?.())};
+ render();return{props,fills,copies,clipboard,render,settle,button,field:()=>nodes(tree).find(n=>n.type==='textarea'),text:()=>JSON.stringify(tree),cleanup:()=>effects.forEach(e=>e?.cleanup?.())};
 }
+
+test('an unready original CLI permits copying the saved preview without attempting to fill or clearing it',async()=>{
+ const f=feedbackFixture();f.props.ready=false;f.render();
+ f.field().props.onChange({target:{value:'check the connection'}});f.render();await f.settle();
+ assert.equal(f.button('Fill original CLI input').props.disabled,true);
+ await f.button('Copy feedback draft').props.onClick();f.render();
+ assert.match(f.copies[0],/check the connection/);
+ assert.deepEqual(f.fills,[]);assert.equal(f.field().props.value,'check the connection');
+ assert.match(f.text(),/original CLI is not ready/i);
+ f.clipboard.writeText=async()=>{throw Error('clipboard denied');};
+ await f.button('Copy feedback draft').props.onClick();f.render();
+ assert.match(f.text(),/could not copy/i);
+ assert.equal(f.field().props.value,'check the connection');f.cleanup();
+});
 test('reopening review restores queued notes and draft with the original session binding',()=>{
  const storage=reviewStorage(),first=feedbackFixture(storage);
  first.field().props.onChange({target:{value:'saved comment'}});first.render();

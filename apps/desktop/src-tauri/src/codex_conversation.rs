@@ -390,7 +390,7 @@ fn home_stamp(home: &Path) -> Result<(u128, u128), String> {
     }
     Ok((stamps[0], stamps[1]))
 }
-fn native_home() -> Result<(PathBuf, String), String> {
+pub(crate) fn native_home() -> Result<(PathBuf, String), String> {
     let home = std::env::var_os("CODEX_HOME")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
@@ -637,7 +637,7 @@ pub(crate) fn cancel_codex_conversation(
     Ok(())
 }
 fn read_page(
-    mut command: Command,
+    command: Command,
     id: &Identity,
     cursor: Option<&str>,
     limit: u16,
@@ -656,7 +656,69 @@ fn read_page(
     if home_stamp(&id.home)? != id.storage {
         return Err("conversation_identity_changed".into());
     }
-    command.current_dir(&id.cwd).env_clear();
+    read_app_server(command, &id.home, &id.cwd, cancel, deadline, |rpc| {
+        let meta = rpc(
+            "thread/read",
+            json!({"threadId":id.thread,"includeTurns":false}),
+        )?;
+        let t = &meta["thread"];
+        if t["historyMode"] != "paginated" {
+            return Err("conversation_unsupported".into());
+        }
+        if t["id"] != id.thread
+            || t["modelProvider"] != id.provider
+            || t["cwd"]
+                .as_str()
+                .and_then(|s| Path::new(s).canonicalize().ok())
+                .as_ref()
+                != Some(&id.cwd)
+        {
+            return Err("conversation_identity_changed".into());
+        }
+        let mut params = json!({"threadId":id.thread,"limit":limit,"sortDirection":direction});
+        if let Some(c) = cursor {
+            params["cursor"] = json!(c)
+        }
+        let page = rpc("thread/items/list", params)?;
+        let data = page["data"]
+            .as_array()
+            .filter(|d| d.len() <= limit as usize)
+            .ok_or("conversation_invalid_response")?;
+        let mut seen = HashSet::new();
+        let mut items = Vec::new();
+        for row in data {
+            let item = project(row)?;
+            if !seen.insert((item.turn_id.clone(), item.id.clone())) {
+                return Err("conversation_invalid_response".into());
+            }
+            items.push(item)
+        }
+        let next = match page.get("nextCursor") {
+            Some(Value::Null) => None,
+            Some(Value::String(s))
+                if !s.is_empty() && s.len() <= 8192 && Some(s.as_str()) != cursor =>
+            {
+                Some(s.clone())
+            }
+            _ => return Err("conversation_invalid_response".into()),
+        };
+        check(cancel, deadline)?;
+        Ok(RawPage { items, next })
+    })
+}
+
+pub(crate) type ReadRpc<'a> = dyn FnMut(&str, Value) -> Result<Value, String> + 'a;
+
+pub(crate) fn read_app_server<T>(
+    mut command: Command,
+    home: &Path,
+    cwd: &Path,
+    cancel: &AtomicBool,
+    deadline: Instant,
+    read: impl FnOnce(&mut ReadRpc<'_>) -> Result<T, String>,
+) -> Result<T, String> {
+    check(cancel, deadline)?;
+    command.current_dir(cwd).env_clear();
     for name in [
         "PATH",
         "TMPDIR",
@@ -671,7 +733,7 @@ fn read_page(
         }
     }
     command
-        .env("CODEX_HOME", &id.home)
+        .env("CODEX_HOME", home)
         .env("NO_PROXY", "*")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -773,53 +835,7 @@ fn read_page(
             "initialize",
             json!({"clientInfo":{"name":"yam-history","version":"0.1.0"},"capabilities":{"experimentalApi":false}}),
         )?;
-        let meta = rpc(
-            "thread/read",
-            json!({"threadId":id.thread,"includeTurns":false}),
-        )?;
-        let t = &meta["thread"];
-        if t["historyMode"] != "paginated" {
-            return Err("conversation_unsupported".into());
-        }
-        if t["id"] != id.thread
-            || t["modelProvider"] != id.provider
-            || t["cwd"]
-                .as_str()
-                .and_then(|s| Path::new(s).canonicalize().ok())
-                .as_ref()
-                != Some(&id.cwd)
-        {
-            return Err("conversation_identity_changed".into());
-        }
-        let mut params = json!({"threadId":id.thread,"limit":limit,"sortDirection":direction});
-        if let Some(c) = cursor {
-            params["cursor"] = json!(c)
-        }
-        let page = rpc("thread/items/list", params)?;
-        let data = page["data"]
-            .as_array()
-            .filter(|d| d.len() <= limit as usize)
-            .ok_or("conversation_invalid_response")?;
-        let mut seen = HashSet::new();
-        let mut items = Vec::new();
-        for row in data {
-            let item = project(row)?;
-            if !seen.insert((item.turn_id.clone(), item.id.clone())) {
-                return Err("conversation_invalid_response".into());
-            }
-            items.push(item)
-        }
-        let next = match page.get("nextCursor") {
-            Some(Value::Null) => None,
-            Some(Value::String(s))
-                if !s.is_empty() && s.len() <= 8192 && Some(s.as_str()) != cursor =>
-            {
-                Some(s.clone())
-            }
-            _ => return Err("conversation_invalid_response".into()),
-        };
-        check(cancel, deadline)?;
-        Ok(RawPage { items, next })
+        read(&mut rpc)
     })();
     #[cfg(unix)]
     unsafe {

@@ -4,6 +4,7 @@ use tauri::{
     Emitter, Manager,
 };
 const ACTIONS: &[&str] = &[
+    "about",
     "appearance",
     "new",
     "second-window",
@@ -56,6 +57,13 @@ fn group(
     }
     Ok(menu)
 }
+fn replace_about(app: &tauri::AppHandle, menu: &Submenu<tauri::Wry>) -> tauri::Result<()> {
+    menu.remove_at(0)?;
+    menu.insert(
+        &MenuItem::with_id(app, "yam-menu-about", "About YAM", true, None::<&str>)?,
+        0,
+    )
+}
 pub(super) fn build(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let defaults = Menu::default(app)?;
     let menu = Menu::new(app)?;
@@ -67,8 +75,11 @@ pub(super) fn build(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
             if submenu.id().as_ref() == tauri::menu::WINDOW_SUBMENU_ID {
                 windows = Some(submenu);
             } else if submenu.id().as_ref() == tauri::menu::HELP_SUBMENU_ID {
+                #[cfg(not(target_os = "macos"))]
+                replace_about(app, &submenu)?;
                 help = Some(submenu);
             } else if cfg!(target_os = "macos") && index == 0 {
+                replace_about(app, &submenu)?;
                 let count = submenu.items()?.len();
                 if count > 0 {
                     submenu.remove_at(count - 1)?;

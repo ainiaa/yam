@@ -25,6 +25,7 @@ test('delivery evidence buttons open the current task files, changes and recorde
  const {readFileSync}=await import('node:fs');
  const {default:ts}=await import('typescript');
  const source=readFileSync(new URL('../src/App.tsx',import.meta.url),'utf8');
+ assert.match(source,/taskDeliveryNotice\(currentAgent,sessionStatus,session\?\.launch\?\.mode==="interactive"\)/);
  const ast=ts.createSourceFile('App.tsx',source,ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
  const buttons=[];
  function visit(node){
@@ -44,6 +45,18 @@ test('delivery evidence buttons open the current task files, changes and recorde
   action();
  }
  assert.deepEqual(calls,[['setProjectToolsTab','changes'],['setProjectToolsPath','/task'],['setProjectToolsOpen',true],['setProjectToolsTab','files'],['setProjectToolsPath','/task'],['setProjectToolsOpen',true],['setLogSearchOpen',true]]);
+});
+
+test('ordinary interactive terminal replies leave the terminal clear while warnings remain visible',()=>{
+ const agent={phase:'response_finished',integration:'connected',inbox:[]};
+ assert.equal(taskDeliveryNotice(agent,'running',true),null);
+ assert.match(taskDeliveryNotice(agent,'running',false),/response available/);
+ for(const phase of ['needs_attention','failed','interrupted'])
+  assert.match(taskDeliveryNotice({...agent,phase},'running',true),/not verified by YAM/);
+ for(const status of ['failed','stopped','needs_attention'])
+  assert.match(taskDeliveryNotice(undefined,status,true),/not verified by YAM/);
+ const shell={phase:'shell',integration:'disconnected',generation:'gen',turn_id:'turn',inbox:[{id:'gen:turn:TurnComplete',turn_id:'turn',kind:'response_finished'}]};
+ assert.equal(taskDeliveryNotice(shell,'running',true),null);
 });
 
 test('a new run with no result cannot borrow an earlier generation or turn receipt',()=>{

@@ -124,6 +124,10 @@ pub(crate) fn stage(root: &Path) -> Result<PathBuf, String> {
             include_str!("../../../../extensions/omp-chatgpt/desktop.mjs"),
         ),
         (
+            "extensions/omp-chatgpt/desktop-terminal.yml",
+            include_str!("../../../../extensions/omp-chatgpt/desktop-terminal.yml"),
+        ),
+        (
             "apps/desktop/src-tauri/pi/task-rules.mjs",
             include_str!("../pi/task-rules.mjs"),
         ),
@@ -135,6 +139,8 @@ pub(crate) fn stage(root: &Path) -> Result<PathBuf, String> {
             "apps/desktop/src-tauri/pi/failure.mjs",
             include_str!("../pi/failure.mjs"),
         ),
+        ("apps/desktop/src-tauri/pi/conversation.mjs", include_str!("../pi/conversation.mjs")),
+        ("apps/desktop/src-tauri/pi/control.mjs", include_str!("../pi/control.mjs")),
     ];
     let hash = format!(
         "{:x}",

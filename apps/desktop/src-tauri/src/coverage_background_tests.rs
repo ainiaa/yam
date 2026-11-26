@@ -1147,6 +1147,49 @@ fn rust85_owner_history_commands_preserve_policy_paging_and_notification_fences(
             .items
             .is_empty()
     );
+    {
+        let history = &fixture.session.history;
+        let mut records = history.lock_records().unwrap();
+        records[0].agent.inbox.push(crate::agent_events::AgentReceipt {
+            id: "receipt".into(),
+            revision: 1,
+            arrival_revision: 0,
+            turn_id: "turn".into(),
+            kind: "response_finished".into(),
+            permission_key: None,
+            delivery: "accepted".into(),
+            read: false,
+            error: None,
+        });
+        history.save_locked(&records).unwrap();
+    }
+    let page = crate::list_unread_receipts(handle.clone(), manager.clone(), Default::default())
+        .unwrap();
+    assert_eq!(page.unread_total, 1);
+    super::validate_command(
+        "read_all_agent_receipts",
+        &serde_json::json!({"snapshot":page.revision}),
+    )
+    .unwrap();
+    assert!(super::validate_command("read_all_agent_receipts", &serde_json::json!({})).is_err());
+    assert_eq!(
+        crate::read_all_agent_receipts(handle.clone(), manager.clone(), page.revision).unwrap(),
+        1
+    );
+    assert!(manager
+        .relay
+        .lock()
+        .unwrap()
+        .poll(0)
+        .events
+        .iter()
+        .any(|event| event.name == "inbox-updated"));
+    assert_eq!(
+        crate::list_unread_receipts(handle.clone(), manager.clone(), Default::default())
+            .unwrap()
+            .unread_total,
+        0
+    );
     assert_eq!(
         crate::next_attention(handle.clone(), manager.clone(), None).unwrap(),
         None
@@ -1421,6 +1464,7 @@ fn rust85_owner_git_wrappers_fail_without_client_and_query_only_a_private_non_re
     let context = tauri::async_runtime::block_on(crate::get_git_context(
         manager,
         fixture.root.to_string_lossy().into(),
+        None,
     ))
     .unwrap();
     assert!(serde_json::to_value(context).unwrap()["root"].is_null());
@@ -1517,6 +1561,12 @@ fn rust85_owner_history_proxy_propagates_authenticated_failure_without_local_mut
         Some("owned-proxy-refusal")
     );
     assert_eq!(
+        crate::read_all_agent_receipts(handle.clone(), manager.clone(), "earlier:2".into())
+            .err()
+            .as_deref(),
+        Some("owned-proxy-refusal")
+    );
+    assert_eq!(
         crate::next_attention(handle.clone(), manager.clone(), Some(id.clone()))
             .err()
             .as_deref(),
@@ -1577,7 +1627,11 @@ fn rust85_owner_history_proxy_propagates_authenticated_failure_without_local_mut
         Some("owned-proxy-refusal")
     );
     let recorded = requests.lock().unwrap();
-    assert_eq!(recorded.len(), 18);
+    assert_eq!(recorded.len(), 19);
+    assert!(recorded.contains(&(
+        "read_all_agent_receipts".into(),
+        serde_json::json!({"snapshot":"earlier:2"})
+    )));
     assert_eq!(
         recorded[1],
         (

@@ -2,6 +2,7 @@ import {englishUiRead} from './fixtures/english-ui-source.mjs';
 const readFileSync=(...args)=>englishUiRead(rawReadFileSync,...args);
 import './fixtures/i18n-test-init.mjs';
 import {supportsProvider,providerPreset,providerChoice} from "../src/provider-config.ts";
+import {supportsProcessConversation,usesNativeConversation} from '../src/managed-conversation.ts';
 import * as providerConfig from "../src/provider-config.ts";
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
@@ -60,7 +61,7 @@ function changeActualCli(adapter,provider,target,previousEdits={}) {
  const body=compileCliChange(readFileSync(new URL('../src/App.tsx',import.meta.url),'utf8'));
  const selected={adapter,provider,edits:previousEdits};
  const formLaunch={adapter,provider,mode:'interactive',extra_args:'--verbose',prompt:'keep prompt'};
- const bindings={readLastConnection:(_storage,_adapter,fallback)=>fallback,localStorage:{},sessionCopy:null,adapter:{id:target},useProjectSettings:false,launchWorktreeAttempt:undefined,launchDirectoryOverride:"/project",formLaunch,formAdapter:adapter,providerPreset,providerChoice,supportsProvider,setError:value=>selected.error=value,setLaunchDraft:update=>{const next=update({adapter:selected.adapter,provider:selected.provider});selected.adapter=next.adapter;selected.provider=next.provider;},setProjectLaunchEdits:update=>selected.edits=update(selected.edits)};
+ const bindings={readLastConnection:(_storage,_adapter,fallback)=>fallback,localStorage:{},sessionCopy:null,adapter:{id:target},useProjectSettings:false,launchWorktreeAttempt:undefined,launchDirectoryOverride:"/project",formLaunch,formAdapter:adapter,providerPreset,providerChoice,supportsProvider,supportsProcessConversation,usesNativeConversation,routingChoice:'',openingChoice:'yam',setLaunchConnectionNotice:value=>selected.notice=value,setError:value=>selected.error=value,setLaunchDraft:update=>{const next=update({adapter:selected.adapter,provider:selected.provider});selected.adapter=next.adapter;selected.provider=next.provider;},setProjectLaunchEdits:update=>selected.edits=update(selected.edits)};
  const change=new Function(...Object.keys(bindings),body)(...Object.values(bindings));
  change();return selected;
 }
@@ -147,7 +148,7 @@ test('source presets select Codex, Claude and Gemini native CLIs and explicit ga
 test('actual App connection selection keeps the selected runner and edits only provider settings',()=>{
  const source=ts.createSourceFile('App.tsx',readFileSync(new URL('../src/App.tsx',import.meta.url),'utf8'),ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
  const functions=[];function walk(n){if(ts.isFunctionDeclaration(n)&&['editLaunch','changeProvider'].includes(n.name?.text))functions.push(n.getText(source));ts.forEachChild(n,walk);}walk(source);
- let draft={...launch,adapter:'claude',extra_args:'--verbose',prompt:'keep'},edits={};const bindings={formLaunch:draft,providerPreset,supportsProvider,formAdapter:'claude',setError:assert.fail,setLaunchDraft:fn=>draft=fn(draft),setProjectLaunchEdits:fn=>edits=fn(edits)};
+ let draft={...launch,adapter:'claude',extra_args:'--verbose',prompt:'keep'},edits={};const bindings={formLaunch:draft,providerPreset,supportsProvider,formAdapter:'claude',setLaunchConnectionNotice(){},setError:assert.fail,setLaunchDraft:fn=>draft=fn(draft),setProjectLaunchEdits:fn=>edits=fn(edits)};
  const change=new Function(...Object.keys(bindings),ts.transpile(functions.join('\n'),{target:ts.ScriptTarget.ES2022})+';return changeProvider;')(...Object.values(bindings));
  change('gemini-claude');assert.equal(draft.adapter,'claude','connection selection does not choose the runner');assert.equal(draft.provider.id,'gemini');assert.equal(draft.extra_args,'--verbose');assert.equal(draft.prompt,'keep');assert.deepEqual(Object.keys(edits),['provider']);
  change('inherited');assert.equal(draft.provider,null);
@@ -237,10 +238,10 @@ test('local gateway manual URLs remain literal when changing native CLI',()=>{
   const result=changeActualCli('codex',original,'claude');assert.equal(result.adapter,'claude');assert.equal(result.provider,original);
  }
 });
-test('known EchoBird connection refuses Gemini before changing any draft fields',()=>{
+test('switching to Gemini discards an incompatible EchoBird endpoint and explains the connection',()=>{
  for(const from of ['codex','claude']){
   const original={...providerPreset('echobird',from).provider,model:'chosen/model'};const edits={prompt:'keep prompt'};
   const result=changeActualCli(from,original,'gemini',edits);
-  assert.equal(result.adapter,from);assert.equal(result.provider,original);assert.equal(result.edits,edits);assert.match(result.error,/EchoBird.*Gemini/);
+  assert.equal(result.adapter,'gemini');assert.equal(result.provider,null);assert.deepEqual(result.edits,{...edits,adapter:'gemini',provider:null,omp:undefined});assert.match(result.notice,/existing configuration/);assert.equal(result.error,undefined);
  }
 });

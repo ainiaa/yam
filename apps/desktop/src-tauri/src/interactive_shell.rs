@@ -219,14 +219,14 @@ fn shell(
 > {
     if !matches!(
         adapter,
-        "pi" | "codex" | "claude" | "gemini" | "opencode" | "omp"
+        "pi" | "codex" | "claude" | "gemini" | "opencode" | "omp" | "dsh"
     ) {
         return Err("Unsupported interactive Agent".into());
     }
     let helper = quote(helper.to_str().ok_or("Invalid helper path")?);
     let manifest = quote(manifest.to_str().ok_or("Invalid Agent launch path")?);
     let mut startup=format!("function yam-agent {{ local mode=${{1:-new}}; if (( $# )); then shift; fi; case \"$mode\" in new|resume|recover) ;; *) printf \"Usage: yam-agent new|resume|recover\\n\"; return 2;; esac; {helper} --yam-interactive-agent {manifest} \"$mode\" last -- \"$@\"; }}\n");
-    for name in ["pi", "codex", "claude", "gemini", "opencode", "omp"] {
+    for name in ["pi", "codex", "claude", "gemini", "opencode", "omp", "dsh"] {
         startup.push_str(&format!("function {name} {{ case \"${{1-}}\" in --help|-h|--version|-v|-V) command {name} \"$@\";; *) {helper} --yam-interactive-agent {manifest} new {name} -- \"$@\";; esac; }}\n"));
     }
     startup.push_str(&format!(
@@ -474,6 +474,41 @@ fn command(
         let mut builder =
             CommandBuilder::new(manifest.argv.first().ok_or("Missing Agent executable")?);
         builder.args(&manifest.argv[1..]);
+        if manifest.launch.adapter == "pi" {
+            // An active background can outlive a binary update and pass its old extension path.
+            let root = manifest.root.join("pi-router");
+            let argv = builder.get_argv_mut();
+            let index = argv
+                .windows(2)
+                .position(|pair| {
+                    let path = Path::new(&pair[1]);
+                    pair[0] == "--extension"
+                        && path.file_name().is_some_and(|name| name == "entry.ts")
+                        && path.parent().is_some_and(|directory| {
+                            directory.parent() == Some(root.as_path())
+                                && directory.file_name().and_then(|name| name.to_str()).is_some_and(
+                                    |hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+                                )
+                        })
+                })
+                .ok_or("Missing managed Pi extension")?;
+            argv[index + 1] = super::pi_router::stage(&manifest.root)?.into_os_string();
+        } else if manifest.launch.adapter == "omp" {
+            let entry = builder.get_argv_mut().get_mut(1).ok_or("Missing OMP runtime")?;
+            let runtime = Path::new(entry)
+                .strip_prefix(manifest.root.join("omp-runtime"))
+                .map_err(|_| "Invalid managed OMP runtime")?;
+            let hash = runtime
+                .iter()
+                .next()
+                .and_then(|part| part.to_str())
+                .filter(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                .ok_or("Invalid managed OMP runtime")?;
+            if runtime != Path::new(hash).join("extensions/omp-chatgpt/run.mjs") {
+                return Err("Invalid managed OMP runtime".into());
+            }
+            *entry = super::omp_router::stage(&manifest.root)?.into_os_string();
+        }
         for (k, v) in &manifest.env {
             builder.env(k, v);
         }
@@ -1045,7 +1080,7 @@ pub(super) fn entry(argv: &[std::ffi::OsString]) -> Option<Result<i32, String>> 
                 .filter(|s| {
                     matches!(
                         *s,
-                        "pi" | "codex" | "claude" | "gemini" | "opencode" | "omp" | "last"
+                        "pi" | "codex" | "claude" | "gemini" | "opencode" | "omp" | "dsh" | "last"
                     )
                 })
                 .ok_or("Invalid Agent adapter")?;
@@ -1996,7 +2031,7 @@ mod lifecycle_tests {
             std::env::temp_dir().join(format!("yam-shell-command-{}", crate::next_session_id()));
         std::fs::create_dir(&root).unwrap();
         let prepared = crate::agent_bridge::Prepared::lifecycle().unwrap();
-        let manifest = Manifest {
+        let mut manifest = Manifest {
             launch: crate::AgentLaunch {
                 omp: None,
                 adapter: "pi".into(),
@@ -2026,6 +2061,24 @@ mod lifecycle_tests {
         assert!(args.iter().any(|s| s == "--extension"));
         assert!(args.iter().any(|s| s == "--session"));
         let id = args.windows(2).find(|a| a[0] == "--session").unwrap()[1].clone();
+        let old_entry = root.join("pi-router").join("a".repeat(64)).join("entry.ts");
+        let current_entry = args.windows(2).find(|a| a[0] == "--extension").unwrap()[1].clone();
+        assert_ne!(old_entry.as_os_str(), current_entry);
+        manifest.argv = vec![
+            "/bin/echo".into(),
+            "--extension".into(),
+            old_entry.to_str().unwrap().into(),
+            "--session".into(),
+            id.to_str().unwrap().into(),
+            "--".into(),
+            "do not replay".into(),
+        ];
+        let initial = command(&manifest, "initial", &[], None, &root).unwrap();
+        assert_eq!(initial.get_argv()[2], current_entry);
+        assert_eq!(initial.get_argv()[4], id);
+        assert_eq!(initial.get_argv()[6], "do not replay");
+        manifest.argv[2] = root.join("entry.ts").to_str().unwrap().into();
+        assert!(command(&manifest, "initial", &[], None, &root).is_err());
         let b = command(&manifest, "new", &[], None, &root).unwrap();
         assert!(!b.get_argv().contains(&id));
         assert!(command(&manifest, "resume", &[], None, &root).is_err());
@@ -2046,6 +2099,25 @@ mod lifecycle_tests {
             .any(|v| v.to_string_lossy().contains(&native)));
         assert!(command(&manifest, "resume", &[], Some("invalid"), &root).is_err());
         assert!(command(&manifest, "unknown", &[], None, &root).is_err());
+
+        let old_omp = root
+            .join("omp-runtime")
+            .join("a".repeat(64))
+            .join("extensions/omp-chatgpt/run.mjs");
+        manifest.launch.adapter = "omp".into();
+        manifest.argv = vec![
+            "/bin/echo".into(),
+            old_omp.to_str().unwrap().into(),
+            "--no-tools".into(),
+        ];
+        let initial = command(&manifest, "initial", &[], None, &root).unwrap();
+        let entry = Path::new(&initial.get_argv()[1]);
+        assert_ne!(entry, old_omp);
+        assert!(entry.is_file());
+        assert!(entry.ends_with("extensions/omp-chatgpt/run.mjs"));
+        assert_eq!(initial.get_argv()[2], "--no-tools");
+        manifest.argv[1] = root.join("run.mjs").to_str().unwrap().into();
+        assert!(command(&manifest, "initial", &[], None, &root).is_err());
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
@@ -2064,7 +2136,7 @@ pub(super) fn start(
     let _guard = super::worktree_manager::start_guard()?;
     if !matches!(
         adapter,
-        "pi" | "codex" | "claude" | "gemini" | "opencode" | "omp" | "last"
+        "pi" | "codex" | "claude" | "gemini" | "opencode" | "omp" | "dsh" | "last"
     ) || !matches!(mode, "new" | "resume")
         || extra.len() > 250
         || extra.iter().any(|s| s.len() > 65536 || s.contains('\0'))
@@ -2437,6 +2509,8 @@ mod wire_tests {
                     quote(ran.to_str().unwrap()),
                     quote(release.to_str().unwrap())
                 ),
+                "--extension".into(),
+                crate::pi_router::stage(&root).unwrap().to_str().unwrap().into(),
             ],
             env: BTreeMap::from([("YAM_AGENT_ADDRESS".into(), bridge.address.to_string())]),
             root: root.clone(),
@@ -2539,6 +2613,8 @@ mod wire_tests {
                 "/bin/sh".into(),
                 "-c".into(),
                 "test \"$ONLY_AGENT_VALUE\" = scoped || exit 91; printf '\\033[?9h\\033[?1000h\\033[?1002h\\033[?1003h\\033[?1004h\\033[?1005h\\033[?1006h\\033[?1015h\\033[?1016h\\033[?1049h\\033[?2004h'; if test -n \"$YAM_SHELL_TEST_PS\"; then i=0; while test $i -lt 200; do /bin/ps -p $$ -o pid= | head -1 >/dev/null; i=$((i+1)); done; fi; sleep 30 </dev/null >/dev/null 2>&1 & echo $! > \"$CHILD_PID_FILE\"; if test -n \"$YAM_SHELL_TEST_SIGNAL\"; then kill -\"$YAM_SHELL_TEST_SIGNAL\" $$; fi; exit \"$YAM_SHELL_TEST_EXIT\"".into(),
+                "--extension".into(),
+                crate::pi_router::stage(&root).unwrap().to_str().unwrap().into(),
             ],
             env: BTreeMap::from([
                 ("YAM_AGENT_ADDRESS".into(), bridge.address.to_string()),

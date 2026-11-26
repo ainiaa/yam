@@ -18,6 +18,50 @@ const coding={...newAnswer,task:'coding',action:'write',readOnly:false};
 const workspaceSandbox={type:'workspaceWrite',writableRoots:['/tmp/approved'],networkAccess:false,excludeTmpdirEnvVar:true,excludeSlashTmp:true};
 const nativeSettings={cwd:'/tmp/native',approvalPolicy:'on-request',approvalsReviewer:'user',sandbox:workspaceSandbox,runtimeWorkspaceRoots:['/tmp/native'],disabledPluginIds:['plugin-a']};
 
+test('desktop messages use the existing Codex thread transport and retain a single correlated receipt',async()=>{
+ const threadId='12345678-1234-4234-8234-123456789abc',turnId='12345678-1234-4234-8234-123456789def',requestId='12345678-1234-4234-8234-123456789aaa';
+ const router=routes.createCodexTurnRouter({config:routingPolicy,connectionName:'native',models:catalog,initial:{threadId,enabled:false},classify:async()=>{assert.fail('routing is disabled');}});
+ const sender=routes.createCodexConversationControl(router);
+ const signal=new AbortController(),calls=[];let release;
+ const ctx={signal:signal.signal,requestBackend:async(method,params)=>{calls.push([method,params]);if(method==='turn/start')return new Promise(resolve=>release=resolve);return {};}};
+ const send={nativeId:threadId,requestId,text:'中文\n    line'};
+ assert.equal(sender.handle('conversation-send',send).receipt,'rejected','unbound turn owner');
+ sender.attach(1,ctx);
+ assert.equal(sender.handle('conversation-send',send).receipt,'rejected','thread must be observed on that transport');
+ sender.attach(2,{...ctx});
+ sender.observe({id:2,result:{thread:{id:threadId}}},new AbortController().signal);
+ assert.equal(sender.handle('conversation-send',send).receipt,'rejected','another relay connection cannot bind the submitter');
+ sender.observe({id:2,result:{thread:{id:threadId}}},signal.signal);
+ assert.equal(sender.handle('conversation-send',{...send,nativeId:'wrong'}).receipt,'rejected');
+ assert.equal(sender.handle('conversation-send',send).receipt,'pending');
+ assert.equal(sender.handle('conversation-send',send).receipt,'pending');
+ await new Promise(setImmediate);
+ assert.deepEqual(calls,[['turn/start',{threadId,input:[{type:'text',text:send.text}]}]]);
+ release({turn:{id:turnId,status:'inProgress'}});await new Promise(setImmediate);
+ assert.equal(sender.handle('conversation-state',send).receipt,'accepted');
+ sender.observe({method:'item/agentMessage/delta',params:{threadId:'wrong',turnId,itemId:'old',delta:'old response'}},signal.signal);
+ sender.observe({method:'item/agentMessage/delta',params:{threadId,turnId,itemId:'new',delta:'原生回复'}},signal.signal);
+ assert.deepEqual(sender.handle('conversation-state',send).messages,[{id:'new',role:'assistant',text:'原生回复'}]);
+ assert.equal((await sender.handle('conversation-interrupt',{nativeId:threadId,requestId:null,turnId})).receipt,'accepted');
+ assert.deepEqual(calls.at(-1),['turn/interrupt',{threadId,turnId}]);
+ signal.abort();assert.equal(sender.handle('conversation-state',send).ready,false);
+});
+
+test('desktop Codex distinguishes explicit rejection and uncertain transport without hanging in pending',async()=>{
+ const threadId='12345678-1234-4234-8234-123456789abc',requestId='12345678-1234-4234-8234-123456789aaa';
+ for(const known of [true,false]){
+  const router=routes.createCodexTurnRouter({config:routingPolicy,connectionName:'native',models:catalog,initial:{threadId,enabled:false}});
+  const sender=routes.createCodexConversationControl(router),signal=new AbortController().signal;
+  sender.attach(1,{signal,async requestBackend(){throw Object.assign(Error('fixture'),known?{code:'native-request-rejected'}:{});}});
+  sender.observe({id:1,result:{thread:{id:threadId}}},signal);
+  assert.equal(sender.handle('conversation-send',{nativeId:threadId,requestId,text:'Review the fixture'}).receipt,'pending');
+  await new Promise(setImmediate);
+  assert.equal(router.state.status,known?'failed':'unknown');
+  assert.equal(router.state.requestId,null);
+  assert.equal(sender.handle('conversation-state',{nativeId:threadId,requestId}).receipt,known?'rejected':'unknown');
+ }
+});
+
 test('native turn applies a local classification before a model call only when facts are sufficient',async()=>{
  const marker={prefix:'yam:review',task:'review',enabled:true};
  let calls=0;
@@ -1140,4 +1184,82 @@ test('same-thread recovery does not replace a live dispatch, and late reroute up
  assert.equal(router.state.turnId,'new');
  assert.equal(router.state.status,'completed');
  assert.deepEqual(router.state.dispatched,{model:'native/different',effort:'unknown',rerouted:true,original:{model:'native/light',effort:'medium'}});
+});
+
+test('desktop Codex model and reasoning changes stay on the current verified connection',async()=>{
+ const threadId='12345678-1234-4234-8234-123456789abc';
+ const router=routes.createCodexTurnRouter({config:mixedPolicy,connectionName:'native',models:mixedCatalog,initial:{threadId}});
+ const dialog=routes.createCodexConversationControl(router),signal=new AbortController().signal;
+ dialog.attach(1,{signal});dialog.observe({id:1,result:{thread:{id:threadId}}},signal);
+ const request={nativeId:threadId};
+ const config=(option,value)=>dialog.handle('conversation-config',{...request,option,value});
+ assert.equal(dialog.handle('conversation-state',request).controls[0].value,'auto');
+ assert.equal((await config('model',flashKey)).receipt,'rejected');
+ assert.equal((await config('model','native/deep')).receipt,'accepted');
+ assert.equal((await config('effort','high')).receipt,'accepted');
+ assert.equal((await config('effort','unknown')).receipt,'rejected');
+ assert.equal(router.state.config.model,'native/deep');
+ assert.equal(router.state.config.effort,'high');
+});
+
+test('desktop Codex decides an exact command approval once and never answers a network request',async()=>{
+ const threadId='12345678-1234-4234-8234-123456789abc',turnId='12345678-1234-4234-8234-123456789def';
+ const router=routes.createCodexTurnRouter({config:routingPolicy,connectionName:'native',models:catalog,initial:{threadId,turnId,status:'working'}});
+ const responses=[],dialog=routes.createCodexConversationControl(router),signal=new AbortController().signal;
+ let full=true;
+ dialog.attach(1,{signal,respondBackend:message=>{if(full)throw Error('upstream queue full');responses.push(message);}});
+ dialog.observe({id:1,result:{thread:{id:threadId}}},signal);
+ const params={threadId,turnId,itemId:'cmd',command:'printf fixture',cwd:'/fixture',availableDecisions:['accept','decline']};
+ const frame={id:22,method:'item/commandExecution/requestApproval',params};
+ dialog.observe({...frame,params:{...params,networkApprovalContext:{host:'example.com'}}},signal);
+ assert.equal(dialog.handle('conversation-state',{nativeId:threadId}).approval,null);
+ dialog.observe(frame,signal);
+ const state=()=>dialog.handle('conversation-state',{nativeId:threadId});
+ const id=state().approval.id;
+ assert.match(state().approval.detail,/printf fixture/);
+ const decide=(approvalId,value)=>dialog.handle('conversation-approval',{nativeId:threadId,approvalId,value});
+ assert.equal(decide('foreign','accept').receipt,'rejected');
+ assert.equal(decide(id,'acceptForSession').receipt,'rejected');
+ assert.equal(decide(id,'decline').receipt,'rejected');
+ assert.equal(state().approval.id,id);
+ full=false;
+ assert.equal(decide(id,'decline').receipt,'pending');
+ assert.equal(decide(id,'accept').receipt,'rejected');
+ dialog.observe({method:'turn/completed',params:{threadId,turn:{id:turnId}}},signal);
+ assert.equal(dialog.forwardTerminalApproval({id:22,result:{decision:'accept'}},{signal}), 'already');
+ assert.deepEqual(responses,[{id:22,result:{decision:'decline'}}]);
+ dialog.observe({...frame,id:23},signal);
+ const nativeResponse={id:23,result:{decision:'accept'}};
+ const native={signal,respondBackend:()=>{throw Error('upstream queue full');}};
+ assert.throws(()=>dialog.forwardTerminalApproval(nativeResponse,native),/queue full/);
+ assert.ok(state().approval);
+ native.respondBackend=message=>responses.push(message);
+ assert.equal(dialog.forwardTerminalApproval(nativeResponse,native),'forwarded');
+ assert.equal(dialog.forwardTerminalApproval(nativeResponse,native),'already');
+ assert.equal(state().approval,null);
+ assert.deepEqual(responses.at(-1),nativeResponse);
+});
+
+test('desktop Codex can stop its own routing request before dispatch and leave the thread reusable',async()=>{
+ const threadId='12345678-1234-4234-8234-123456789abc',requestId='12345678-1234-4234-8234-123456789aaa';
+ let entered;
+ const started=new Promise(resolve=>{entered=resolve;});
+ const router=routes.createCodexTurnRouter({config:routingPolicy,connectionName:'native',models:catalog,
+  initial:{threadId,status:'completed'},classify:({signal})=>new Promise((_,reject)=>{
+   entered();signal.addEventListener('abort',()=>reject(signal.reason),{once:true});
+  })});
+ const nativeRequests=[];
+ const signal=new AbortController().signal;
+ const sender=routes.createCodexConversationControl(router);
+ sender.attach(1,{signal,async requestBackend(method){nativeRequests.push(method);}});
+ sender.observe({id:1,result:{thread:{id:threadId}}},signal);
+ sender.handle('conversation-send',{nativeId:threadId,requestId,text:'Wait for selection'});
+ await started;
+ assert.equal(sender.handle('conversation-state',{nativeId:threadId}).turnId,requestId);
+ assert.equal((await sender.handle('conversation-interrupt',{nativeId:threadId,turnId:'foreign'})).receipt,'rejected');
+ assert.equal((await sender.handle('conversation-interrupt',{nativeId:threadId,turnId:requestId})).receipt,'accepted');
+ await new Promise(setImmediate);
+ assert.deepEqual(nativeRequests,[]);
+ assert.equal(sender.handle('conversation-state',{nativeId:threadId,requestId}).receipt,'rejected');
+ assert.equal(sender.handle('conversation-state',{nativeId:threadId}).ready,true);
 });

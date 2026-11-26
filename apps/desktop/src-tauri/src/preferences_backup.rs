@@ -379,7 +379,9 @@ pub(super) fn encode(raw: &str) -> Result<Vec<u8>, &'static str> {
             "yam.terminalCursor.v1" => fields(value, &["shape", "blink"]),
             "yam.terminalLineHeight.v1" => fields(value, &["lineHeight"]),
             "yam.appShortcuts.v1" => {
-                fields(value, &["version", "bindings"])
+                (fields(value, &["version", "bindings"])
+                    || (fields(value, &["version", "bindings", "sendMode"])
+                        && matches!(value["sendMode"].as_str(), Some("enter" | "modifier"))))
                     && value["version"] == 1
                     && value["bindings"].as_object().is_some_and(|bindings| {
                         bindings.keys().all(|key| {
@@ -461,6 +463,17 @@ mod tests {
         assert_eq!(serde_json::from_slice::<Value>(&result).unwrap(), value);
         assert!(encode(r#"{"version":2,"settings":{},"connections":[],"piRouting":null}"#).is_ok());
         assert!(encode(r#"{"version":1,"settings":{},"connections":[]}"#).is_ok());
+    }
+
+    #[test]
+    fn shortcuts_backup_preserves_the_conversation_send_mode() {
+        let mut value = serde_json::json!({"version":1,"connections":[],"settings":{
+            "yam.appShortcuts.v1":{"version":1,"bindings":{"terminal":{"key":"n","shift":false}},"sendMode":"modifier"}
+        }});
+        let result = encode(&value.to_string()).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&result).unwrap(), value);
+        value["settings"]["yam.appShortcuts.v1"]["sendMode"] = "arbitrary".into();
+        assert!(encode(&value.to_string()).is_err());
     }
     #[test]
     fn portable_pi_policy_export_keeps_scoped_classification_execution_and_workflow_rules() {

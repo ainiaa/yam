@@ -1,3 +1,4 @@
+import {readHistoryWindow} from '../src/history.ts';
 import {sessionRuntimeInfo} from '../src/session-runtime-info.ts';
 import {englishUiRead} from './fixtures/english-ui-source.mjs';
 const readFileSync=(...args)=>englishUiRead(rawReadFileSync,...args);
@@ -51,7 +52,7 @@ function find(node){if(ts.isFunctionDeclaration(node)&&node.name?.text==='refres
 const refreshJs=ts.transpileModule(refreshSource,{compilerOptions:{target:ts.ScriptTarget.ESNext}}).outputText;
 test('older history responses and errors cannot replace the newest visible round state',async()=>{
  const pending=[];let history=[];const errors=[];
- const bindings={refreshSelectedAgent:async()=>{},isMainWindow:true,migrateTerminalMetadata:()=>{},invoke:command=>command==='history_overview'?Promise.resolve({}):new Promise((resolve,reject)=>pending.push({resolve:items=>resolve({items,next_cursor:null}),reject})),setHistory:records=>history=records,setError:error=>errors.push(error),notifySession:()=>{},historyRefreshVersion:{current:0},setHistoryLoading:()=>{},historyContext:{current:{query:'',status:'all',titles:{},projects:[]}},historyRequest:()=>({page_size:100}),setHistoryCursor:()=>{},setHistoryOverview:()=>{},refreshInbox:()=>{},refreshPendingNotifications:()=>{},selectedRecord:{current:null},setSelectedAgent:()=>{}};
+ const bindings={refreshSelectedAgent:async()=>{},isMainWindow:true,migrateTerminalMetadata:()=>{},invoke:command=>command==='history_overview'?Promise.resolve({}):new Promise((resolve,reject)=>pending.push({resolve:items=>resolve({items,next_cursor:null}),reject})),setHistory:records=>history=records,setError:error=>errors.push(error),notifySession:()=>{},historyRefreshVersion:{current:0},historyWindow:{current:{key:'',pages:1}},readHistoryWindow,setHistoryLoading:()=>{},historyContext:{current:{query:'',status:'all',titles:{},projects:[]}},historyRequest:()=>({page_size:100}),setHistoryCursor:()=>{},setHistoryOverview:()=>{},refreshInbox:()=>{},refreshPendingNotifications:()=>{},selectedRecord:{current:null},setSelectedAgent:()=>{}};
  const refresh=new Function(...Object.keys(bindings),refreshJs+';return refreshHistory')(...Object.values(bindings));
  const older=refresh();const newer=refresh();
  pending[1].resolve([{agent:agent(),notification_pending:false}]);await newer;
@@ -132,5 +133,5 @@ test('ended sidebar tooltips qualify historical events and current phases stay l
  for(const status of ['stopped','failed','succeeded'])assert.match(render(s=>s,agentLabel,{status,summary:{mode:'interactive'},agent:{phase:'needs_permission',integration:'connected'}},()=> 'Task',{stopped:'Stopped',failed:'Failed',succeeded:'Completed'}),/Last event: Permission required$/);
  assert.doesNotMatch(render(s=>s,agentLabel,{status:'running',summary:{mode:'interactive'},agent:{phase:'needs_permission',integration:'connected'}},()=> 'Task',{running:'Running'}),/Last event/);
  assert.doesNotMatch(row.getText(source),/<time/);
- assert.match(row.getText(source),/interactive.*starting.*running.*needs_attention.*<small/);
+ assert.match(row.getText(source),/interactive.*starting.*needs_attention.*running.*needs_permission[\s\S]*?<small/);
 });

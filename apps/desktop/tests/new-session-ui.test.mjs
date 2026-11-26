@@ -13,6 +13,9 @@ import {resolveLaunchDefaults} from '../src/project-config.ts';
 import {projectLaunchFields} from '../src/launch-templates.ts';
 import {shellStartError} from '../src/shell-launch.ts';
 import * as layout from '../src/terminal-layout.ts';
+import {cliInstaller} from '../src/cli-setup.ts';
+import {usesNativeConversation} from '../src/managed-conversation.ts';
+import * as sessionActions from '../src/session-actions.ts';
 
 const raw=readFileSync(new URL('../src/App.tsx',import.meta.url),'utf8');
 const file=ts.createSourceFile('App.tsx',raw,ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
@@ -22,6 +25,11 @@ const launchDialog=nodes(n=>ts.isJsxElement(n)&&n.openingElement.tagName.getText
 function advanced(n){for(let p=n.parent;p&&p!==launchDialog;p=p.parent)if(ts.isJsxElement(p)&&p.openingElement.tagName.getText(file)==='details')return p;}
 function callback(name,bindings){bindings={cwd:"",...sessionActionBindings(),...bindings};bindings={sessionTerminal:'yam',isMainWindow:true,currentProject:null,session:null,activeProject:'',formAdapter:'codex',formLaunch:{command:null,provider:null},useProjectSettings:false,launchWorktreeAttempt:undefined,launchDirectoryOverride:undefined,launchTerminalProfile:undefined,setCwd(){},setLaunchDirectoryOverride(){},setLaunchTerminalProfile(){},setLaunchWorktreeAttempt(){},...bindings};const fn=nodes(n=>ts.isFunctionDeclaration(n)&&n.name?.text===name)[0];assert.ok(fn,name);return new Function(...Object.keys(bindings),ts.transpile(fn.getText(file),{target:ts.ScriptTarget.ES2022})+`;return ${name};`)(...Object.values(bindings));}
 const draft={adapter:'codex',mode:'interactive',extra_args:'--verbose',prompt:'keep message',command:null,provider:null};
+
+test('new sessions offer the official OpenCode v2 and DeepSeek Harness installers',()=>{
+ assert.equal(cliInstaller('opencode')?.command,'npm install -g @opencode/cli');
+ assert.equal(cliInstaller('dsh')?.command,'npm install -g @deepseek-ai/dsh');
+});
 function formFixture(initial=draft){
  const state={draft:structuredClone(initial),edits:{},errors:[]};
  const bindings={...providers,formAdapter:initial.adapter,formLaunch:state.draft,setLaunchDraft:fn=>state.draft=typeof fn==='function'?fn(state.draft):fn,setProjectLaunchEdits:fn=>state.edits=fn(state.edits),setError:v=>state.errors.push(v)};
@@ -29,19 +37,176 @@ function formFixture(initial=draft){
  return {state,bindings};
 }
 
-test('new session keeps directory, CLI, OMP authentication and terminal target outside closed advanced options',()=>{
+test('new session keeps directory, CLI and opening outside advanced connection settings',()=>{
  assert.ok(launchDialog);
  const controls=nodes(n=>(ts.isJsxElement(n)||ts.isJsxSelfClosingElement(n))&&(['input','Select','textarea'].includes((n.openingElement??n).tagName.getText(file))||attribute(n,'aria-label')?.text==='Startup program'),launchDialog);
  const primary=controls.filter(n=>!advanced(n)&&attribute(n,'value')?.expression?.getText(file)!=='copyName');
- assert.equal(primary.length,4,'directory, CLI, OMP authentication and terminal target are primary inputs');
+ assert.equal(primary.length,3,'directory, CLI and opening are primary inputs, with a separate routing strategy');
+ assert.doesNotMatch(launchDialog.getText(file),/Use YAM conversation view/);
+ const opening=primary.find(n=>attribute(n,'aria-label')?.text==='Open session in');
+ assert.ok(opening);
+ assert.match(opening.getText(file),/value="conversation"/);
+ assert.match(opening.getText(file),/value="terminal"/);
  assert.ok(primary.some(n=>attribute(n,'aria-label')?.text==='Startup program'));
- const auth=primary.find(n=>attribute(n,'aria-label')?.text==='ChatGPT authentication');assert.ok(auth);
+ const auth=controls.find(n=>attribute(n,'aria-label')?.text==='ChatGPT authentication');assert.ok(auth&&advanced(auth));
+ const strategy=nodes(n=>ts.isJsxSelfClosingElement(n)&&n.tagName.getText(file)==='RoutingPolicyChoice',launchDialog)[0];
+ assert.ok(strategy&&strategy.getStart(file)<auth.getStart(file),'route belongs above authentication');
  assert.match(auth.parent.parent.getText(file),/formAdapter\s*===\s*["']omp["']/);
  assert.doesNotMatch(launchDialog.getText(file),/Run mode|Model source|<GitChanges|<LaunchTemplates|Save current fields as application defaults/);
  for(const detail of nodes(n=>ts.isJsxElement(n)&&n.openingElement.tagName.getText(file)==='details',launchDialog))assert.equal(attribute(detail,'open'),undefined);
 });
 
-test('connection choice has two meanings and stays inside advanced options',()=>{
+test('the opening chooser changes the process flag only for CLI conversations',async()=>{
+ const native=await import('../src/managed-conversation.ts');
+ assert.equal(native.launchOpening('opencode','--yam-chat','terminal',false),'conversation');
+ assert.equal(native.launchOpening('codex','','iterm2',true),'yam');
+ assert.equal(native.launchOpening('codex','','conversation',true),'conversation');
+ assert.equal(native.launchOpening('pi','','conversation',false),'conversation');
+ assert.equal(native.launchOpening('pi','',null,false),'conversation');
+ for(const cli of ['omp','claude','gemini','opencode','dsh'])
+  assert.equal(native.launchOpening(cli,'',null,false),'conversation');
+ assert.equal(native.launchOpening('codex','',null,true),'conversation');
+ assert.equal(native.launchOpening('codex','',null,false),'yam');
+ assert.equal(native.launchOpening('opencode','','yam',false),'yam');
+ assert.equal(native.launchOpening('opencode','','conversation',false),'conversation');
+ assert.equal(native.launchOpening('pi','','yam',false),'yam');
+ assert.equal(native.launchOpening('shell','',null,false),'yam');
+ assert.equal(native.launchOpening('shell','','conversation',false),'yam');
+ const f=formFixture({...draft,adapter:'gemini',extra_args:'--model gemini'}),choices=[];
+ const setSessionTerminal=choice=>choices.push(choice);
+ callback('changeSessionOpening',{...f.bindings,...native,setSessionTerminal})('conversation');
+ assert.equal(f.state.draft.extra_args,'--model gemini --yam-chat');
+ f.bindings.formLaunch=f.state.draft;
+ callback('changeSessionOpening',{...f.bindings,...native,setSessionTerminal})('terminal');
+ assert.equal(f.state.draft.extra_args,'--model gemini');
+ assert.deepEqual(choices,['conversation','terminal']);
+});
+
+test('new session presents compact icon buttons and keeps the OMP fixed-model control in advanced settings',()=>{
+ assert.match(attribute(launchDialog,'className').text,/\blaunch-dialog\b/);
+ const icon=nodes(n=>ts.isJsxSelfClosingElement(n)&&n.tagName.getText(file)==='SessionCliIcon',launchDialog)[0];
+ assert.ok(icon);
+ const model=nodes(n=>ts.isJsxSelfClosingElement(n)&&n.tagName.getText(file)==='NativeModelDefaults',launchDialog)[0];
+ assert.ok(model&&advanced(model));
+ assert.match(model.parent.getText(file),/!routingChoice.*formAdapter\s*===\s*["']omp["']/);
+});
+
+test('only the launch body scrolls and the action footer stays outside it',()=>{
+ const byClass=(n,name)=>attribute(n,'className')?.text?.split(' ').includes(name);
+ const tag=(n,name)=>ts.isJsxElement(n)&&n.openingElement.tagName.getText(file)===name;
+ const [body]=nodes(n=>tag(n,'div')&&byClass(n,'launch-dialog-body'),launchDialog);
+ assert.ok(body,'give the launch form a dedicated scroll body');
+ const nested=nodes(n=>tag(n,'div')&&byClass(n,'dialog-fields'),body);
+ assert.deepEqual(nested,[body]);
+ const [footer]=nodes(n=>tag(n,'footer')&&byClass(n,'dialog-actions'),launchDialog);
+ assert.equal(footer.parent,body.parent);
+ const [route]=nodes(n=>tag(n,'div')&&byClass(n,'launch-routing'),body);
+ assert.ok(route&&!byClass(route,'dialog-fields'));
+ const css=rawReadFileSync(new URL('../src/App.css',import.meta.url),'utf8');
+ assert.match(css,/\.launch-dialog-body\s*\{[^}]*flex:\s*1[^}]*overflow-y:\s*auto/);
+ assert.doesNotMatch(css,/\.launch-dialog \.launch-routing\s*\{[^}]*overflow(?:-y)?:\s*(?:auto|scroll)/);
+});
+
+test('advanced options uses the launch disclosure style and offers only compatible saved connections',()=>{
+ const select=nodes(n=>ts.isJsxElement(n)&&n.openingElement.tagName.getText(file)==='Select'&&attribute(n,'aria-label')?.text==='Saved connections',launchDialog)[0];
+ assert.ok(select&&advanced(select));
+ assert.match(select.parent.parent.getText(file),/compatibleSavedConnections\.length\s*>\s*0\s*&&/);
+ assert.match(select.getText(file),/compatibleSavedConnections\.map/);
+ const connections=nodes(n=>ts.isVariableDeclaration(n)&&n.name.getText(file)==='compatibleSavedConnections')[0];
+ const available=new Function('launchTemplateCollection','formAdapter','supportsProvider',`return ${connections.initializer.getText(file)};`);
+ const templates=[{id:'connection',provider:{id:'custom'}},{id:'template',provider:null}];
+ assert.deepEqual(available({templates},'shell',providers.supportsProvider),[]);
+ assert.deepEqual(available({templates:[]},'codex',providers.supportsProvider),[]);
+ assert.deepEqual(available({templates},'codex',providers.supportsProvider),[templates[0]]);
+ const css=rawReadFileSync(new URL('../src/App.css',import.meta.url),'utf8');
+ assert.match(css,/\.launch-dialog :is\(\.launch-preflight,\.advanced-options\) > summary\s*\{[^}]*color:\s*var\(--text\)/);
+});
+
+test('workspace choices share the directory heading and runner labels are left aligned',()=>{
+ const heading=nodes(n=>ts.isJsxElement(n)&&attribute(n,'className')?.text?.includes('launch-directory-heading'),launchDialog)[0];
+ assert.ok(heading);
+ assert.match(heading.getText(file),/htmlFor="launch-directory"[\s\S]*aria-label="Workspace"[\s\S]*Browse…/);
+ const css=rawReadFileSync(new URL('../src/App.css',import.meta.url),'utf8');
+ assert.match(css,/\.launch-dialog \.startup-programs button\s*\{[^}]*justify-content:\s*flex-start/);
+ assert.doesNotMatch(css,/\.launch-dialog \.startup-programs[^{}]*\{[^}]*text-overflow:\s*ellipsis/);
+});
+
+test('manual launch offers one direct model control with source groups and keeps the selected model',async()=>{
+ const routing=await import('../src/routing-policies.ts'),native=await import('../src/pi-routing.ts');
+ const source=ts.createSourceFile('PiRouting.tsx',rawReadFileSync(new URL('../src/PiRouting.tsx',import.meta.url),'utf8'),ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
+ const declaration=source.statements.find(n=>ts.isFunctionDeclaration(n)&&n.name?.text==='NativeModelDefaults');
+ const models=[{key:'yam-codex/one',name:'One'},{key:'yam-codex/two',name:'Two'}];
+ const modelOptions=models=>models.map(model=>({type:'option',props:{value:model.key},children:[model.name]}));
+ const bindings={React:{createElement:(type,props,...children)=>({type,props,children})},...routing,...native,t:s=>s,
+  Select:'select',RoutingModelPicker:'connection-then-model',routingModelOptions:modelOptions,useEffect(){},useState(value){return [Array.isArray(value)?models:value,()=>{}];}};
+ const code=ts.transpileModule(declaration.getText(source).replace(/^export /,''),{compilerOptions:{target:ts.ScriptTarget.ES2022,jsx:ts.JsxEmit.React}}).outputText;
+ const render=new Function(...Object.keys(bindings),code+';return NativeModelDefaults;')(...Object.values(bindings));
+ const all=node=>node&&typeof node==='object'?[node,...(node.children??[]).flat(Infinity).flatMap(all)]:[];
+ const changed=[];
+ const settings={adapter:'codex',args:'--model saved',cwd:'/tmp',onChange:args=>changed.push(args),invoke(){assert.fail('no real catalog request');}};
+ const rendered=all(render(settings));
+ assert.ok(!rendered.some(node=>node.type==='connection-then-model'));
+ const model=rendered.find(node=>node.type==='select'&&node.props['aria-label']==='Default model');
+ assert.ok(model);
+ assert.deepEqual(all(model).filter(node=>node.type==='option').map(node=>node.props.value),['','yam-codex/saved','yam-codex/one','yam-codex/two']);
+ model.props.onChange({target:{value:'yam-codex/two'}});
+ assert.equal(native.parseNativeModelDefaults('codex',changed[0]).model,'two');
+ assert.ok(!all(render({...settings,modelLocked:true})).some(node=>node.props?.['aria-label']==='Default model'));
+});
+
+test('changing OMP routing restores a launchable argument set and auth preserves the selected route',async()=>{
+ const {buildNativeModelArgs}=await import('../src/pi-routing.ts'),{ompRoutingLaunch,ompLocalRoutingChoice}=await import('../src/routing-policies.ts');
+ const manual={...draft,adapter:'omp',extra_args:'--no-lsp --model yam-chatgpt/gpt-6-luna --thinking high'};
+ const f=formFixture(manual),choices=[];
+ const setRoutingPolicySelection=choice=>choices.push(choice);
+ callback('changeRoutingPolicy',{...f.bindings,buildNativeModelArgs,setRoutingPolicySelection})(ompLocalRoutingChoice);
+ assert.equal(f.state.draft.extra_args,manual.extra_args,'choosing routing preserves the manual selection for switching back');
+ const ompRoute=ompRoutingLaunch(ompLocalRoutingChoice,[],'yam');
+ callback('changeOmpAuth',{...f.bindings,setRoutingPolicySelection,routingChoice:ompLocalRoutingChoice,ompRoute})('pi');
+ assert.deepEqual(f.state.draft.omp,{policy:'{}',auth:'pi'});
+ assert.deepEqual(choices,[ompLocalRoutingChoice,ompLocalRoutingChoice]);
+ assert.deepEqual(f.state.errors,[]);
+});
+
+test('switching between supported process CLIs keeps the chosen YAM conversation view',async()=>{
+ const native=await import('../src/managed-conversation.ts');
+ const f=formFixture({...draft,adapter:'gemini',extra_args:'--yam-chat --model gemini-model'});
+ callback('changeAdapter',{...f.bindings,...native,openingChoice:'conversation'})('opencode');
+ assert.equal(f.state.draft.adapter,'opencode');
+ assert.equal(f.state.draft.extra_args,'--yam-chat','only the opening choice carries across different CLI arguments');
+});
+
+test('OMP route picker renders both modes even with no saved strategies',async()=>{
+ const React=(await import('react')).default,{renderToStaticMarkup}=await import('react-dom/server');
+ const routing=await import('../src/routing-policies.ts'),{portablePiRoutingPolicy}=await import('../src/pi-routing.ts');
+ const source=ts.createSourceFile('PiRouting.tsx',readFileSync(new URL('../src/PiRouting.tsx',import.meta.url),'utf8'),ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
+ const declaration=source.statements.find(n=>ts.isFunctionDeclaration(n)&&n.name?.text==='RoutingPolicyChoice');
+ const bindings={React,...routing,portablePiRoutingPolicy,t:s=>s,Select:({value,onChange,children,...props})=>React.createElement('select',{...props,defaultValue:value,onChange},children)};
+ const code=ts.transpileModule(declaration.getText(source).replace(/^export /,''),{compilerOptions:{target:ts.ScriptTarget.ES2022,jsx:ts.JsxEmit.React}}).outputText;
+ const render=new Function(...Object.keys(bindings),code+';return RoutingPolicyChoice;')(...Object.values(bindings));
+ const markup=renderToStaticMarkup(render({adapter:'omp',policies:[],choice:routing.ompLocalRoutingChoice,launchPolicy:false,issue:null,onChange(){},onManage(){}}));
+ assert.match(markup,/<option value="">Direct \(no automatic routing\)<\/option>/);
+ assert.match(markup,/<option value="@omp-local" selected="">Local gateway routing \(Magpie\)<\/option>/);
+ assert.doesNotMatch(markup,/Saved strategy unavailable/);
+});
+
+test('an incompatible route stops launch before creating a session',async()=>{
+ const errors=[];
+ const start=callback('startNewSession',{routingIssue:'Selected strategy is incompatible',setError:error=>errors.push(error),startSession(){assert.fail('incompatible route must not start a CLI');}});
+ await start();
+ assert.deepEqual(errors,['Selected strategy is incompatible']);
+});
+
+test('selecting the current launch policy stores its snapshot instead of reverting to automatic defaults',async()=>{
+ const routing=await import('../src/routing-policies.ts');
+ const selections=[],snapshots=[];
+ callback('changeRoutingPolicy',{...routing,formAdapter:'omp',formLaunch:{...draft,extra_args:'',omp:{policy:'{}',auth:'pi'}},
+  setRoutingPolicySelection:value=>selections.push(value),setLaunchPolicySnapshot:value=>snapshots.push(value)})(routing.launchRoutingPolicy);
+ assert.deepEqual(selections,[routing.launchRoutingPolicy]);
+ assert.deepEqual(snapshots,[{adapter:'omp',route:{policy:'{}',auth:'pi'}}]);
+});
+
+test('connection choice remains available in the advanced section',()=>{
  const select=nodes(n=>ts.isJsxElement(n)&&n.openingElement.tagName.getText(file)==='Select'&&attribute(n,'aria-label')?.text==='Model connection',launchDialog)[0];
  assert.ok(select);assert.ok(advanced(select));
  const options=nodes(n=>ts.isJsxElement(n)&&n.openingElement.tagName.getText(file)==='option',select);
@@ -56,11 +221,23 @@ test('connection toggles and presets preserve runner, arguments and message',()=
  change('inherited');assert.equal(f.state.draft.provider,null);assert.equal(f.state.draft.extra_args,'--verbose');
 });
 
-test('CLI changes preserve unrelated fields and reject incompatible providers before changing draft',()=>{
+test('CLI changes preserve unrelated fields and replace an incompatible connection visibly',()=>{
  const f=formFixture({...draft,provider:providers.providerPreset('claude-api').provider,adapter:'claude'});
- callback('changeAdapter',f.bindings)('codex');
- assert.equal(f.state.draft.adapter,'claude');assert.equal(f.state.draft.extra_args,'--verbose');assert.equal(f.state.errors.length,1);
+ const notices=[];
+ callback('changeAdapter',{...f.bindings,setLaunchConnectionNotice:notice=>notices.push(notice)})('codex');
+ assert.equal(f.state.draft.adapter,'codex');assert.equal(f.state.draft.extra_args,'--verbose');assert.equal(f.state.draft.provider,null);
+ assert.ok(notices.at(-1));assert.deepEqual(f.state.errors,[]);
  const native=formFixture();callback('changeAdapter',native.bindings)('gemini');assert.equal(native.state.draft.adapter,'gemini');assert.equal(native.state.draft.prompt,'keep message');
+});
+
+test('fresh drafts set their own opening and model lookup waits for directory editing to finish',()=>{
+ const creator=nodes(n=>ts.isFunctionDeclaration(n)&&n.name?.text==='newSession')[0].getText(file);
+ assert.match(creator,/setSessionTerminal\(null\)/);
+ const path=nodes(n=>ts.isJsxSelfClosingElement(n)&&attribute(n,'id')?.text==='launch-directory',launchDialog)[0];
+ assert.match(attribute(path,'onChange').expression.getText(file),/setLaunchCatalogDirectory\(previous=>previous\?\?cwd\)/);
+ assert.match(attribute(path,'onBlur').expression.getText(file),/setLaunchCatalogDirectory\(null\)/);
+ const models=nodes(n=>ts.isJsxSelfClosingElement(n)&&n.tagName.getText(file)==='NativeModelDefaults',launchDialog)[0];
+ assert.equal(attribute(models,'cwd').expression.getText(file),'launchCatalogDirectory??cwd');
 });
 
 test('ordinary form forces interactive mode even with trusted task defaults',()=>{
@@ -86,6 +263,15 @@ function startFixture(project=false,extra={}){
 test('ordinary submit sends interactive mode while explicit historical task replay preserves task mode',async()=>{
  const f=startFixture();await f.start();assert.deepEqual(f.errors,[]);assert.equal(f.calls[0].args.launch.mode,'interactive');
  const replay={adapter:'codex',mode:'task',extra_args:'',prompt:'original task'};await f.start({cwd:'/project',command:'',launch:replay});assert.deepEqual(f.calls[1].args.launch,replay);
+});
+
+test('direct and trusted ACP launches keep the initial text out of CLI arguments',async()=>{
+ for(const adapter of ['opencode','dsh'])for(const project of [false,true]){
+  const f=startFixture(project,{selectedAdapter:adapter,adapterArgs:"'--yam-chat'",prompt:'Type in the composer',usesNativeConversation});
+  await f.start();
+  const {launch,projectConfig}=f.calls[0].args;
+  assert.equal((project?projectConfig.overrides:launch).prompt,null);
+ }
 });
 
 test('trusted project submit overrides only mode without flattening or bypassing project trust',async()=>{
@@ -155,6 +341,19 @@ test('a created task survives a GUI attachment error and external opening receiv
  assert.deepEqual(external,[['open_external_terminal',{sessionId:'s',terminal:'iterm2'}]]);assert.deepEqual(released,[undefined]);
  assert.match(f.errors.join(' '),/created.*existing session/i);assert.doesNotMatch(f.errors.join(' '),/PRIVATE_VIEW_ERROR/);
 });
+test('reselecting a running session restores its saved conversation and respects an explicit terminal choice',()=>{
+ const id='s-9-1',summary={session_id:id,launch:{adapter:'pi',mode:'interactive',extra_args:''}};
+ const storage=new Map(),localStorage={getItem:key=>storage.get(key)??null,setItem:(key,value)=>storage.set(key,value)};
+ sessionActions.saveSessionLaunchSettings(localStorage,id,{terminal:'yam',view:'conversation'});
+ const calls=[],refs={sessionId:{current:null},terminalViews:{current:{get:()=>({record:{summary,status:'running'},status:'running'})}},terminalLayoutRef:{current:{panes:[id],focused:0}},layoutRestore:{current:{}},zoomedPaneIdRef:{current:null},selectionVersion:{current:0},previousSession:{},terminal:{},fitAddon:{},outputCursor:{},selectedRecord:{},taskMonitor:{current:null},conversationOpenRef:{current:false}};
+ const focus=callback('focusTerminalPane',{...refs,localStorage,...sessionActions,setSession(){},setSelectedAgent(){},setSessionStatus(){},setTerminalNotice(){},setActiveProject(){},refreshSelectedAgent(){},syncNotificationContext(){},showConversation:open=>{calls.push(open);refs.conversationOpenRef.current=open;}});
+ focus(0,false,true);
+ assert.deepEqual(calls,[true]);
+ sessionActions.saveSessionLaunchSettings(localStorage,id,{terminal:'yam',view:'terminal'});
+ refs.sessionId.current=null;
+ focus(0,false,true);
+ assert.deepEqual(calls,[true,false]);
+});
 test('concurrent native CLI starts admit one create request before its result is known',async()=>{
  let finish;const requests=[];const f=startFixture(false,{invoke:(name,args)=>{requests.push([name,args]);return new Promise(resolve=>finish=resolve);}});
  const first=f.start();const second=await f.start();assert.equal(second,undefined);assert.equal(requests.length,1);
@@ -168,7 +367,7 @@ test('startup buttons allow missing CLI setup and retain provider compatibility 
  const evaluate=(name,bindings)=>new Function(...Object.keys(bindings),ts.transpile('return ('+attribute(button,name).expression.getText(file)+');',{target:ts.ScriptTarget.ES2022}))(...Object.values(bindings));
  for(const [id,available,main,provider,disabled] of [
   ['shell',false,true,null,false],['shell',false,false,null,false],['codex',true,true,null,false],['codex',false,true,null,false],['codex',false,false,null,false],['codex',true,false,null,false],
-  ['codex',true,true,providers.providerPreset('claude-api').provider,true],['claude',true,true,providers.providerPreset('claude-api').provider,false],
+  ['codex',true,true,providers.providerPreset('claude-api').provider,false],['claude',true,true,providers.providerPreset('claude-api').provider,false],
  ]){
   const calls=[],bindings={starting:false,adapterInstalling:false,adapter:{id,available},isMainWindow:main,formAdapter:id,formLaunch:{provider},supportsProvider:providers.supportsProvider,changeAdapter:v=>calls.push(v)};
   assert.equal(evaluate('disabled',bindings),disabled,`${id}/${available}/${main}/${provider?.id}`);
@@ -251,7 +450,7 @@ test('new-session explanation is bound to final launch values rather than saved 
  assert.match(attribute(summary,'launch').expression.getText(file),/formLaunch.*extra_args:piLaunchArgs\?\?formLaunch.extra_args/);
  assert.match(attribute(summary,'routingName').expression.getText(file),/routingChoice/);
  assert.match(attribute(summary,'routingConfig').expression.getText(file),/codexRoute/);
- assert.match(attribute(summary,'invalid').expression.getText(file),/piFormValid.*codexRoute/);
+ assert.match(attribute(summary,'invalid').expression.getText(file),/routingIssue/);
 });
 
 // Preferred CLI remains explicit even when another CLI is available.

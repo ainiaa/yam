@@ -59,7 +59,7 @@ test('created worktree is bound to the same open draft and only prepares its exi
 });
 
 test('Start cannot fall back to the source directory while isolated creation is incomplete',async()=>{
- const f=fixture({launchWorkspace:{root:'/repo',source:'/repo/subdir',owner:1,intent:0},formAdapter:'codex',formLaunch:{},sessionTerminal:'yam',useProjectSettings:false,startSession:()=>assert.fail('must not launch source'),newTerminal:()=>assert.fail('must not launch source')});await f.run('startNewSession')();assert.ok(f.calls.some(call=>call[0]==='error'&&typeof call[1]==='string'));
+ const f=fixture({launchWorkspace:{root:'/repo',source:'/repo/subdir',owner:1,intent:0},formAdapter:'codex',formLaunch:{},routingIssue:null,openingIssue:null,sessionTerminal:'yam',useProjectSettings:false,startSession:()=>assert.fail('must not launch source'),newTerminal:()=>assert.fail('must not launch source')});await f.run('startNewSession')();assert.ok(f.calls.some(call=>call[0]==='error'&&typeof call[1]==='string'));
 });
 
 test('a directory pick still being validated cannot overwrite a newer isolated-workspace selection',async()=>{

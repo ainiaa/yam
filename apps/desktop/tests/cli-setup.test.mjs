@@ -20,7 +20,8 @@ test('missing programs remain selectable, while incompatible providers stay prot
  const disabled=target.openingElement.attributes.properties.find(a=>a.name?.getText(ast)==='disabled').initializer.expression.getText(ast);
  const evaluate=new Function('adapter','formLaunch','supportsProvider','starting','adapterInstalling',`return ${disabled}`);
  assert.equal(!!evaluate({id:'codex',available:false},{provider:null},()=>true,false,false),false);
- assert.equal(!!evaluate({id:'codex',available:true},{provider:{}},()=>false,false,false),true);
+ assert.equal(!!evaluate({id:'codex',available:true},{provider:{}},()=>false,false,false),false);
+ assert.match(app,/!supportsProvider\(adapter,current\)/);
 });
 test('install action rechecks and never reinstalls an already discovered CLI',async()=>{
  const starts=[],installing=[];const base={cliInstallPending:{current:false},formAdapter:'codex',cliInstaller:()=>({name:'Codex CLI',command:'official-test-install'}),refreshAdapters:async()=>[{id:'codex',available:true}],setAdapterInstalling:v=>installing.push(v),startSession:async p=>starts.push(p),setError:()=>{},saveSessionName:()=>{},setSessionTitles:()=>{},localStorage:{},t:s=>s};

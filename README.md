@@ -2,7 +2,7 @@
 
 Your Agent Mission Control.
 
-A desktop workspace for Codex, Claude Code, OpenCode and other local CLI sessions.
+A desktop workspace for Codex, Claude Code, OpenCode, DeepSeek Harness and other local CLI sessions.
 
 ## Status
 
@@ -12,13 +12,17 @@ YAM is in active development. The [current capability matrix](docs/yam-capabilit
 
 The current source adds shared confirmation before leaving unsaved settings, command-palette queries across saved and archived history, and explicit connection stages. Search can continue through history pages without loading them in the sidebar; opening a result does not restart its task. Data and diagnostics shows bounded view-switch attachment timings, which do not measure keyboard-to-pixel latency. These workspace changes are tracked in the [usability and reliability plan](docs/plans/2026-11-13-usability-reliability.md); they are not a release or installed-package acceptance claim.
 
+The latest source preserves loaded history pages during updates, lets the inbox filter by verified local Git worktrees, and lets you copy review feedback while its original CLI is unavailable. Quick routing setup verifies one model. The separate tier-initialization action shows its candidate models before probing them. macOS updates validate the staged app before atomically exchanging it with the installed app. See the [optimization plan and verification record](docs/plans/2026-11-20-full-project-optimization.md).
+
 Session switching lives in the project sidebar. A single terminal has no session tab strip; split panes show only their active session title. Existing saved layouts remain readable, and switching a view keeps background tasks running. File editor tabs remain available for working with multiple files.
 
 The app groups sessions by project, supports single-task and interactive modes, and keeps PTYs and terminal state in an independent background owner. Closing the desktop preserves active tasks; reconnecting, opening history and clicking notifications do not relaunch them. **Stop all tasks and quit** explicitly stops tasks. An owner with no active tasks exits after 60 seconds without a client request. Lost background/parser state is reported explicitly.
 
 History uses atomic local JSON with a recoverable backup; logs and saved final scenes are separate files. Older records without a scene offer log replay. The frontend retains at most 16 terminal views, history metadata is limited to 32 MiB, each log to 8 MiB, and parser scrollback to 2000 lines. These are separate budgets, not a promise of unlimited sessions. Log search/export operate on retained output; export refuses to overwrite an existing file.
 
-Codex and Claude support validated native conversation resume through **Continue conversation**. Interactive round integration requires compatible CLI capabilities and session hooks; unsupported versions, conflicting settings or custom arguments may retain the ordinary terminal with a warning. Measured samples: Codex 0.159.3, Claude 2.1.286 and OpenCode 1.18.34. OpenCode binds one verified native root per YAM process; `/new` requires a new YAM session for integration. OpenCode native resume is not implemented.
+Codex and Claude support validated native conversation resume through **Continue conversation**. Interactive terminal integration requires compatible CLI capabilities and session hooks. Unsupported versions, conflicting settings or custom arguments may retain the ordinary terminal with a warning. Measured terminal samples include Codex 0.159.3, Claude 2.1.286 and OpenCode 1.18.34. OpenCode's terminal hook binds one verified native root per YAM process, so `/new` requires a new YAM session for hook integration.
+
+In **New session**, select **OpenCode** or **DeepSeek Harness (dsh)** and enable **Use YAM conversation view** to use the shared composer. The conversation view prefers `opencode2` when present and also accepts `opencode`. Both CLIs supply their model and reasoning options over ACP. DeepSeek Harness provides single-use tool approvals and supports starting a new conversation in this view.
 
 The inbox tracks each round independently. OS notification acceptance, user visibility and reading an inbox entry are separate facts. Unsupported Linux notification services return an error and retain retry state; supported activation requires GNOME or a host-app notification portal (xdg-desktop-portal 1.20+). Windows/Linux real notification clicks and wakeup, current architecture's native keyboard/mouse/resize/rapid switching/Cmd+Q workflow, and formal signed distribution remain unvalidated. See the matrix for macOS notification samples and signing limits.
 

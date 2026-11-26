@@ -2,6 +2,8 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
+import {setImmediate as tick} from 'node:timers/promises';
+import ts from 'typescript';
 import * as policies from '../src/routing-policies.ts';
 import * as pi from '../src/pi-routing.ts';
 import {defaultTierRules} from '../src-tauri/pi/task-rules.mjs';
@@ -11,6 +13,59 @@ import {classifyNativeTurn,createCodexTurnRouter} from '../../../scripts/codex-a
 const draft={gateway:null,small:'p/light',medium:'p/regular',strong:'p/deep',classifier:'p/classifier',model:'p/old-fixed',effort:'max',rules:JSON.stringify(defaultTierRules)};
 const config={connections:{p:{billing:'subscription',native:true}},classifiers:['p/classifier'],executionGroups:[{small:draft.small,medium:draft.medium,strong:draft.strong}],model:draft.model,effort:draft.effort,rules:defaultTierRules};
 const answer={intent:'new',task:'answer',context:'independent',action:'none',depth:'normal',uncertain:false,readOnly:true,requires:['text']};
+
+function strategyHook(invoke){
+ const src=readFileSync(new URL('../src/conversation-routing-policy.ts',import.meta.url),'utf8');
+ const code=ts.transpile(src.replace(/^import .*\n/gm,'').replace(/^export /gm,''),{target:ts.ScriptTarget.ES2022});
+ const slots=[];let index,effect;
+ const useState=initial=>{const i=index++;if(!(i in slots))slots[i]=initial;return [slots[i],next=>slots[i]=typeof next==='function'?next(slots[i]):next];};
+ const useRef=initial=>{const i=index++;return slots[i]??(slots[i]={current:initial});};
+ const useEffect=(fn,deps)=>{if(effect&&deps.every((value,i)=>value===effect.deps[i]))return;effect?.cleanup?.();effect={deps,cleanup:fn()};};
+ const bindings={useState,useRef,useEffect,setTimeout:()=>1,clearTimeout(){},...policies};
+ const usePolicy=new Function(...Object.keys(bindings),code+';return useConversationRoutingPolicy;')(...Object.values(bindings));
+ return {render:(id,adapter,rows)=>{index=0;return usePolicy(id,adapter,'g',1,rows,invoke);},close:()=>effect?.cleanup?.()};
+}
+
+test('inline strategy chooses a compatible preset with a fresh runtime revision and waits for the result',async()=>{
+ for(const adapter of ['pi','codex']){
+  const state=(revision,id,opts={})=>({state:{generation:'g',revision,...adapter==='pi'?{mode:{enabled:true,policyId:id,policyName:id,pending:null,...opts}}:{enabled:true,policyId:id,name:id,pending:null,...opts}}});
+  const setup=JSON.stringify(adapter==='pi'?{...draft,rules:defaultTierRules}:config);
+  const rows=[{id:'review',name:'Review',adapter,setup},{id:'foreign',name:'Other CLI',adapter:adapter==='pi'?'codex':'pi',setup}];
+  let rev=4,apply;const calls=[];
+  const fixture=strategyHook(async(action,args)=>{calls.push([action,args]);return action==='get_pi_routing'?state(rev,'older'):new Promise(resolve=>apply=resolve);});
+  const read=()=>fixture.render('first',adapter,rows);
+  read();await tick();
+  assert.deepEqual(read().choices.map(row=>row.value),['older','review']);
+  await read().choose('foreign');assert.equal(calls.length,1);
+  rev=7;const request=read().choose('review');await tick();
+  await read().choose('review');assert.equal(read().busy,true);
+  assert.equal(calls.length,3);
+  assert.deepEqual(calls[2],["pi_routing_control",{sessionId:'first',generation:'g',request:{action:'mode',revision:7,
+   data:{policy:adapter==='pi'?policies.routingPolicyPayload(rows[0]):{id:'review',name:'Review',config:JSON.stringify(policies.codexRoutingConfig(setup))}}}}]);
+  apply(state(8,'review'));await request;
+  assert.equal(read().current,'review');assert.equal(read().busy,false);assert.equal(read().error,false);
+  fixture.close();
+ }
+});
+
+test('a session change during the revision read prevents the stale picker from issuing a mode change',async()=>{
+ const rows=[{id:'review',name:'Review',adapter:'pi',setup:JSON.stringify({...draft,rules:defaultTierRules})}];
+ const state=id=>({state:{generation:'g',revision:5,mode:{enabled:true,policyId:id,policyName:id,pending:null}}});
+ const calls=[];let resolveOld;
+ const fixture=strategyHook(async(action,{sessionId})=>{
+  calls.push([action,sessionId]);
+  if(calls.length===2)return new Promise(resolve=>resolveOld=resolve);
+  return state(sessionId==='first'?'original':'other');
+ });
+ const read=id=>fixture.render(id,'pi',rows);
+ read('first');await tick();
+ const requested=read('first').choose('review');
+ read('second');await tick();
+ resolveOld(state('original'));await requested;
+ assert.deepEqual(calls,[['get_pi_routing','first'],['get_pi_routing','first'],['get_pi_routing','second']]);
+ assert.equal(read('second').current,'other');assert.equal(read('second').error,false);
+ fixture.close();
+});
 
 test('desktop automatic policies discard legacy global overrides when edited, launched or switched',()=>{
  const row={id:'auto',name:'Automatic',adapter:'codex',setup:JSON.stringify(config)};
@@ -103,13 +158,13 @@ test('routing-off model picker lists only models accepted by the native executor
  for(const adapter of ['pi','codex']){
   const slots=[],effects=[];let index=0,args='';
   const models=[{key:'p/native',name:'Native',levels:['high']},{key:'yam-codex/subscription',levels:['high']},{key:'yam-gateway/paid',levels:['high']}];
-  const env={...pi,...policies,useState:initial=>{const i=index++;if(!(i in slots))slots[i]=initial;return[slots[i],value=>slots[i]=value];},useEffect:fn=>effects.push(fn),t:text=>text,Select:'select',RoutingModelPicker:'model-picker',React:{createElement:(type,props,...children)=>({type,props:props??{},children})}};
+  const env={...pi,...policies,useState:initial=>{const i=index++;if(!(i in slots))slots[i]=initial;return[slots[i],value=>slots[i]=value];},useEffect:fn=>effects.push(fn),t:text=>text,Select:'select',routingModelOptions:rows=>rows.map(row=>({type:'option',props:{value:row.key},children:[row.name]})),React:{createElement:(type,props,...children)=>({type,props:props??{},children})}};
   const component=new Function(...Object.keys(env),code+';return NativeModelDefaults;')(...Object.values(env));
   const render=()=>{index=0;return component({adapter,args,cwd:'/tmp',invoke:async()=>({models}),onChange:value=>args=value});};
   const all=node=>!node||typeof node!=='object'?[]:[node,...(node.children??[]).flat(Infinity).flatMap(all)];
   render();const cleanup=effects.shift()();await new Promise(resolve=>setImmediate(resolve));
-  const picker=all(render()).find(node=>node.type==='model-picker');
-  if(adapter==='pi')assert.deepEqual(picker.props.models.map(model=>model.key),['p/native']);
+  const picker=all(render()).find(node=>node.props['aria-label']==='Default model');
+  if(adapter==='pi')assert.deepEqual(all(picker).filter(node=>node.type==='option').map(node=>node.props.value),['','p/native']);
   const model=adapter==='pi'?'p/native':'yam-codex/subscription';
   picker.props.onChange({target:{value:model}});
   all(render()).find(node=>node.props['aria-label']==='Default reasoning').props.onChange({target:{value:'high'}});

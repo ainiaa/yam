@@ -88,6 +88,13 @@ export function ReviewFeedback({active,origin,ready,location,locationRevision,st
   }
   const canFill = !!preview && same && ready && !busy && filled !== preview
     && statuses?.length === locations.length && statuses.every(status => status === 'current');
+  async function copyDraft(){
+    if(!preview||flight.current)return;
+    try{
+      await navigator.clipboard.writeText(preview);
+      if(mounted.current)setMessage('Feedback copied. Confirm the target in the terminal before pasting.');
+    }catch{if(mounted.current)setMessage('Could not copy feedback. The draft was kept.');}
+  }
   async function fill() {
     if (!canFill || flight.current || !draft.origin || !target) return;
     flight.current = true;
@@ -170,6 +177,8 @@ export function ReviewFeedback({active,origin,ready,location,locationRevision,st
       <button type="button" disabled={busy} onClick={() => save({...draft,comments:comments.filter((_,i) => i !== index)})}>{t('Remove comment')}</button>
     </li>)}</ol>}
     {preview && <details><summary>{t('Preview exact CLI input')}</summary><pre>{preview}</pre></details>}
+    {preview&&!ready&&<p role="status">{t('The original CLI is not ready to receive feedback. You can copy the draft and review it in the terminal.')}</p>}
+    {preview&&<button type="button" disabled={busy} onClick={copyDraft}>{t('Copy feedback draft')}</button>}
     <button type="button" disabled={!canFill} onClick={() => void fill()}>{busy ? t('Filling…') : t('Fill original CLI input')}</button>
     {message && <p role="status">{t(message)}</p>}
   </section>;

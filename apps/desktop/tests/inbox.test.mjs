@@ -1,26 +1,71 @@
-// Author: Jeff.Liu. Filters only change presentation of loaded, unread receipts.
-import test from 'node:test';import assert from 'node:assert/strict';import {readFileSync} from 'node:fs';import ts from 'typescript';
-import {groupInbox} from '../src/history.ts';import {projectKey} from '../src/workspaces.ts';
-const React={createElement:(type,props,...children)=>({type,props:props??{},children})};
-const compile=s=>ts.transpile(s,{jsx:ts.JsxEmit.React,target:ts.ScriptTarget.ES2022});
-const src=ts.createSourceFile('SessionInbox.tsx',readFileSync(new URL('../src/SessionInbox.tsx',import.meta.url),'utf8'),ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
-const fn=src.statements.find(n=>ts.isFunctionDeclaration(n)&&n.name?.text==='SessionInbox');
-const Inbox=new Function('React','t','groupInbox','projectKey','AttentionCard',compile(fn.getText(src).replace(/^export /,''))+';return SessionInbox;')(React,s=>s,groupInbox,projectKey,'AttentionCard');
-const nodes=x=>Array.isArray(x)?x.flatMap(nodes):x&&typeof x==='object'?[x,...nodes(x.children??[])]:[];
-const text=x=>Array.isArray(x)?x.map(text).join(''):typeof x==='string'?x:text(x?.children??[]);
-const item=(id,cwd,kind='response_finished',current=false)=>({session:{summary:{session_id:id,cwd,title:id},status:kind==='failed'?'failed':'running',agent:{unread_count:1}},receipt:{id:id+'-receipt',revision:1,kind,read:false},current});
-const entries=[item('a','/repo/a/'),item('b','/repo/b','needs_permission',true),item('old','/repo/a','failed',false)];
-function render(extra={}){const calls=[];return {calls,tree:Inbox({items:entries,titleFor:s=>s.session_id,selectedId:null,onOpen:()=>calls.push('open'),onMarkRead:()=>calls.push('read'),...extra})};}
-const ids=tree=>nodes(tree).filter(n=>n.type==='section').map(n=>n.props['aria-label']);
-test('default preserves all loaded unread groups and does not acknowledge',()=>{const r=render();assert.equal(ids(r.tree).length,3);assert.deepEqual(r.calls,[]);});
-test('project filtering normalizes only trailing separators, never matches a sibling prefix',()=>{assert.deepEqual(ids(render({project:'/repo/a',projectOnly:true}).tree),['old','a']);assert.deepEqual(ids(render({project:'/repo',projectOnly:true}).tree),[]);});
-test('current actionable excludes historical failures despite their priority',()=>{assert.deepEqual(ids(render({actionableOnly:true}).tree),['b']);});
-test('filters combine without mutating receipts or unread state',()=>{const before=JSON.stringify(entries);assert.deepEqual(ids(render({project:'/repo/a',projectOnly:true,actionableOnly:true}).tree),[]);assert.equal(JSON.stringify(entries),before);});
-test('project becomes unavailable while enabled: show no matches, never global data',()=>{assert.deepEqual(ids(render({project:null,projectOnly:true}).tree),[]);});
-test('zero matches explicitly refers to loaded notices',()=>{assert.match(text(render({project:'/missing',projectOnly:true}).tree),/No matching loaded notices/);});
-test('selected live agent advancing overrides stale owner-current permission proof',()=>{const entry=item('b','/repo/b','needs_permission',true);const agent={generation:'g',turn_id:'t',revision:1,phase:'working',integration:'connected',inbox:[entry.receipt]};assert.deepEqual(ids(render({items:[entry],selectedId:'b',currentAgent:agent,actionableOnly:true}).tree),[]);});
-test('App controls preserve the global pagination path and expose loaded scope',()=>{
- const source=readFileSync(new URL('../src/App.tsx',import.meta.url),'utf8'),app=ts.createSourceFile('App.tsx',source,ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);let controls;function visit(n){if(ts.isJsxElement(n)&&n.openingElement.getText(app).includes('className="inbox-filters"'))controls=n;ts.forEachChild(n,visit)}visit(app);assert.ok(controls,'inbox has filter controls');
- const calls=[],bindings={React,t:(s,args)=>args?s.replace('{{project}}',args.project):s,inboxProjectOnly:false,inboxActionableOnly:false,setInboxProjectOnly:v=>calls.push(['project',v]),setInboxActionableOnly:v=>calls.push(['actionable',v]),currentProject:{path:'/repo/a'},activeProject:'/repo/a'};
- const tree=new Function(...Object.keys(bindings),compile('return ('+controls.getText(app)+')'))(...Object.values(bindings));const inputs=nodes(tree).filter(n=>n.type==='input');assert.equal(inputs.length,2);inputs[0].props.onChange({currentTarget:{checked:true}});inputs[1].props.onChange({currentTarget:{checked:true}});assert.deepEqual(calls,[['project',true],['actionable',true]]);assert.match(text(tree),/loaded/i);assert.match(source,/\{inboxCursor&&<button[^\n]+refreshInbox\(true\)/);
+// Jeff.Liu. Exercise App inbox queries, bulk operations and window refresh wiring.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import ts from 'typescript';
+import {readHistoryWindow} from '../src/history.ts';
+
+const source=readFileSync(new URL('../src/App.tsx',import.meta.url),'utf8');
+const ast=ts.createSourceFile('App.tsx',source,ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
+function actual(name,bindings){
+ let fn;
+ function visit(node){if(ts.isFunctionDeclaration(node)&&node.name?.text===name)fn=node.getText(ast);ts.forEachChild(node,visit);}
+ visit(ast);assert.ok(fn);
+ const compiled=ts.transpileModule(fn,{compilerOptions:{target:ts.ScriptTarget.ESNext}}).outputText;
+ return new Function(...Object.keys(bindings),compiled+';return '+name)(...Object.values(bindings));
+}
+const page=(revision,unread_total,items,next_cursor=null)=>({revision,unread_total,items,next_cursor});
+const deferred=()=>{let resolve;const promise=new Promise(done=>{resolve=done;});return {promise,resolve};};
+
+test('filter requests go to the owner, and pagination refresh preserves the loaded extent',async()=>{
+ const cursor={revision:'owner:4',offset:100,context:'filter'};
+ const query={key:'project',request:{inbox_filter:{project:'/repo'}}};
+ const writes=[],calls=[];
+ const refresh=actual('refreshInbox',{
+  inboxQueryRef:{current:query},inboxPageRef:{current:null},inboxVersion:{current:0},inboxLoading:{current:false},
+  ownerConnectionAvailable:{current:{available:true,version:1}},terminalMounted:{current:true},readHistoryWindow,
+  invoke:async(command,{request})=>{calls.push([command,request]);return request.cursor?page('owner:4',101,['older']):page('owner:4',101,['latest'],cursor);},
+  setInboxPage:value=>writes.push(value),setError:assert.fail,
+ });
+ await refresh();
+ await refresh(true);
+ await refresh();
+ assert.deepEqual(calls.map(([,request])=>request.cursor),[null,cursor,null,cursor]);
+ assert.ok(calls.every(([command,request])=>command==='list_unread_receipts'&&request.inbox_filter.project==='/repo'));
+ assert.deepEqual(writes.at(-1).items,['latest','older']);
+ assert.equal(writes.at(-1).unread_total,101);
+});
+
+test('bulk read submits the displayed snapshot once and refreshes from the owner',async()=>{
+ const pending=deferred(),calls=[],updates=[],refreshes=[];
+ const inboxPageRef={current:page('owner:4',101,['only loaded row'])};
+ const mark=actual('markAllReceiptsRead',{
+  inboxPageRef,inboxBulkBusy:{current:false},terminalMounted:{current:true},ownerConnectionAvailable:{current:{available:true,version:1}},
+  invoke:(name,args)=>{calls.push([name,args]);return pending.promise;},
+  setInboxBulkPending:value=>updates.push(value),refreshHistory:current=>refreshes.push(current()),setError:assert.fail,
+ });
+ const running=mark();
+ inboxPageRef.current=page('owner:5',102,['new arrival']);
+ await mark();
+ pending.resolve(101);
+ await running;
+ assert.deepEqual(calls,[['read_all_agent_receipts',{snapshot:'owner:4'}]]);
+ assert.deepEqual(refreshes,[true]);
+ assert.deepEqual(updates,[true,false]);
+});
+
+test('a different window refreshes receipt mutations through the owner event',()=>{
+ assert.match(source,/\["inbox-updated", \(\) => scheduleHistoryRefresh\(\)\]/);
+ const native=readFileSync(new URL('../src-tauri/src/lib.rs',import.meta.url),'utf8');
+ assert.match(native,/relay\.push\("inbox-updated", "\{\}"\.into\(\)\)/);
+});
+
+test('the sidebar entry stays present at zero and the full list belongs to the main workspace',()=>{
+ const opening=source.indexOf('ref={inboxEntry}');
+ const main=source.indexOf('<main className="main-panel">');
+ const panel=source.indexOf('<section id="workspace-inbox"');
+ assert.ok(opening>source.indexOf('<aside')&&opening<main);
+ assert.match(source.slice(opening,main),/\{unreadTotal>0&&<span/);
+ assert.ok(panel>main&&panel<source.indexOf('</main>',main));
+ assert.match(source.slice(panel,source.indexOf('</main>',main)),/onClick=\{\(\)=>void markAllReceiptsRead\(\)\}/);
 });

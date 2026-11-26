@@ -12,6 +12,7 @@ import {addAbortListener,once} from 'node:events';
 import {connect} from 'node:net';
 import {createNativeRelay} from './codex-native-routing.mjs';
 import {serveControls} from '../apps/desktop/src-tauri/pi/control.mjs';
+import {turnExecution} from '../apps/desktop/src-tauri/pi/conversation.mjs';
 import {discoverAgents,executeAgent,isNativeSessionId,runProcess,validateAgentPrompt} from '../apps/desktop/src-tauri/pi/agent-executor.mjs';
 import {failureOf} from '../apps/desktop/src-tauri/pi/failure.mjs';
 import {efforts} from '../apps/desktop/src-tauri/pi/policy.mjs';
@@ -135,6 +136,13 @@ export function createCodexTurnRouter({config,connectionName,models,classify,swi
  return {
   get state(){return structuredClone(state);},
   get models(){return models;},
+  setDesktopOption(option,value){return enqueue(async()=>{
+   if(!state.enabled||busy()||preDispatch||state.pendingPolicy)throw Error('Codex routing is busy');
+   const config={...state.config,[option]:value};
+   if(option==='model')config.effort='auto';
+   await persist({config:readCodexPolicy(JSON.stringify(config)),previous:null,previousPrompt:''});
+   onSaved();
+  });},
   async preview(text,{signal}={}){
    if(typeof text!=='string'||!text.trim()||text.length>4000)throw Error('Invalid preview input');
    if(!state.enabled||preDispatch||busy())throw Error('Wait for the current task to finish before previewing routing');
@@ -161,6 +169,11 @@ export function createCodexTurnRouter({config,connectionName,models,classify,swi
    checkRevision();checkPending(next);await persist({pendingPolicy:next});onSaved();
   });},
   async acknowledgeLifecycle(marker){await publish({lifecycleAcknowledged:marker});},
+  async unknownDesktopDispatch(id){
+   if(!pendingReply()||activeRequestId!==id)return;
+   await publishReply({status:'unknown',error:'Codex delivery could not be confirmed. Check its native history.',requestId:null});
+   activeRequestId=null;pendingSettings=null;earlyTurnEvents.clear();
+  },
   setEnabled(value){state={...state,enabled:value===true};},
   async request(message,{signal,respond,requestBackend}={}){
    const params=message.params??{};
@@ -733,6 +746,145 @@ async function acquireNativeLock(session){
  }catch(error){await file.close();throw error;}
 }
 
+export function createCodexConversationControl(router,{blocked=()=>false,changed=async()=>{}}={}){
+ let binding=null,active=null,liveTurn=null,configuring=false;
+ const receipts=new Map(),messages=new Map(),approvals=new Map();
+ function attach(id,context){
+  if(!binding||binding.context.signal.aborted||binding.context.signal===context.signal){
+   if(binding?.context.signal!==context.signal)approvals.clear();
+   binding={id,context,thread:null};
+  }
+ }
+ function forwardTerminalApproval(message,context){
+  if(binding?.context.signal!==context.signal)return null;
+  const approval=approvals.get(message.id);
+  if(!approval)return null;
+  if(approval.answered)return 'already';
+  context.respondBackend(message);
+  approval.answered=true;return 'forwarded';
+ }
+ function observe(message,signal){
+  const thread=router.state.threadId,params=message.params;
+  if(binding?.context.signal!==signal)return;
+  if(binding&&binding.id===message.id&&message.result?.thread?.id===thread)binding.thread=thread;
+  if(params?.threadId!==thread)return;
+  if(message.method==='item/commandExecution/requestApproval'&&typeof binding?.context.respondBackend==='function'&&binding.thread===thread&&
+     (typeof message.id==='number'||typeof message.id==='string'&&message.id.length<=128)&&isNativeSessionId(params.turnId)&&
+     typeof params.command==='string'&&params.command.trim()&&typeof params.cwd==='string'&&params.cwd.startsWith('/')&&
+     !params.networkApprovalContext&&!params.additionalPermissions&&approvals.size<2048&&!approvals.has(message.id)){
+   const choices=[{value:'decline',label:'Deny'},{value:'accept',label:'Allow once'}]
+    .filter(choice=>params.availableDecisions==null||Array.isArray(params.availableDecisions)&&params.availableDecisions.includes(choice.value));
+   const detail=JSON.stringify({command:params.command,cwd:params.cwd});
+   if(choices.length&&detail.length<=4000)approvals.set(message.id,{id:randomUUID(),rpcId:message.id,turnId:params.turnId,title:'Command execution',detail,choices,answered:false});
+  }
+  if(message.method==='serverRequest/resolved'){
+   const item=approvals.get(params.requestId);
+   if(item)item.answered=true;
+  }
+  if(message.method==='turn/started'&&isNativeSessionId(params.turn?.id)&&params.turn.id!==liveTurn){
+   liveTurn=params.turn.id;messages.clear();
+  }
+  if(message.method==='item/agentMessage/delta'&&params.turnId===(liveTurn??router.state.turnId)&&
+     typeof params.itemId==='string'&&typeof params.delta==='string'){
+   const old=messages.get(params.itemId)??'';
+   messages.set(params.itemId,(old+params.delta).slice(0,4000).toWellFormed());
+   if(messages.size>16)messages.delete(messages.keys().next().value);
+  }
+  if(message.method==='turn/completed'){
+   if(params.turn?.id===liveTurn){liveTurn=null;messages.clear();}
+   for(const [id,approval] of approvals)if(approval.turnId===params.turn?.id&&!approval.answered)approvals.delete(id);
+  }
+ }
+ function handle(action,data){
+  const {threadId,status,turnId,enabled,config,connectionName,pendingPolicy}=router.state,requestId=data?.requestId??null;
+  const linked=!!binding?.thread&&binding.thread===threadId&&!binding.context.signal.aborted&&data?.nativeId===threadId;
+  const ready=linked&&!active&&!configuring&&!blocked()&&['idle','completed','interrupted','failed'].includes(status);
+  const nativeTurn=linked&&status==='working'&&isNativeSessionId(turnId)?turnId:null;
+  const deferredTurn=linked&&active?.routing?active.id:null;
+  const currentTurn=nativeTurn??deferredTurn;
+  const {decision,dispatched,nativeModel,pendingRoute,turnModelUnconfirmed}=router.state;
+  const selected=status==='pending'?decision??pendingRoute?.nativeModel:
+   !turnModelUnconfirmed&&['working','completed'].includes(status)?dispatched??nativeModel:null;
+  const execution=linked&&selected?turnExecution(currentTurn??turnId,selected.model,selected.effort):undefined;
+  const found=currentTurn?[...approvals.values()].find(row=>!row.answered&&row.turnId===currentTurn):null;
+  const approval=found?{id:found.id,title:found.title,detail:found.detail,choices:found.choices}:null;
+  const controls=[];
+  if(linked&&enabled){
+   const catalog=router.models.filter(model=>model.key.startsWith(connectionName+'/')).slice(0,190);
+   const choice=(value,label=value)=>({value,label});
+   const selected=catalog.find(model=>model.key===config.model),currentModel=config.model??'auto',currentEffort=config.effort??'auto';
+   const selectable=[choice('auto','Automatic routing'),...catalog.map(model=>choice(model.key,(model.name??model.key).slice(0,256).toWellFormed()))];
+   if(!selectable.some(row=>row.value===currentModel))selectable.unshift(choice(currentModel));
+   if(selectable.length>1)controls.push({id:'model',category:'model',label:'Model',value:currentModel,choices:selectable});
+   const levels=selected?.levels?.filter(level=>efforts.includes(level))??[];
+   if(levels.length&&['auto',...levels].includes(currentEffort))
+    controls.push({id:'effort',category:'effort',label:'Reasoning',value:currentEffort,choices:[choice('auto','Automatic'),...new Set(levels)].map(level=>typeof level==='string'?choice(level):level)});
+  }
+  const reply=receipt=>({nativeId:threadId,requestId,receipt,ready,turnId:currentTurn,
+   controls,approval,execution,
+   messages:linked&&['pending','working'].includes(status)?[...messages].map(([id,text])=>({id,role:'assistant',text})):[]});
+  if(!linked||requestId!==null&&(typeof requestId!=='string'||!isNativeSessionId(requestId)))return reply(action==='conversation-state'?'unknown':'rejected');
+  const previous=receipts.get(requestId);
+  if(action==='conversation-state')return reply(previous?.status??(requestId?'unknown':'none'));
+  if(action==='conversation-approval'){
+   if(requestId!==null||!found||data.approvalId!==found.id||!found.choices.some(choice=>choice.value===data.value))return reply('rejected');
+   try{binding.context.respondBackend({id:found.rpcId,result:{decision:data.value}});}
+   catch{return reply('rejected');}
+   found.answered=true;
+   return {...reply('pending'),approval:null};
+  }
+  if(action==='conversation-config'){
+   if(!ready||pendingPolicy||requestId!==null||!controls.find(option=>option.id===data.option)?.choices.some(choice=>choice.value===data.value))return reply('rejected');
+   configuring=true;
+   return (async()=>{
+    try{await router.setDesktopOption(data.option,data.value);return reply('accepted');}
+    catch{return reply('rejected');}
+    finally{configuring=false;}
+   })();
+  }
+  if(action==='conversation-interrupt'){
+   if(!currentTurn||data.turnId!==currentTurn||requestId!==null)return reply('rejected');
+   if(deferredTurn&&!nativeTurn){
+    return router.request({id:'yam-stop-'+deferredTurn,method:'turn/interrupt',params:{threadId}},binding.context)
+     .then(forward=>reply(forward===null?'accepted':'rejected'),()=>reply('unknown'));
+   }
+   return binding.context.requestBackend('turn/interrupt',{threadId,turnId:nativeTurn}).then(()=>reply('accepted'),()=>reply('unknown'));
+  }
+  const text=data?.text;
+  if(action!=='conversation-send'||!requestId||typeof text!=='string'||!text.trim()||text.trimStart().startsWith('/')||
+     Buffer.byteLength(text)>12*1024||/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/u.test(text))return reply('rejected');
+  if(previous)return reply(previous.text===text&&previous.threadId===threadId?previous.status:'rejected');
+  if(!ready)return reply('rejected');
+  const entry={id:requestId,text,threadId,status:'pending',routing:true},context=binding.context;
+  receipts.set(requestId,entry);if(receipts.size>32)receipts.delete(receipts.keys().next().value);
+  active=entry;liveTurn=null;messages.clear();
+  void (async()=>{
+   const id='yam-desktop-'+requestId;
+   let sent=false;
+   try{
+    const message=await router.request({id,method:'turn/start',params:{threadId,input:[{type:'text',text}]}},context);
+    context.signal.throwIfAborted();
+    entry.routing=false;sent=true;
+    const result=await context.requestBackend(message.method,message.params);
+    if(!isNativeSessionId(result?.turn?.id))throw Error('Codex turn identity was not confirmed');
+    await router.event({id,result});entry.status='accepted';await changed();
+   }catch(error){
+    if(entry.status==='accepted')return;
+    entry.status='unknown';
+    try{
+     if(!sent||error?.code==='native-request-rejected'){
+      await router.event({id,error:{code:-32000}});entry.status='rejected';
+     }else await router.unknownDesktopDispatch(id);
+     await changed();
+    }catch{/* Keep the receipt unconfirmed when the native transition cannot be recorded. */}
+   }
+   finally{active=null;}
+  })();
+  return {...reply('pending'),ready:false};
+ }
+ return {attach,observe,handle,forwardTerminalApproval};
+}
+
 export async function runNativeCodex({codex,cwd,session,config,prompt}){
  config=readCodexPolicy(JSON.stringify(config),{automatic:true});codex=await realpath(codex);cwd=await realpath(cwd);
  if(!isAbsolute(session??''))throw Error('Native routing requires an absolute session directory');
@@ -794,9 +946,9 @@ export async function runNativeCodex({codex,cwd,session,config,prompt}){
   }
   let preview=null;
   const snapshot=()=>{
-   const {status:phase,enabled,name,policyId,pendingPolicy,decision,dispatched,error,threadId}=router.state;
+   const {status:phase,enabled,name,policyId,pendingPolicy,decision,dispatched,error,threadId,turnId}=router.state;
    return {generation:process.env.YAM_PI_GENERATION,revision,phase,enabled,name,policyId,
-    pending:pendingPolicy==null?null:{name:pendingPolicy.name??'Routing off',id:pendingPolicy.id??null},target:decision??null,dispatched:dispatched??null,preview,error:bridgeError??error,threadId:threadId??null};
+    pending:pendingPolicy==null?null:{name:pendingPolicy.name??'Routing off',id:pendingPolicy.id??null},target:decision??null,dispatched:dispatched??null,preview,error:bridgeError??error,threadId:threadId??null,turnId:turnId??null};
   };
   const save=state=>writeState(session,{...state,binding:nativeConnectionBinding(codex,cwd,connections.get(state.connectionName),env.CODEX_HOME),connectionHome:env.CODEX_HOME,provider},controller.signal);
   const priorState=prior?.v===1?{threadId:prior.threadId,status:prior.status,turnId:prior.turnId,previous:{v:rules.v,model:prior.tier,effort:prior.effort,identity:prior.model}}:prior??{};
@@ -815,7 +967,10 @@ export async function runNativeCodex({codex,cwd,session,config,prompt}){
     try{controls.publish();}catch{}
    });
   };
+  const permissions=new Map();
+  const conversation=createCodexConversationControl(router,{blocked:()=>permissions.size>0,changed:()=>publishLifecycle()});
   controls=await serveControls(process.env.YAM_PI_CONTROL_FILE,process.env.YAM_PI_GENERATION,snapshot,async request=>{
+   if(['conversation-state','conversation-send','conversation-interrupt','conversation-config','conversation-approval'].includes(request.action))return conversation.handle(request.action,request.data);
    const checkRevision=()=>{if(request.revision!==revision)throw Error('Routing changed; refresh before applying');};
    if(request.action==='preview'){
     checkRevision();
@@ -832,8 +987,20 @@ export async function runNativeCodex({codex,cwd,session,config,prompt}){
    await router.queuePolicy(next===null?{}:{id:next.id,name:next.name,config:next.config},checkRevision);
    settlePolicy();
   },()=>router.models);
-  const permissions=new Map(),lifecycle=createNativeLifecycleBridge({initial:prior?.lifecycleAcknowledged,acknowledge:marker=>router.acknowledgeLifecycle(marker)});
+  const lifecycle=createNativeLifecycleBridge({initial:prior?.lifecycleAcknowledged,acknowledge:marker=>router.acknowledgeLifecycle(marker)});
   const syncLifecycle=async()=>{try{await lifecycle.sync(router.state);bridgeError=null;}catch(error){bridgeError=error.message;throw error;}finally{controls.publish();}};
+  async function publishLifecycle(){
+   await syncLifecycle();
+   const state=router.state,finished=['completed','interrupted','failed'].includes(state.status);
+   if(state.status==='failed'&&!state.turnId){permissions.clear();return;}
+   if(!state.turnId||state.status!=='working'&&!finished)return;
+   for(const [id,permission] of permissions){
+    if(finished||permission.threadId!==state.threadId||permission.turnId!==state.turnId){permissions.delete(id);continue;}
+    if(permission.delivery)continue;
+    permission.delivery=deliverNative('PermissionRequest',permission.threadId,permission.turnId,permission.key);
+    try{await permission.delivery;}catch(error){delete permission.delivery;throw error;}
+   }
+  }
   let starting=true;
   relay=await createNativeRelay({socketPath:join(runtime,'relay.sock'),backendPath:socketPath,
    filterEvent:message=>router.filterEvent(message),
@@ -848,18 +1015,32 @@ export async function runNativeCodex({codex,cwd,session,config,prompt}){
      starting=false;
      message={...message,params:{...message.params,modelProvider:provider,...initialModel?.model?{model:initialModel.model}:{}}};
     }
-    if(!message.method&&permissions.has(message.id)){
+   const approvalStatus=!message.method&&conversation.forwardTerminalApproval(message,context);
+   if(approvalStatus==='already')return null;
+   if(!message.method&&permissions.has(message.id)){
      const permission=permissions.get(message.id);permissions.delete(message.id);
      if(permission.delivery)try{
       await permission.delivery;
       await deliverNative('ToolProgress',permission.threadId,permission.turnId,permission.key);
      }catch(error){bridgeError=error.message;controls.publish();}
     }
-    try{return await router.request(message,context);}finally{settlePolicy();}
-   },
-   onEvent:async message=>{
-    await router.event(message);const state=router.state,params=message.params;
+   if(approvalStatus==='forwarded')return null;
     try{
+     const result=await router.request(message,context);
+     if(result&&['thread/start','thread/resume'].includes(result.method)&&result.params?.ephemeral!==true)conversation.attach(result.id,context);
+     return result;
+    }finally{settlePolicy();}
+   },
+   onEvent:async(message,signal)=>{
+    await router.event(message);conversation.observe(message,signal);const state=router.state,params=message.params;
+    try{
+     if(message.method==='serverRequest/resolved'&&params?.threadId===state.threadId){
+      const permission=permissions.get(params.requestId);
+      if(permission?.threadId===state.threadId){
+       permissions.delete(params.requestId);
+       if(permission.delivery){await permission.delivery;await deliverNative('ToolProgress',permission.threadId,permission.turnId,permission.key);}
+      }
+     }
      if(params&&state.threadId&&params.threadId===state.threadId){
       if(message.method==='turn/completed')for(const [id,permission] of permissions)if(permission.turnId===params.turn?.id)permissions.delete(id);
       const turnId=params.turnId??state.turnId;
@@ -868,17 +1049,7 @@ export async function runNativeCodex({codex,cwd,session,config,prompt}){
        permissions.set(message.id,{key,turnId,threadId:state.threadId});
       }
      }
-     await syncLifecycle();
-     const finished=['completed','interrupted','failed'].includes(state.status);
-     if(state.status==='failed'&&!state.turnId){permissions.clear();return;}
-     if(!state.turnId||state.status!=='working'&&!finished)return;
-     for(const [id,permission] of permissions){
-      if(finished||permission.threadId!==state.threadId||permission.turnId!==state.turnId){permissions.delete(id);continue;}
-      if(permission.delivery)continue;
-      // The owner must acknowledge the native turn before it can attach an approval.
-      permission.delivery=deliverNative('PermissionRequest',permission.threadId,permission.turnId,permission.key);
-      try{await permission.delivery;}catch(error){delete permission.delivery;throw error;}
-     }
+     await publishLifecycle();
     }catch(error){bridgeError=error.message;controls.publish();}finally{settlePolicy();}
    }});
   const args=['--remote','unix://'+relay.socketPath,'--no-alt-screen','-C',cwd];
