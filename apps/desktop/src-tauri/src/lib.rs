@@ -5567,7 +5567,7 @@ fn notify_inbox_update<R: tauri::Runtime>(app: &AppHandle<R>, manager: &SessionM
     let _ = app.emit("inbox-updated", ());
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn read_all_agent_receipts<R: tauri::Runtime>(
     app: AppHandle<R>,
     manager: State<'_, SessionManager>,
@@ -5787,7 +5787,7 @@ fn history_overview<R: tauri::Runtime>(
     proxy!(manager, "history_overview", serde_json::json!({}));
     manager.history(&app)?.overview()
 }
-#[tauri::command]
+#[tauri::command(async)]
 fn list_unread_receipts<R: tauri::Runtime>(
     app: AppHandle<R>,
     manager: State<'_, SessionManager>,

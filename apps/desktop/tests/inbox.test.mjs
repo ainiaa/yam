@@ -36,22 +36,52 @@ test('filter requests go to the owner, and pagination refresh preserves the load
  assert.equal(writes.at(-1).unread_total,101);
 });
 
-test('bulk read submits the displayed snapshot once and refreshes from the owner',async()=>{
- const pending=deferred(),calls=[],updates=[],refreshes=[];
+test('bulk read shows pending immediately and refreshes only the inbox after the owner commits',async()=>{
+ const pending=deferred(),inboxRefresh=deferred(),calls=[],updates=[];
  const inboxPageRef={current:page('owner:4',101,['only loaded row'])};
  const mark=actual('markAllReceiptsRead',{
   inboxPageRef,inboxBulkBusy:{current:false},terminalMounted:{current:true},ownerConnectionAvailable:{current:{available:true,version:1}},
   invoke:(name,args)=>{calls.push([name,args]);return pending.promise;},
-  setInboxBulkPending:value=>updates.push(value),refreshHistory:current=>refreshes.push(current()),setError:assert.fail,
+  setInboxBulkPending:value=>updates.push(value),
+  refreshHistory:()=>assert.fail('bulk read should not wait for session history'),
+  refreshInbox:(more,current)=>{calls.push(['inbox refresh',more,current()]);return inboxRefresh.promise;},
+  setError:assert.fail,
  });
  const running=mark();
+ assert.deepEqual(updates,[true]);
  inboxPageRef.current=page('owner:5',102,['new arrival']);
  await mark();
  pending.resolve(101);
+ await new Promise(setImmediate);
+ assert.deepEqual(calls,[['read_all_agent_receipts',{snapshot:'owner:4'}],['inbox refresh',false,true]]);
+ assert.deepEqual(updates,[true]);
+ inboxRefresh.resolve();
  await running;
- assert.deepEqual(calls,[['read_all_agent_receipts',{snapshot:'owner:4'}]]);
- assert.deepEqual(refreshes,[true]);
  assert.deepEqual(updates,[true,false]);
+});
+
+test('an unsuccessful bulk read releases pending state without refreshing the inbox',async()=>{
+ const updates=[],errors=[];
+ const mark=actual('markAllReceiptsRead',{
+  inboxPageRef:{current:page('owner:4',101,[])},inboxBulkBusy:{current:false},
+  terminalMounted:{current:true},ownerConnectionAvailable:{current:{available:true,version:1}},
+  invoke:async()=>{throw Error('save failed');},
+  setInboxBulkPending:value=>updates.push(value),refreshInbox:assert.fail,refreshHistory:assert.fail,
+  setError:value=>errors.push(value),
+ });
+ await mark();
+ assert.deepEqual(updates,[true,false]);
+ assert.match(errors[0],/save failed/);
+});
+
+test('bulk read keeps paint available and exposes a progress indicator',()=>{
+ const native=readFileSync(new URL('../src-tauri/src/lib.rs',import.meta.url),'utf8');
+ assert.match(native,/#\[tauri::command\(async\)\]\s+fn read_all_agent_receipts/);
+ assert.match(native,/#\[tauri::command\(async\)\]\s+fn list_unread_receipts/);
+ const header=source.slice(source.indexOf('className="workspace-inbox-actions"'),source.indexOf('className="workspace-inbox-filters"'));
+ assert.match(header,/aria-busy=\{inboxBulkPending\}/);
+ assert.match(header,/inboxBulkPending&&<LoaderCircle/);
+ assert.match(header,/role="status"/);
 });
 
 test('a different window refreshes receipt mutations through the owner event',()=>{

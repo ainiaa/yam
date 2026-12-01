@@ -113,6 +113,7 @@ import {
   BellOff,
   LogOut,
   ListFilter,
+  LoaderCircle,
   Settings,
   Pin, PinOff, ArrowUp, ArrowDown, Trash2, Archive, HardDrive, GitBranch,
 } from "lucide-react";
@@ -3315,7 +3316,7 @@ function App() {
     setInboxBulkPending(true);
     try{
       await invoke("read_all_agent_receipts",{snapshot:snapshot.revision});
-      if(valid())await refreshHistory(valid);
+      if(valid())await refreshInbox(false,valid);
     }catch(reason){if(valid())setError(String(reason));}
     finally{
       inboxBulkBusy.current=false;
@@ -4390,9 +4391,11 @@ function App() {
             <h1 id="inbox-title" ref={inboxTitle} tabIndex={-1}>{t("Inbox")}</h1>
             <div className="workspace-inbox-actions">
               <button type="button" className="secondary-button" disabled={!unreadTotal||inboxBulkPending||!ownerConnectionAvailable.current.available}
-                title={t("Mark notifications across all projects as read")} onClick={()=>void markAllReceiptsRead()}>
+                aria-busy={inboxBulkPending} title={t("Mark notifications across all projects as read")} onClick={()=>void markAllReceiptsRead()}>
+                {inboxBulkPending&&<LoaderCircle className="inbox-bulk-spinner" aria-hidden="true"/>}
                 {t(inboxBulkPending?"Marking as read…":"Mark all as read")}
               </button>
+              <span role="status" className="sr-only">{inboxBulkPending?t("Marking as read…"):""}</span>
               <button type="button" className="icon-button small" aria-label={t("Close inbox")} title={t("Close inbox")} onClick={()=>closeInbox(true)}><X aria-hidden="true"/></button>
             </div>
           </header>

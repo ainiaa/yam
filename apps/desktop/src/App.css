@@ -1575,6 +1575,11 @@ button {border-radius:var(--ui-radius-control);}
 }
 .workspace-inbox-header h1 { margin:0; font-size:17px; font-weight:600; }
 .workspace-inbox-actions,.inbox-view-switch,.inbox-scope-filters { display:flex; align-items:center; flex-wrap:wrap; gap:6px; }
+.inbox-bulk-spinner { width:14px; height:14px; flex:none; }
+@media (prefers-reduced-motion: no-preference) {
+  .inbox-bulk-spinner { animation:inbox-bulk-spin .8s linear infinite; }
+}
+@keyframes inbox-bulk-spin { to { transform:rotate(360deg); } }
 .inbox-view-switch { gap:2px; padding:2px; border-radius:var(--ui-radius-control); background:var(--surface); }
 .inbox-view-switch button { border:0; background:transparent; color:var(--muted); font-size:var(--ui-caption-size); }
 .inbox-view-switch button[aria-pressed="true"] { background:var(--hover); color:var(--text); }
