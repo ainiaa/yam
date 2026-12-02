@@ -69,6 +69,31 @@ if __name__ == '__main__':
     unittest.main()
 
 class WebKitBuildBudget(unittest.TestCase):
+    def test_settings_fixture_returns_an_empty_restored_backup_list(self):
+        module = WebKitStartup().smoke()
+        bootstrap = module.SWIFT.split('let bootstrap = """', 1)[1].split('"""', 1)[0]
+        js = "globalThis.window=globalThis; globalThis.document={}; globalThis.addEventListener=()=>{};\n" + bootstrap
+        js += """
+const result=await window.__TAURI_INTERNALS__.invoke('project_backup',{request:{action:'restored'}});
+if(!Array.isArray(result)||result.length!==0)throw Error('Expected an empty restored backup list');
+"""
+        subprocess.run(['node', '--input-type=module', '-e', js], check=True, capture_output=True, text=True, timeout=10)
+
+    def test_settings_probe_begins_before_the_performance_sample_is_mounted(self):
+        module = WebKitStartup().smoke()
+        probe = module.SWIFT.split('view.evaluateJavaScript(#"""', 1)[1].split('"""#)', 1)[0]
+        js = """globalThis.window={__yamStartupOnly:false,__yamPending:0,__yamErrors:[]};
+let clicked=0;
+globalThis.localStorage={getItem:()=>null};
+globalThis.document={querySelector:selector=>{
+ if(selector==='.diagnostics-details')return {};
+ if(selector==='.sidebar-settings')return {click:()=>clicked++};
+ return null;
+},querySelectorAll:()=>[]};
+"""
+        js += "const snapshot=JSON.parse(" + probe + "); if(snapshot.settings_step!==1||clicked!==1)throw Error('Opening Settings must not require a memory sample');"
+        subprocess.run(['node', '-e', js], check=True, capture_output=True, text=True, timeout=10)
+
     def test_probe_waits_for_bootstrap_on_the_initial_empty_document(self):
         module = WebKitStartup().smoke()
         probe = module.SWIFT.split('view.evaluateJavaScript(#"""', 1)[1].split('"""#)', 1)[0]
