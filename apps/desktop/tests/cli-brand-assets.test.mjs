@@ -15,7 +15,7 @@ test('production bundles CLI marks as same-origin files for the desktop WebView'
   load(id){if(id==='\0'+entry)return `import {SessionCliIcon} from ${JSON.stringify(component)}; globalThis.cliBrandFixture=SessionCliIcon;`;},
  }],build:{write:false,rollupOptions:{input:entry}}});
  const output=(Array.isArray(built)?built:[built]).flatMap(result=>result.output);
- const marks=['claude.png','codex-dark.png','codex-light.png','dsh.svg','gemini.svg','omp.svg','opencode-dark.svg','opencode-light.svg','pi.svg'];
+ const marks=['antigravity.svg','claude.png','codex-dark.png','codex-light.png','dsh.svg','gemini.svg','omp.svg','opencode-dark.svg','opencode-light.svg','pi.svg'];
  const chunk=output.find(asset=>asset.type==='chunk'&&asset.isEntry);
  assert.ok(chunk);
  for(const name of marks){

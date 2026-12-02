@@ -46,6 +46,7 @@ pub(super) fn command_fields(
         | "read_session_log"
         | "read_terminal_frame" => (&["session_id"], &["session_id"]),
         "start_omp_auth" => (&["session_id", "generation"], &["session_id", "generation"]),
+        "receipt_capture_busy" => (&["session_id", "receipt_id"], &["session_id", "receipt_id"]),
         "start_terminal_agent" => (
             &["session_id", "adapter", "mode", "extra", "cwd"],
             &["session_id", "adapter", "mode", "extra", "cwd"],

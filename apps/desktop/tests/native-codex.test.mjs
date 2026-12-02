@@ -10,7 +10,7 @@ function fixture({error,restricted=false,notice,persistAt=Infinity,now,onDiscove
  const ctx={cwd:'/repo',ui:{setStatus(){},notify(){},confirm:async()=>true},isIdle:()=>true,sessionManager:{getBranch:()=>entries,getSessionFile:()=>'/owned/parent.jsonl'},modelRegistry:{isUsingOAuth:()=>true,getAll:()=>[original,...extraModels]}};
  const createStream=()=>{let resolve;const promise=new Promise(r=>resolve=r);return {events:[],push(e){this.events.push(e);if(e.type==='done')resolve(e.message);if(e.type==='error')resolve(e.error);},end(){},result:()=>promise};};
  const bridge=api.createNativeCodex?.(pi,{now,createStream,getTools:c=>c.tools??[],getSystemPrompt:c=>c.systemPrompt??c.messages.filter(m=>m.role==='system').flatMap(m=>[m.content,...Object.values(m.sections??{})]).join('\n'),loadModels,executable:configuredExecutable,discover:discovery??(async()=>{onDiscover?.();return [profile];}),execute:async(a,o)=>{calls.push({a,o});if(onExecute)return onExecute(o);o.onLine?.(JSON.stringify({type:'thread.started',thread_id:id}));if(notice)o.onLine?.(JSON.stringify({type:'item.completed',item:{type:notice}}));if(error)throw typeof error==='string'?Error(error):error;return {text:'native commentary\nFinal answer',finalText:'Final answer',sessionId:id,usage:{input_tokens:20,cached_input_tokens:5,output_tokens:4}};}});
- return {bridge,entries,calls,providers,commands,ctx,original,profile};
+ return {pi,bridge,entries,calls,providers,commands,ctx,original,profile};
 }
 const context={messages:[{role:'user',content:'Write the article with a cover'}],tools:[{name:'read'}]};
 test('lightweight requests call the selected model with conversation and instructions, omitting tool-only sections',async()=>{
@@ -315,9 +315,10 @@ test('native main task receives only known subscription model roles and owns col
  assert.equal(f.calls[0].a.model,'gpt-test');
 });
 test('read-only, fixed, single-model and delegated execution cannot enable native collaboration',async()=>{
- for(const kind of ['readonly','fixed','single','child','unavailable']){
+ for(const kind of ['readonly','fixed','single','child','unavailable','bound']){
   const f=fixture({extraModels:[{provider:'openai-codex',id:'gpt-helper',input:['text'],reasoning:true}]});await f.bridge.initialize(f.ctx);f.bridge.beginTurn(f.ctx);
   const roles=kind==='fixed'?[{...collaborationRoles[1],id:'pi-fixed'}]:kind==='single'?[collaborationRoles[1],{...collaborationRoles[1],id:'pi-small'}]:kind==='unavailable'?[collaborationRoles[1],{...collaborationRoles[0],model:'openai/gpt-paid',auth:'api'}]:collaborationRoles;
+  if(kind==='bound')f.pi.getFlag=name=>name==='yam-delegate-connection'?'explicit':false;
   f.bridge.setRoute({roles});const previous=process.env.YAM_AGENT_ROUTING_CHILD;
   try{if(kind==='child')process.env.YAM_AGENT_ROUTING_CHILD='1';await f.bridge.stream(f.bridge.resolveModel(f.ctx,f.original),context,kind==='readonly'?{toolChoice:'none'}:{}).result();}
   finally{if(previous===undefined)delete process.env.YAM_AGENT_ROUTING_CHILD;else process.env.YAM_AGENT_ROUTING_CHILD=previous;}

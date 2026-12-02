@@ -1,4 +1,9 @@
 // Author: Jeff.Liu.
+mod receipts;
+pub(super) use receipts::{
+    discard_stopped, note_session_start, observe_boundary, read_frozen, starts_checkpoint,
+    Boundary, Observation,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -16,17 +21,17 @@ pub(crate) struct BaselineInfo {
     files: usize,
     skipped: usize,
 }
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct Row {
     path: String,
     kind: String,
 }
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct Patch {
     path: String,
     text: String,
 }
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Report {
     baseline: BaselineInfo,
     rows: Vec<Row>,
@@ -60,6 +65,21 @@ struct Store {
     version: u8,
     entries: BTreeMap<String, Baseline>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureScope {
+    Tracked,
+    WorkingTree,
+}
+
+impl Row {
+    fn has_text(&self) -> bool {
+        matches!(
+            self.kind.as_str(),
+            "added" | "modified" | "deleted" | "restored"
+        )
+    }
+}
+
 impl Default for Store {
     fn default() -> Self {
         Self {
@@ -109,12 +129,33 @@ fn collect(
     extra: &BTreeSet<String>,
     after_read: impl FnOnce(),
 ) -> Result<Snapshot, String> {
-    let deadline = Instant::now() + Duration::from_secs(6);
+    collect_with(
+        root,
+        extra,
+        after_read,
+        Instant::now() + Duration::from_secs(6),
+        CaptureScope::Tracked,
+        |path, _| content(root, path),
+        || crate::git_context::tracked_inventory(root),
+    )
+}
+fn collect_with(
+    root: &Path,
+    extra: &BTreeSet<String>,
+    after_read: impl FnOnce(),
+    deadline: Instant,
+    scope: CaptureScope,
+    mut read_content: impl FnMut(&str, bool) -> Result<Content, String>,
+    mut inventory_at_root: impl FnMut() -> Result<crate::git_context::TrackedInventory, String>,
+) -> Result<Snapshot, String> {
     let stamp = root_stamp(root)?;
-    let inventory = crate::git_context::tracked_inventory(root)?;
-    let mut paths = scoped_names(root, &inventory, &inventory.tracked)?;
-    paths.extend(extra.iter().cloned());
+    let inventory = inventory_at_root()?;
+    let mut eligible = scoped_names(root, &inventory, &inventory.tracked)?;
     let untracked = scoped_names(root, &inventory, &inventory.untracked)?;
+    if scope == CaptureScope::WorkingTree {
+        eligible.extend(untracked.iter().cloned());
+    }
+    let paths: Vec<_> = eligible.union(extra).collect();
     if paths.len() > MAX_FILES || untracked.len() > MAX_FILES {
         return Err("round_limit".into());
     }
@@ -124,7 +165,7 @@ fn collect(
         if Instant::now() >= deadline {
             return Err("round_timeout".into());
         }
-        let value = content(root, &path)?;
+        let value = read_content(path, eligible.contains(path))?;
         bytes += path.len()
             + match &value {
                 Content::Text(text) => text.len(),
@@ -133,21 +174,21 @@ fn collect(
         if bytes > MAX_BYTES {
             return Err("round_limit".into());
         }
-        files.insert(path, value);
+        files.insert(path.clone(), value);
     }
     after_read();
     for (path, before) in &files {
         if Instant::now() >= deadline {
             return Err("round_timeout".into());
         }
-        if content(root, path)? != *before {
+        if read_content(path, eligible.contains(path))? != *before {
             return Err("round_capture_changed".into());
         }
     }
     if root_stamp(root)? != stamp {
         return Err("round_context_changed".into());
     }
-    if crate::git_context::tracked_inventory(root)? != inventory {
+    if inventory_at_root()? != inventory {
         return Err("round_capture_changed".into());
     }
     if Instant::now() >= deadline {
@@ -282,84 +323,7 @@ impl Store {
         if now.stamp != before.snapshot.stamp {
             return Err("round_context_changed".into());
         }
-        let mut rows = Vec::new();
-        let mut skipped = 0;
-        for (path, after) in &now.files {
-            let old = before.snapshot.files.get(path);
-            if old == Some(after) {
-                if matches!(after, Content::Unavailable) {
-                    skipped += 1;
-                }
-                continue;
-            }
-            if matches!(old, Some(Content::Unavailable)) || matches!(after, Content::Unavailable) {
-                skipped += 1;
-                rows.push(Row {
-                    path: path.clone(),
-                    kind: "unavailable".into(),
-                });
-                continue;
-            }
-            let kind = match (old, after) {
-                (None, _) => "unrecorded",
-                (_, Content::Missing) => "deleted",
-                (Some(Content::Missing), _) => "restored",
-                _ => "modified",
-            };
-            rows.push(Row {
-                path: path.clone(),
-                kind: kind.into(),
-            });
-        }
-        for path in now.untracked.difference(&before.snapshot.untracked) {
-            if !now.files.contains_key(path) {
-                rows.push(Row {
-                    path: path.clone(),
-                    kind: "untracked".into(),
-                });
-            }
-        }
-        for path in before.snapshot.untracked.difference(&now.untracked) {
-            if !now.files.contains_key(path) {
-                rows.push(Row {
-                    path: path.clone(),
-                    kind: "untracked_removed".into(),
-                });
-            }
-        }
-        if rows.len() > MAX_FILES {
-            return Err("round_limit".into());
-        }
-        rows.sort_by(|a, b| a.path.cmp(&b.path));
-        let patch = if let Some(path) = selected {
-            let row = rows
-                .iter()
-                .find(|row| {
-                    row.path == path
-                        && matches!(row.kind.as_str(), "modified" | "deleted" | "restored")
-                })
-                .ok_or("round_comparison_unavailable")?;
-            let old = match before.snapshot.files.get(path) {
-                Some(Content::Text(text)) => text.as_str(),
-                _ => "",
-            };
-            let current = match now.files.get(path) {
-                Some(Content::Text(text)) => text.as_str(),
-                _ => "",
-            };
-            Some(Patch {
-                path: row.path.clone(),
-                text: diff_text(old, current)?,
-            })
-        } else {
-            None
-        };
-        Ok(Report {
-            baseline: before.info.clone(),
-            rows,
-            skipped,
-            patch,
-        })
+        snapshot_report(before, &now, selected, CaptureScope::Tracked)
     }
     fn clear(&mut self, _root: &Path, session: &str, id: &str) -> Result<(), String> {
         self.entries
@@ -370,13 +334,119 @@ impl Store {
         Ok(())
     }
 }
+fn snapshot_report(
+    before: &Baseline,
+    now: &Snapshot,
+    selected: Option<&str>,
+    scope: CaptureScope,
+) -> Result<Report, String> {
+    let mut rows = Vec::new();
+    let mut skipped = 0;
+    for (path, after) in &now.files {
+        let old = before.snapshot.files.get(path);
+        if old == Some(after) {
+            if matches!(after, Content::Unavailable) {
+                skipped += 1;
+            }
+            continue;
+        }
+        if matches!(old, Some(Content::Unavailable)) || matches!(after, Content::Unavailable) {
+            skipped += 1;
+            rows.push(Row {
+                path: path.clone(),
+                kind: "unavailable".into(),
+            });
+            continue;
+        }
+        let kind = match (old, after) {
+            (None, Content::Text(_)) if scope == CaptureScope::WorkingTree => "added",
+            (None, _) => "unrecorded",
+            (_, Content::Missing) => "deleted",
+            (Some(Content::Missing), _) => "restored",
+            _ => "modified",
+        };
+        rows.push(Row {
+            path: path.clone(),
+            kind: kind.into(),
+        });
+    }
+    for path in now.untracked.difference(&before.snapshot.untracked) {
+        if !now.files.contains_key(path) {
+            rows.push(Row {
+                path: path.clone(),
+                kind: "untracked".into(),
+            });
+        }
+    }
+    for path in before.snapshot.untracked.difference(&now.untracked) {
+        if !now.files.contains_key(path) {
+            rows.push(Row {
+                path: path.clone(),
+                kind: "untracked_removed".into(),
+            });
+        }
+    }
+    if rows.len() > MAX_FILES {
+        return Err("round_limit".into());
+    }
+    rows.sort_by(|a, b| a.path.cmp(&b.path));
+    let patch = if let Some(path) = selected {
+        let row = rows
+            .iter()
+            .find(|row| row.path == path && row.has_text())
+            .ok_or("round_comparison_unavailable")?;
+        let old = match before.snapshot.files.get(path) {
+            Some(Content::Text(text)) => text.as_str(),
+            _ => "",
+        };
+        let current = match now.files.get(path) {
+            Some(Content::Text(text)) => text.as_str(),
+            _ => "",
+        };
+        Some(Patch {
+            path: row.path.clone(),
+            text: diff_text(old, current)?,
+        })
+    } else {
+        None
+    };
+    Ok(Report {
+        baseline: before.info.clone(),
+        rows,
+        skipped,
+        patch,
+    })
+}
 fn with_store<T>(
     directory: &Path,
     write: bool,
     action: impl FnOnce(&mut Store) -> Result<T, String>,
 ) -> Result<T, String> {
+    with_private_store(directory, write, None, || Ok(()), Store::validate, action)
+}
+
+fn with_private_store<S: Default + serde::Serialize + serde::de::DeserializeOwned, T>(
+    directory: &Path,
+    write: bool,
+    wait_until: Option<Instant>,
+    after_lock: impl FnOnce() -> Result<(), String>,
+    validate: impl Fn(&S) -> Result<(), String>,
+    action: impl FnOnce(&mut S) -> Result<T, String>,
+) -> Result<T, String> {
     use std::io::{Read, Write};
-    let _lock = crate::background::OwnerLock::acquire(directory).map_err(|_| "round_busy")?;
+    let _lock = loop {
+        match crate::background::OwnerLock::acquire(directory) {
+            Ok(lock) => break lock,
+            Err(error)
+                if error == "Another background instance owns this workspace"
+                    && wait_until.is_some_and(|deadline| Instant::now() < deadline) =>
+            {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(_) => return Err("round_busy".into()),
+        }
+    };
+    after_lock()?;
     // Once the owner lock is held, any staging file belongs to an interrupted writer.
     let staging_id_part =
         |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_hexdigit());
@@ -395,7 +465,7 @@ fn with_store<T>(
     }
     let path = directory.join("baselines.json");
     let mut store = match std::fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Store::default(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => S::default(),
         Err(_) => return Err("round_storage_unavailable".into()),
         Ok(_) => {
             let file = crate::background::private_file(&path, false)
@@ -419,15 +489,15 @@ fn with_store<T>(
             if bytes.len() > MAX_STORED_BYTES {
                 return Err("round_storage_full".into());
             }
-            let store: Store =
+            let store: S =
                 serde_json::from_slice(&bytes).map_err(|_| "round_storage_unavailable")?;
-            store.validate()?;
+            validate(&store)?;
             store
         }
     };
     let result = action(&mut store)?;
     if write {
-        store.validate()?;
+        validate(&store)?;
         let bytes = serde_json::to_vec(&store).map_err(|_| "round_storage_unavailable")?;
         if bytes.len() > MAX_STORED_BYTES {
             return Err("round_storage_full".into());
@@ -516,13 +586,15 @@ pub(crate) fn validate_storage(directory: &Path) -> Result<(), String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         _ => {}
     }
-    with_store(directory, false, |_| Ok(()))
+    with_store(directory, false, |_| Ok(()))?;
+    receipts::validate_storage(directory)
 }
 
 pub(crate) fn remove_sessions(directory: &Path, ids: &[String]) -> Result<(), String> {
     if ids.is_empty() {
         return Ok(());
     }
+    receipts::forget_active(directory, ids)?;
     match std::fs::symlink_metadata(directory) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         _ => {}
@@ -530,7 +602,50 @@ pub(crate) fn remove_sessions(directory: &Path, ids: &[String]) -> Result<(), St
     with_store(directory, true, |store| {
         store.entries.retain(|session, _| !ids.contains(session));
         Ok(())
+    })?;
+    receipts::remove_sessions(directory, ids)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub(crate) async fn get_receipt_changes(
+    app: tauri::AppHandle,
+    session_id: String,
+    receipt_id: String,
+    path: Option<String>,
+) -> Result<Report, String> {
+    use tauri::Manager;
+    tauri::async_runtime::spawn_blocking(move || {
+        let record = crate::get_session(app.clone(), app.state(), session_id.clone())?;
+        if !has_frozen_receipt(&record, &receipt_id) {
+            return Err("round_receipt_unavailable".into());
+        }
+        let result = read_frozen(
+            &store_directory(&app)?,
+            &session_id,
+            &receipt_id,
+            path.as_deref(),
+        );
+        if result.as_ref().is_err_and(|error| error == "round_receipt_unavailable") {
+            let manager = app.state::<crate::SessionManager>();
+            let client = manager.background_client.lock().ok().and_then(|client| client.clone());
+            if client.is_some_and(|client| client.receipt_capture_busy(&session_id, &receipt_id)) {
+                return Err("round_busy".into());
+            }
+        }
+        result
     })
+    .await
+    .map_err(|_| "round_unavailable")?
+}
+
+fn has_frozen_receipt(record: &crate::SessionRecord, receipt: &str) -> bool {
+    record.summary.ssh.is_none()
+        && record.agent.inbox.iter().any(|row| row.id == receipt && row.kind == "response_finished")
+}
+
+pub(super) fn receipt_capture_busy(history: &crate::HistoryStore, session: &str, receipt: &str) -> bool {
+    receipts::saturated_receipt(&history.root.join("run-baselines"), session, receipt)
+        && history.get(session).is_ok_and(|record| has_frozen_receipt(&record, receipt))
 }
 
 fn store_directory<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<PathBuf, String> {

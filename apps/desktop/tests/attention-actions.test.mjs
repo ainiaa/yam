@@ -122,10 +122,28 @@ test('reviewing an inbox receipt selects its own worktree and opens changes with
  await h.openReceipt(r,entry,agent,true,'changes');
  assert.equal(h.sessionId.current,'s-one');
  assert.equal(h.selectedRecord.current.summary.cwd,'/worktrees/one');
- assert.deepEqual(h.tools,{request:null,tab:'changes',open:true,inboxReview:{sessionId:'s-one',version:1}});
+ assert.deepEqual(h.tools,{request:null,tab:'changes',open:true,inboxReview:{sessionId:'s-one',receiptId:entry.id,version:1}});
  assert.equal(h.conversationOpenRef.current,false);
  assert.deepEqual(h.calls.map(call=>call.command),['get_session']);
  assert.deepEqual(h.writes,[]);
+});
+test('response-ready review opens current task changes while waiting for a completion receipt',async()=>{
+ const r=record(),entry={...receipt(),kind:'needs_attention'};
+ r.agent={...r.agent,phase:entry.kind,inbox:[entry]};
+ const h=harness({invoke:async name=>name==='get_session'?r:undefined});
+ await h.openReceipt(r,entry,r.agent,true,'changes');
+ assert.equal(h.tools.tab,'changes');
+ assert.equal(h.tools.inboxReview?.sessionId,'s-one');
+ assert.equal(h.tools.inboxReview?.receiptId,undefined);
+ assert.equal(h.calls.some(call=>call.command==='read_agent_receipt'),false);
+});
+test('opening a completion notification selects its frozen receipt and marks only that row read',async()=>{
+ const r=record(),entry={...receipt(),kind:'response_finished'};
+ r.agent={...r.agent,phase:entry.kind,inbox:[entry]};
+ const h=harness({invoke:async name=>name==='get_session'?r:undefined});
+ await h.openReceipt(r,entry,r.agent,false,'result');
+ assert.equal(h.tools.inboxReview?.receiptId,entry.id);
+ assert.deepEqual(h.calls.find(call=>call.command==='read_agent_receipt')?.args,{sessionId:'s-one',receipt:entry.id,revision:entry.revision});
 });
 test('an inbox review superseded by a different selection does not open the new session changes',async()=>{
  const gate=deferred(),h=harness({attach:gate});const r=record();
@@ -223,7 +241,7 @@ test('the App Inbox row opens the exact receipt and exits the inbox after a succ
  assert.deepEqual(h.calls.at(-1).args,{sessionId:'s-one',receipt:entry.id,revision:entry.revision,onlyCurrent:true});
  assert.deepEqual(inboxStates,[false]);
  widget().props.onReviewChanges(r,{...entry,kind:'response_finished'},false);await tick();
- assert.deepEqual(h.tools.inboxReview,{sessionId:'s-one',version:1});
+ assert.deepEqual(h.tools.inboxReview,{sessionId:'s-one',receiptId:entry.id,version:1});
  assert.equal(h.calls.filter(c=>c.command==='read_agent_receipt').length,1);
  args.isMainWindow=false;
  assert.equal(widget().props.onReviewChanges,undefined);

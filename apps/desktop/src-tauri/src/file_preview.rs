@@ -524,7 +524,7 @@ pub(crate) fn read_bytes(
     after_open: impl FnOnce(),
     limit: usize,
 ) -> Result<Vec<u8>, &'static str> {
-    use std::{io::Read, os::unix::fs::MetadataExt};
+    use std::os::unix::fs::MetadataExt;
     if cancel.load(Ordering::Acquire) {
         return Err("file_cancelled");
     }
@@ -534,7 +534,30 @@ pub(crate) fn read_bytes(
     let relative = path.strip_prefix(root).map_err(|_| "file_outside_root")?;
     let directory = open_root(root)?;
     let root_before = directory.metadata().map_err(|_| "file_unavailable")?;
-    let mut file = open_beneath(&directory, relative)?;
+    let bytes = read_beneath_bytes(&directory, relative, cancel, after_open, limit)?
+        .ok_or("file_unavailable")?;
+    let current_root = open_root(root)?.metadata().map_err(|_| "file_unavailable")?;
+    if root_before.dev() != current_root.dev() || root_before.ino() != current_root.ino() {
+        return Err("file_changed");
+    }
+    if cancel.load(Ordering::Acquire) {
+        return Err("file_cancelled");
+    }
+    Ok(bytes)
+}
+
+#[cfg(unix)]
+pub(crate) fn read_beneath_bytes(
+    directory: &std::fs::File,
+    relative: &Path,
+    cancel: &AtomicBool,
+    after_open: impl FnOnce(),
+    limit: usize,
+) -> Result<Option<Vec<u8>>, &'static str> {
+    use std::{io::Read, os::unix::fs::MetadataExt};
+    let Some(mut file) = open_beneath_optional(directory, relative)? else {
+        return Ok(None);
+    };
     let before = file.metadata().map_err(|_| "file_unavailable")?;
     if !before.is_file() || before.nlink() != 1 || before.mode() & 0o444 == 0 {
         return Err("file_not_regular");
@@ -559,23 +582,16 @@ pub(crate) fn read_bytes(
         bytes.extend_from_slice(&chunk[..n]);
     }
     let after = file.metadata().map_err(|_| "file_unavailable")?;
-    let current = open_beneath(&directory, relative)?
+    let current = open_beneath(directory, relative)?
         .metadata()
         .map_err(|_| "file_unavailable")?;
-    let current_root = open_root(root)?
-        .metadata()
-        .map_err(|_| "file_unavailable")?;
-    if identity(&before) != identity(&after)
-        || identity(&after) != identity(&current)
-        || root_before.dev() != current_root.dev()
-        || root_before.ino() != current_root.ino()
-    {
+    if identity(&before) != identity(&after) || identity(&after) != identity(&current) {
         return Err("file_changed");
     }
     if cancel.load(Ordering::Acquire) {
         return Err("file_cancelled");
     }
-    Ok(bytes)
+    Ok(Some(bytes))
 }
 #[cfg(not(unix))]
 pub(crate) fn read_bytes(

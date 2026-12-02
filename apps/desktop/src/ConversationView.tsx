@@ -8,37 +8,106 @@ import {conversationFindLength,conversationMatches} from "./conversation-find";
 import type {ManagedConversationMessage} from "./managed-conversation";
 type ConversationTarget={sessionId:string;threadId:string;generation:string};
 type NativeMessage=ManagedConversationMessage;
-export function ConversationView({scope,visible,available,target,invoke,onTerminal,roundRevision=null,awaitingCodexHooks=false,hasDraft=false,processConversation=false,recordedConversation=false,nativeMessages,liveMessages,findRequest,onCloseFind,nativeCursor,readEarlier}:{scope:string;visible:boolean;available:boolean;target:ConversationTarget|null;invoke:ConversationInvoke;onTerminal:()=>void;roundRevision?:number|null;awaitingCodexHooks?:boolean;hasDraft?:boolean;processConversation?:boolean;recordedConversation?:boolean;nativeMessages?:readonly NativeMessage[];liveMessages?:readonly NativeMessage[];findRequest?:number;onCloseFind?:()=>void;onProgressHost?:(host:HTMLDivElement|null)=>void;nativeCursor?:string;readEarlier?:(cursor:string)=>Promise<{messages:NativeMessage[];beforeCursor?:string}|null>}){
+const nativeReaderLimit=500;
+type LoadedMessages={items:readonly NativeMessage[];cursor?:string;limited:boolean};
+type NativeWindow=LoadedMessages&{
+ scope:string;latest:readonly NativeMessage[];latestCursor?:string;reconnect?:LoadedMessages;expiredCursor?:string;
+};
+
+function boundedMessages(items:readonly NativeMessage[],cursor?:string,wasLimited=false):LoadedMessages{
+ const limited=wasLimited||items.length>nativeReaderLimit||items.length===nativeReaderLimit&&!!cursor;
+ return {items:items.slice(-nativeReaderLimit),cursor:limited?undefined:cursor,limited};
+}
+
+function nativeWindow(scope:string,latest:readonly NativeMessage[],latestCursor:string|undefined,previous:NativeWindow|null):NativeWindow{
+ const next={scope,latest,latestCursor};
+ if(previous?.scope!==scope||!latest.length)return {...next,...boundedMessages(latest,latestCursor)};
+ // The live page is authoritative from its first overlapping message onwards (including edits).
+ const overlap=previous.items.findIndex(row=>row.id===latest[0].id);
+ if(overlap>=0){
+  const kept=previous.items.slice(0,overlap);
+  const expiredCursor=overlap>0||previous.expiredCursor===latestCursor?previous.expiredCursor:undefined;
+  const cursor=overlap?previous.cursor:latestCursor===expiredCursor?undefined:latestCursor;
+  return {...next,...boundedMessages([...kept,...latest],cursor,overlap>0&&previous.limited),reconnect:previous.reconnect,expiredCursor};
+ }
+ // Rejoin only through native IDs. An unrelated branch must never inherit another branch's rows.
+ const reconnect=latestCursor&&previous.items.length
+  ?previous.reconnect??{items:previous.items,cursor:previous.cursor,limited:previous.limited}:undefined;
+ return {...next,...boundedMessages(latest,latestCursor),reconnect};
+}
+
+function prependNativePage(previous:NativeWindow,messages:readonly NativeMessage[],cursor?:string):NativeWindow{
+ const seen=new Set(previous.items.map(row=>row.id));
+ let items=[...messages.filter(row=>!seen.has(row.id)),...previous.items];
+ let reconnect=previous.reconnect;
+ let limited=false;
+ if(reconnect){
+  const overlap=reconnect.items.findIndex(row=>row.id===items[0]?.id);
+  if(overlap>0){
+   items=[...reconnect.items.slice(0,overlap),...items];
+   cursor=reconnect.cursor;limited=reconnect.limited;
+  }
+  if(overlap>=0||messages.some(row=>reconnect!.items.some(old=>old.id===row.id)))reconnect=undefined;
+ }
+ const page=boundedMessages(items,cursor,limited);
+ return {...previous,...page,reconnect:page.cursor?reconnect:undefined};
+}
+export function ConversationView({scope,visible,available,target,invoke,onTerminal,roundRevision=null,awaitingCodexHooks=false,hasDraft=false,processConversation=false,recordedConversation=false,nativeMessages,liveMessages,nativeHistoryLimited=false,findRequest,onCloseFind,nativeCursor,readEarlier}:{scope:string;visible:boolean;available:boolean;target:ConversationTarget|null;invoke:ConversationInvoke;onTerminal:()=>void;roundRevision?:number|null;awaitingCodexHooks?:boolean;hasDraft?:boolean;processConversation?:boolean;recordedConversation?:boolean;nativeMessages?:readonly NativeMessage[];liveMessages?:readonly NativeMessage[];nativeHistoryLimited?:boolean;findRequest?:number;onCloseFind?:()=>void;onProgressHost?:(host:HTMLDivElement|null)=>void;nativeCursor?:string;readEarlier?:(cursor:string)=>Promise<{messages:NativeMessage[];beforeCursor?:string}|{expiredCursor:string}|null>}){
  const controller=useRef(new ConversationController()),mounted=useRef(false),current=useRef({scope,visible,available}),panel=useRef<HTMLElement|null>(null);
  current.current={scope,visible,available};
  const [snapshot,setSnapshot]=useState<{scope:string;state:ConversationState}|null>(null),[file,setFile]=useState<{id:number;target:{sessionId:string;path:string}}|undefined>(undefined);
  const anchor=useRef<{scope:string;top:number;height:number;prepend:boolean}|null>(null),focus=useRef<HTMLElement|null>(null),restoreFocus=useRef(false);
  const state=snapshot?.scope===scope?snapshot.state:null,value=state&&state.kind!=="idle"?state.value:null;
- const [older,setOlder]=useState<{scope:string;items:NativeMessage[];cursor?:string}|null>(null);
+ const [window,setWindow]=useState<NativeWindow|null>(null);
  const [olderError,setOlderError]=useState<string|null>(null);
- const loadingOlder=useRef<string|null>(null);
- const page=older?.scope===scope?older:null;
- const cursor=page?page.cursor:nativeCursor;
- const latestIds=new Set(nativeMessages?.map(message=>message.id));
- const nativeRows=page?[...page.items.filter(message=>!latestIds.has(message.id)),...nativeMessages??[]]:nativeMessages;
+ const pendingPage=useRef<{cursor:string}|null>(null);
+ let page=window?.scope===scope?window:null;
+ if(nativeMessages&&(page?.latest!==nativeMessages||page?.latestCursor!==nativeCursor)){
+  page=nativeWindow(scope,nativeMessages,nativeCursor,page);
+  setWindow(page);
+ }else if(!page&&window){
+  setWindow(null);
+ }
+ const nativeRows=nativeMessages?page?.items:undefined;
+ const unjoined=page?.expiredCursor?page.reconnect?.items:undefined;
+ const olderSlots=nativeReaderLimit-(nativeRows?.length??0);
+ const disconnectedRows=unjoined&&olderSlots>0?unjoined.slice(-olderSlots):[];
+ const searchNativeRows=nativeRows?[...disconnectedRows,...nativeRows]:undefined;
+ const cursor=page?.cursor;
+ useEffect(()=>{
+  setOlderError(null);
+  return()=>{pendingPage.current=null;};
+ },[scope,visible,available]);
  async function loadEarlier(){
-  if(!cursor||!readEarlier||loadingOlder.current===scope)return;
-  loadingOlder.current=scope;setOlderError(null);
+  if(!visible||!available||!cursor||!readEarlier||pendingPage.current?.cursor===cursor)return;
+  const ticket={cursor};
+  pendingPage.current=ticket;setOlderError(null);
   try{
    const result=await readEarlier(cursor);
-   if(!mounted.current||!current.current.visible||current.current.scope!==scope)return;
+   if(pendingPage.current!==ticket)return;
    if(!result){setOlderError(scope);return;}
-   const next=[...result.messages,...page?.items??[]];
+   if("expiredCursor" in result){
+    if(result.expiredCursor!==cursor){setOlderError(scope);return;}
+    setWindow(previous=>previous?.scope===scope&&previous.cursor===cursor?{...previous,cursor:undefined,expiredCursor:cursor}:previous);
+    return;
+   }
    if(panel.current)anchor.current={scope,top:panel.current.scrollTop,height:panel.current.scrollHeight,prepend:true};
-   setOlder({scope,items:next,cursor:next.length<480?result.beforeCursor:undefined});
-  }finally{if(loadingOlder.current===scope)loadingOlder.current=null;}
+   setWindow(previous=>{
+    if(previous?.scope!==scope||previous.cursor!==cursor)return previous;
+    return prependNativePage(previous,result.messages,result.beforeCursor);
+   });
+  }catch{if(pendingPage.current===ticket)setOlderError(scope);}
+  finally{if(pendingPage.current===ticket)pendingPage.current=null;}
  }
+ useEffect(()=>{
+  if(page?.reconnect)void loadEarlier();
+ },[scope,visible,available,page?.reconnect,cursor]);
  const searchInput=useRef<HTMLInputElement|null>(null);
  const [search,setSearch]=useState<{scope:string;query:string;index:number}|null>(null);
  const findOpen=visible&&findRequest!==undefined,query=search?.scope===scope?search.query:"";
  const liveRows=liveMessages?.filter(message=>!value?.items.some(item=>item.id===message.id))??[];
  const savedMessageKey=(item:{turn_id:string;id:string})=>"saved:"+JSON.stringify([item.turn_id,item.id]);
- const searchRows=findOpen?(nativeRows?nativeRows.map(m=>({id:"native:"+m.id,text:m.text})):[
+ const searchRows=findOpen?(searchNativeRows?searchNativeRows.map(m=>({id:"native:"+m.id,text:m.text})):[
   ...(value?.items??[]).filter(item=>item.kind==="user"||item.kind==="agent").map(item=>({id:savedMessageKey(item),text:item.text})),
   ...liveRows.map(m=>({id:"live:"+m.id,text:m.text})),
  ]):[];
@@ -56,6 +125,14 @@ export function ConversationView({scope,visible,available,target,invoke,onTermin
    const prefix=text.slice(from,hit.start);from=hit.end;
    return [prefix,<mark key={hit.start} data-conversation-match={hit.index} data-current={hit.index===activeIndex}>{text.slice(hit.start,hit.end)}</mark>];
   }),text.slice(from)];
+ }
+ function nativeArticle(message:NativeMessage){
+  return <article key={message.id} className={`conversation-message conversation-${message.role}`} aria-label={message.role==="user"?t("User"):t("Agent")}><pre>{highlighted("native:"+message.id,message.text)}</pre>
+    {message.stopReason==="max_tokens"&&<p role="status">{t("Needs attention · The token limit was reached (max_tokens).")}</p>}
+    {message.stopReason==="max_turn_requests"&&<p role="status">{t("Needs attention · The request limit for this turn was reached (max_turn_requests).")}</p>}
+    {message.stopReason==="refusal"&&<p role="status">{t("The agent declined this request (refusal).")}</p>}
+    {message.truncated&&<p>{t("Message preview truncated.")}</p>}
+   </article>;
  }
  function navigate(step:number){
   if(matches.length)setSearch({scope,query,index:(activeIndex+step+matches.length)%matches.length});
@@ -93,8 +170,6 @@ export function ConversationView({scope,visible,available,target,invoke,onTermin
    <button type="button" onClick={closeFind} aria-label={t("Close search")} title={t("Close search")}>×</button>
    <small>{t("Search covers loaded messages")}</small>
    {value?.next_cursor&&value.items.length<500&&<button type="button" disabled={state?.kind==="loading"} onClick={()=>load(true)}>{t("Load earlier messages")}</button>}
-   {cursor&&readEarlier&&<button type="button" onClick={()=>void loadEarlier()}>{t("Load earlier messages")}</button>}
-   {olderError===scope&&<span role="status">{t("Could not load earlier messages")}</span>}
   </div>}
   <div className="conversation-content">
   {!nativeMessages&&!recordedConversation&&<><h2>{t("Conversation")}</h2><button type="button" onClick={onTerminal}>{t(processConversation?"Open process log":"Open Terminal")}</button><p>{processConversation?t("Messages and tool requests from the native CLI."):t("Read-only history. Use Terminal for input, approvals and stopping tasks. Saved messages are not a live token stream.")}</p></>}
@@ -102,10 +177,17 @@ export function ConversationView({scope,visible,available,target,invoke,onTermin
    <p role="status">{t("This session has ended. Its recorded output is available in Terminal mode.")}</p>
    <button type="button" onClick={onTerminal}>{t("Switch to Terminal mode")}</button>
   </>:nativeMessages?<div className="conversation-messages">
+   {cursor&&readEarlier&&<button type="button" onClick={()=>void loadEarlier()}>{t("Load earlier messages")}</button>}
+   {olderError===scope&&<span role="status">{t("Could not load earlier messages")}</span>}
+   {nativeHistoryLimited&&<p role="status">{t("Earlier messages exceed the retained history limit.")}</p>}
+   {(page?.limited||(unjoined?.length??0)>olderSlots)&&<p role="status">{t("Only the most recent 500 loaded messages are shown.")}</p>}
    {!nativeMessages.length&&<p>{t("No saved messages.")}</p>}
-   {nativeRows?.map(message=><article key={message.id} className={`conversation-message conversation-${message.role}`} aria-label={message.role==="user"?t("User"):t("Agent")}><pre>{highlighted("native:"+message.id,message.text)}</pre>
-
-   </article>)}
+   {disconnectedRows.length>0&&<section>
+    <h3>{t("Previously loaded messages · continuity unverified")}</h3>
+    {disconnectedRows.map(nativeArticle)}
+   </section>}
+   {page?.expiredCursor&&<p role="status">{t("Earlier messages are no longer available from this session.")}</p>}
+   {nativeRows?.map(nativeArticle)}
   </div>:!target?<p role="status">{awaitingCodexHooks?t("In the terminal, run /hooks to review and trust the YAM hooks, then restart Codex to connect conversation history."):processConversation?t("Waiting for the native CLI to connect."):hasDraft?t("Saved messages are available in the original terminal."):t("History requires a verified local Codex conversation. Continue using Terminal.")}</p>:<>
    <button type="button" disabled={state?.kind==="loading"||!!value&&value.items.length>=500} onClick={()=>load()}>{t("Refresh conversation")}</button>
    <p role="status" style={{visibility:!state||state.kind==="loading"?"visible":"hidden"}}>{t("Loading conversation…")}</p>

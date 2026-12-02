@@ -543,6 +543,12 @@ pub(crate) fn validate_command(command: &str, args: &serde_json::Value) -> Resul
     }
     let (allowed, required) = super::background_contract::command_fields(command)?;
     let args = super::background_contract::validate_fields(args, allowed, required)?;
+    if command == "receipt_capture_busy" && (
+        args["session_id"].as_str().is_none_or(|id| super::session_id_from_link(&format!("yam://session/{id}")).is_none()) ||
+        args["receipt_id"].as_str().is_none_or(|id| id.is_empty() || id.len() > 512 || id.chars().any(char::is_control))
+    ) {
+        return Err("Invalid capture receipt identity".into());
+    }
     if let Some(guard) = args
         .get("expected_agent")
         .filter(|_| command == "write_session")
@@ -1189,7 +1195,20 @@ impl CallOutcome {
         }
     }
 }
+pub(super) const OWNER_UPDATE: &str =
+    "Update the YAM background after running tasks finish to continue.";
+#[derive(Clone, Copy)]
+pub(super) struct OwnerFeatures {
+    pub agy: bool,
+    pub agy_acp_resume: bool,
+    bound_connections: bool,
+    picked_codex_subscription: bool,
+    pub bound_terminal_resume: bool,
+    inbox_filters: bool,
+    receipt_capture_busy: bool,
+}
 pub(super) struct Client {
+    features: std::sync::OnceLock<OwnerFeatures>,
     descriptor: Descriptor,
     identity: String,
     next_id: AtomicU64,
@@ -1199,9 +1218,62 @@ impl Client {
         descriptor.validate()?;
         Ok(Self {
             descriptor,
+            features: Default::default(),
             identity: super::agent_bridge::credential()?,
             next_id: AtomicU64::new(1),
         })
+    }
+    pub(super) fn features(&self) -> Result<OwnerFeatures, String> {
+        if let Some(features) = self.features.get() {
+            return Ok(*features);
+        }
+        let status = self.call("background_status", serde_json::json!({}))?;
+        let features = OwnerFeatures {
+            agy: status["agy_launch_v1"] == true,
+            agy_acp_resume: status["agy_acp_resume_v1"] == true,
+            bound_connections: status["model_connections_v1"] == true,
+            picked_codex_subscription: status["picked_codex_subscription_v1"] == true,
+            bound_terminal_resume: status["bound_terminal_resume_v1"] == true,
+            inbox_filters: status["inbox_filters_v1"] == true,
+            receipt_capture_busy: status["receipt_capture_busy_v1"] == true,
+        };
+        Ok(*self.features.get_or_init(|| features))
+    }
+
+    pub(super) fn receipt_capture_busy(&self, session: &str, receipt: &str) -> bool {
+        self.features().is_ok_and(|features| features.receipt_capture_busy)
+            && self.call("receipt_capture_busy", serde_json::json!({"session_id":session,"receipt_id":receipt}))
+                .is_ok_and(|result| result == true)
+    }
+
+    pub(super) fn inbox_page(
+        &self,
+        mut request: crate::history::PageRequest,
+    ) -> Result<crate::history::InboxPage, String> {
+        let legacy = !self.features()?.inbox_filters;
+        if legacy
+            && request.inbox_filter.take().is_some_and(|filter| {
+                filter.include_read
+                    || filter.actionable_only
+                    || filter.project.is_some()
+                    || filter.repository_paths.is_some()
+            })
+        {
+            return Err(OWNER_UPDATE.into());
+        }
+        let mut page = self.call(
+            "list_unread_receipts",
+            serde_json::json!({"request":request}),
+        )?;
+        if legacy {
+            let fields = page.as_object_mut().ok_or("Invalid background inbox result")?;
+            if !fields.contains_key("unread_total") {
+                let overview = self.call("history_overview", serde_json::json!({}))?;
+                fields.insert("unread_total".into(), overview["unread_receipts"].clone());
+            }
+            fields.insert("legacy".into(), true.into());
+        }
+        serde_json::from_value(page).map_err(|_| "Invalid background inbox result".into())
     }
     pub fn call(
         &self,
@@ -1210,7 +1282,90 @@ impl Client {
     ) -> Result<serde_json::Value, String> {
         self.call_outcome(command, args).into_result()
     }
-    pub(super) fn call_outcome(&self, command: &str, args: serde_json::Value) -> CallOutcome {
+    fn picked_codex_launch(value: &serde_json::Value) -> bool {
+        value["provider"].is_null()
+            && value["adapter"].as_str().is_none_or(|adapter| adapter == "codex")
+            && value["extra_args"].as_str().is_some_and(|args| {
+                crate::parse_agent_args(args)
+                    .is_ok_and(|args| crate::codex_context::picked_subscription(&args))
+            })
+    }
+
+    fn resolve_legacy_shell_start(&self, args: &mut serde_json::Value) -> Result<(), String> {
+        if self.features()?.picked_codex_subscription {
+            return Ok(());
+        }
+        let id = args["session_id"].as_str().ok_or("Missing terminal history")?;
+        let record = self.call("get_session", serde_json::json!({"session_id":id}))?;
+        let launch = record["summary"].get("launch").ok_or("Invalid terminal history")?;
+        let adapter = if launch.is_null() {
+            "pi"
+        } else {
+            launch["adapter"].as_str().ok_or("Missing saved Agent")?
+        };
+        // Dispatch the verified adapter so "last" cannot resolve differently after this read.
+        args["adapter"] = serde_json::json!(adapter);
+        Ok(())
+    }
+
+    pub(super) fn call_outcome(&self, command: &str, mut args: serde_json::Value) -> CallOutcome {
+        let shell_agent = command == "start_terminal_agent";
+        let requires_bound_resume = (shell_agent && args["mode"] == "resume")
+            || (command == "create_session" && !args["resume_from"].is_null());
+        if requires_bound_resume {
+            match self.features() {
+                Ok(features) if features.bound_terminal_resume => (),
+                Ok(_) => return CallOutcome::NotDispatched(OWNER_UPDATE.into()),
+                Err(error) => return CallOutcome::NotDispatched(error),
+            }
+        }
+        if shell_agent && args["mode"] == "new" && args["adapter"] == "last" {
+            if let Err(error) = self.resolve_legacy_shell_start(&mut args) {
+                return CallOutcome::NotDispatched(error);
+            }
+        }
+        let agy = match command {
+            "create_session" => {
+                args["launch"]["adapter"] == "agy"
+                    || args["project_config"]["overrides"]["adapter"] == "agy"
+            }
+            "start_terminal_agent" => args["adapter"] == "agy",
+            "set_launch_defaults" => args["defaults"]["adapter"] == "agy",
+            _ => false,
+        };
+        let launches = match command {
+            "create_session" => &[&args["launch"], &args["project_config"]["overrides"]][..],
+            "set_launch_defaults" => &[&args["defaults"]][..],
+            _ => &[],
+        };
+        let bound = launches.iter().any(|launch| {
+            launch["adapter"] == "agy" && !launch["provider"].is_null()
+                || launch["adapter"] == "pi" && launch["extra_args"].as_str()
+                    .is_some_and(|args| args.contains("--yam-delegate-connection"))
+        });
+        // The owner merges project defaults and templates after dispatch. The client only has overrides.
+        let project_launch = command == "create_session"
+            && !args["project_config"].is_null()
+            && args["project_config"]["overrides"]["adapter"].as_str().is_none_or(|adapter| adapter == "codex");
+        // The saved terminal template is likewise only available to the owner.
+        let shell_launch = command == "start_terminal_agent"
+            && args["mode"] == "new"
+            && args["adapter"] == "codex";
+        let picked_codex = project_launch || shell_launch
+            || launches.iter().any(|launch| Self::picked_codex_launch(launch));
+        let inbox = command == "read_all_agent_receipts"
+            || (command == "read_agent_receipt" && args["only_current"] == true);
+        if agy || inbox || bound || picked_codex {
+            match self.features() {
+                Ok(features)
+                    if (!agy || features.agy)
+                        && (!bound || features.bound_connections)
+                        && (!picked_codex || features.picked_codex_subscription)
+                        && (!inbox || features.inbox_filters) => (),
+                Ok(_) => return CallOutcome::NotDispatched(OWNER_UPDATE.into()),
+                Err(error) => return CallOutcome::NotDispatched(error),
+            }
+        }
         let (id, bytes) = match self.encode_request(command, args) {
             Ok(value) => value,
             Err(error) => return CallOutcome::NotDispatched(error),
@@ -1973,6 +2128,219 @@ mod tests {
         }
     }
     #[test]
+    fn integration_repair_old_owner_keeps_unread_and_refuses_unsupported_actions() {
+        let root = std::env::temp_dir().join(format!("yam-old-owner-{}", crate::next_session_id()));
+        let server = Server::start(&root, |r| match r.command.as_str() {
+            "background_status" => Ok(serde_json::json!({"active_sessions":1})),
+            "list_unread_receipts" if r.args["request"]["query"] == "invalid_page" => Ok(serde_json::json!([])),
+            "list_unread_receipts" if r.args["request"].get("inbox_filter").is_none() => {
+                Ok(serde_json::json!({"revision":"legacy:1","items":[{
+                    "session":{"summary":{"session_id":"s-1-1","cwd":"/repo","title":"Fixture","adapter":"codex","mode":"interactive"},"status":"running","started_at":42,"ended_at":null,"agent":{"phase":"response_finished","integration":"connected","unread_count":1}},
+                    "receipt":{"id":"fixture","revision":1,"turn_id":"turn","kind":"response_finished","delivery":"accepted","read":false,"error":null}
+                }],"next_cursor":null}))
+            }
+            "history_overview" => Ok(serde_json::json!({"unread_receipts":1})),
+            _ => Err(format!("unexpected request {}", r.command)),
+        })
+        .unwrap();
+        let client = Client::new(Descriptor::read(&root).unwrap()).unwrap();
+        let page = client
+            .inbox_page(crate::history::PageRequest {
+                inbox_filter: Some(Default::default()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(page.items[0].receipt.id, "fixture");
+        assert!(!page.items[0].current);
+        assert_eq!(page.unread_total, 1);
+        assert!(!client.receipt_capture_busy("s-1-1", "fixture"));
+        let invalid = crate::history::PageRequest {query:"invalid_page".into(), ..Default::default()};
+        assert!(client.inbox_page(invalid).is_err());
+        assert!(page.legacy);
+        let filtered = crate::history::PageRequest {
+            inbox_filter: Some(crate::history::InboxFilter {
+                include_read: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(client
+            .inbox_page(filtered)
+            .unwrap_err()
+            .contains("background"));
+        for (command, args) in [
+            (
+                "create_session",
+                serde_json::json!({"launch":{"adapter":"agy"}}),
+            ),
+            (
+                "read_all_agent_receipts",
+                serde_json::json!({"snapshot":"legacy:1"}),
+            ),
+        ] {
+            assert!(matches!(
+                client.call_outcome(command, args),
+                CallOutcome::NotDispatched(_)
+            ));
+        }
+        drop(server);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn resume_never_dispatches_to_an_owner_that_can_resolve_a_different_history_record() {
+        use serde_json::json;
+        for bound in [false, true] {
+            let root = std::env::temp_dir().join(crate::next_session_id());
+            let server = Server::start(&root, move |request| match request.command.as_str() {
+                "background_status" => Ok(json!({"picked_codex_subscription_v1": true, "bound_terminal_resume_v1":bound})),
+                "get_session" => Ok(json!({"summary":{"launch":null}})),
+                "create_session" | "start_terminal_agent" => Ok(json!({"dispatched":true})),
+                _ => Err("Unexpected request".into()),
+            }).unwrap();
+            let client = Client::new(Descriptor::read(&root).unwrap()).unwrap();
+            assert_eq!(client.call("create_session", json!({"resume_from":"old-history"})).is_ok(), bound);
+            assert_eq!(client.call("start_terminal_agent", json!({"mode":"resume","adapter":"last","session_id":"old-history"})).is_ok(), bound);
+            assert!(client.call("create_session", json!({"launch":{"adapter":"shell"}})).is_ok());
+            drop(server);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn picked_codex_subscription_requires_current_owner_for_create_and_reopen() {
+        use serde_json::json;
+        for current in [false, true] {
+            let root = std::env::temp_dir().join(crate::next_session_id());
+            let server = Server::start(&root, move |request| {
+                let mut launch: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/picked-codex-launch.json")).unwrap();
+                launch["extra_args"] = json!(format!("{} --no-alt-screen", launch["extra_args"].as_str().unwrap()));
+                match request.command.as_str() {
+                    "background_status" => Ok(json!({"model_connections_v1": true, "picked_codex_subscription_v1": current, "bound_terminal_resume_v1": current})),
+                    "get_session" if request.args["session_id"] == "legacy" => {
+                        Ok(json!({"summary":{"launch": {"adapter":"codex","extra_args":"--model legacy"}}}))
+                    }
+                    "get_session" if request.args["session_id"] == "pi" => {
+                        Ok(json!({"summary":{"launch":{"adapter":"pi","extra_args":""}}}))
+                    }
+                    "get_session" if request.args["session_id"] == "shell" => {
+                        Ok(json!({"summary":{"launch":null}}))
+                    }
+                    "get_session" => Ok(json!({"summary":{"launch": launch, "status":"stopped"}, "status":"stopped"})),
+                    "create_session" | "set_launch_defaults" | "start_terminal_agent" => Ok(json!({"dispatched":true})),
+                    _ => Err("Unexpected request".into()),
+                }
+            }).unwrap();
+            let client = Client::new(Descriptor::read(&root).unwrap()).unwrap();
+            let launch = client.call("get_session", json!({"session_id":"source"})).unwrap()["summary"]["launch"].clone();
+            for (command, args) in [
+                ("create_session", json!({"launch":launch})),
+                ("create_session", json!({"resume_from":"source"})),
+                ("set_launch_defaults", json!({"defaults":launch})),
+                ("create_session", json!({"project_config":{"overrides":launch}})),
+                ("create_session", json!({"project_config":{"root":"/fixture","overrides":{}}})),
+                ("start_terminal_agent", json!({"mode":"resume","adapter":"last","session_id":"source"})),
+                ("start_terminal_agent", json!({"mode":"new","adapter":"codex","session_id":"source"})),
+                ("start_terminal_agent", json!({"mode":"new","adapter":"last","session_id":"source"})),
+            ] {
+                let actual = client.call_outcome(command, args);
+                assert_eq!(matches!(actual, CallOutcome::Completed(Ok(_))), current, "{command}");
+                assert_eq!(matches!(actual, CallOutcome::NotDispatched(_)), !current, "{command}");
+            }
+            assert!(client.call("create_session", json!({"launch":{"adapter":"codex","extra_args":"--model legacy"}})).is_ok());
+            assert_eq!(client.call("create_session", json!({"resume_from":"legacy"})).is_ok(), current);
+            assert!(client.call("create_session", json!({"project_config":{"root":"/fixture","overrides":{"adapter":"claude"}}})).is_ok());
+            for id in ["pi", "shell"] {
+                assert!(client.call("start_terminal_agent", json!({"mode":"new","adapter":"last","session_id":id})).is_ok(), "{id}");
+            }
+            drop(server);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn old_owner_shell_resume_does_not_replace_a_saved_connection_with_terminal_defaults() {
+        use serde_json::json;
+        for modern in [false, true] {
+            let root = std::env::temp_dir().join(format!("yam-bound-resume-{}", crate::next_session_id()));
+            let actions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let dispatched = actions.clone();
+            let server = Server::start(&root, move |request| match request.command.as_str() {
+                "background_status" => Ok(json!({"model_connections_v1":modern,"picked_codex_subscription_v1":modern,"bound_terminal_resume_v1":modern})),
+                "get_session" if !modern => {
+                    let launch = match request.args["session_id"].as_str() {
+                        Some("picked") => serde_json::from_str(include_str!("../../tests/fixtures/picked-codex-launch.json")).unwrap(),
+                        Some("saved") => json!({"adapter":"codex","extra_args":"","provider":{"id":"custom"}}),
+                        Some("legacy") => json!({"adapter":"codex","extra_args":"","provider":null}),
+                        _ => return Err("Unknown session".into()),
+                    };
+                    Ok(json!({"summary":{"launch":launch}}))
+                }
+                "start_terminal_agent" => {
+                    dispatched.fetch_add(1, Ordering::Relaxed);
+                    Ok(json!({"started":true}))
+                }
+                _ => Err("Unexpected request".into()),
+            }).unwrap();
+            let client = Client::new(Descriptor::read(&root).unwrap()).unwrap();
+            for id in ["picked","saved","legacy","missing"] {
+                let result = client.call_outcome("start_terminal_agent", json!({"mode":"resume","adapter":"last","session_id":id}));
+                if modern {
+                    assert!(matches!(result, CallOutcome::Completed(Ok(_))), "{id}");
+                } else {
+                    assert!(matches!(result, CallOutcome::NotDispatched(_)), "{id}");
+                }
+            }
+            // Older owners cannot safely launch a Codex template, but unrelated shell Agents still work.
+            assert_eq!(client.call("start_terminal_agent", json!({"mode":"new","adapter":"codex","session_id":"picked"})).is_ok(), modern);
+            assert!(client.call("start_terminal_agent", json!({"mode":"new","adapter":"claude","session_id":"legacy"})).is_ok());
+            assert_eq!(actions.load(Ordering::Relaxed), if modern { 6 } else { 1 });
+            drop(server);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn integration_repair_new_owner_serves_filtered_inbox_and_caches_features_per_client() {
+        let root =
+            std::env::temp_dir().join(format!("yam-current-owner-{}", crate::next_session_id()));
+        let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = probes.clone();
+        let server = Server::start(&root, move |r| match r.command.as_str() {
+            "background_status" => {
+                seen.fetch_add(1, Ordering::Relaxed);
+                Ok(serde_json::json!({"inbox_filters_v1":true,"agy_launch_v1":true}))
+            }
+            "list_unread_receipts" if r.args["request"]["inbox_filter"]["include_read"] == true =>
+                Ok(serde_json::json!({"revision":"modern:1","items":[],"next_cursor":null,"unread_total":7})),
+            _ => Err(format!("unexpected request {}",r.command)),
+        }).unwrap();
+        let client = Client::new(Descriptor::read(&root).unwrap()).unwrap();
+        assert!(client.features().unwrap().agy);
+        for launch in [
+            serde_json::json!({"adapter":"agy","provider":{"id":"gemini"}}),
+            serde_json::json!({"adapter":"pi","extra_args":"--yam-delegate-connection bound"}),
+        ] {
+            assert!(matches!(client.call_outcome("create_session", serde_json::json!({"launch":launch})),
+                CallOutcome::NotDispatched(ref reason) if reason == OWNER_UPDATE));
+        }
+
+        let page = client
+            .inbox_page(crate::history::PageRequest {
+                inbox_filter: Some(crate::history::InboxFilter {
+                    include_read: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!page.legacy);
+        assert_eq!(page.unread_total, 7);
+        assert_eq!(probes.load(Ordering::Relaxed), 1);
+        drop(server);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn t04_old_client_receives_upgrade_before_archive_mutation() {
         let token = "a".repeat(64);
         let instance = "b".repeat(64);
@@ -2126,6 +2494,14 @@ mod tests {
         .is_err());
         assert!(validate_command("create_session", &serde_json::json!({"launch":{"adapter":"codex","mode":"interactive","extra_args":"","prompt":null,"unexpected":{}}})).is_err());
         assert!(validate_command("create_session", &serde_json::json!({"command":[]})).is_err());
+    }
+    #[test]
+    fn saturated_capture_rpc_accepts_only_session_and_receipt_identity() {
+        let valid = serde_json::json!({"session_id":"s-valid","receipt_id":"generation:turn:TurnComplete"});
+        assert!(validate_command("receipt_capture_busy", &valid).is_ok());
+        for invalid in [serde_json::json!({"session_id":"s-valid"}), serde_json::json!({"session_id":"../other","receipt_id":"r"}), serde_json::json!({"session_id":"s-valid","receipt_id":"\n"}), serde_json::json!({"session_id":"s-valid","receipt_id":"r","path":"/other"})] {
+            assert!(validate_command("receipt_capture_busy", &invalid).is_err());
+        }
     }
     #[test]
     fn frame_budget_is_absolute_even_when_peer_keeps_dripping_bytes() {
@@ -3282,7 +3658,7 @@ mod cli_read_tests {
                 std::process::id(),
                 super::super::next_session_id()
             )),
-            records: Mutex::new(records),
+            records: Mutex::new(records).into(),
             revision: AtomicU64::new(0),
             instance: "fixture".into(),
             pending_start_failures: Default::default(),
@@ -3432,7 +3808,7 @@ mod cli_namespace_tests {
                 std::process::id(),
                 super::super::next_session_id()
             )),
-            records: Mutex::new(Vec::new()),
+            records: Mutex::new(Vec::new()).into(),
             revision: AtomicU64::new(0),
             instance: "SECRET-native-identity".into(),
             pending_start_failures: Default::default(),
@@ -3648,7 +4024,7 @@ mod cli_event_tests {
         record.agent = agent;
         let store = Arc::new(super::super::HistoryStore {
             root: std::env::temp_dir().join(format!("yam-t17-hot-{}", std::process::id())),
-            records: Mutex::new(vec![record]),
+            records: Mutex::new(vec![record]).into(),
             revision: AtomicU64::new(0),
             instance: "fixture".into(),
             pending_start_failures: Default::default(),
@@ -3868,7 +4244,7 @@ mod cli_event_tests {
         record.agent = agent;
         Arc::new(super::super::HistoryStore {
             root: std::env::temp_dir().join(format!("yam-t17-review-{}", std::process::id())),
-            records: Mutex::new(vec![record]),
+            records: Mutex::new(vec![record]).into(),
             revision: AtomicU64::new(0),
             instance: "fixture".into(),
             pending_start_failures: Default::default(),

@@ -1,3 +1,4 @@
+import {rememberModelChoice,restoreNewSessionLaunch} from '../src/model-launch.ts';
 import {savedConversationForSession} from '../src/session-actions.ts';
 import {restoredProjectLayout} from '../src/project-backup.ts';
 import {beginTerminalReplay,parseTerminalReplay} from '../src/terminal-view-lifecycle.ts';
@@ -37,7 +38,7 @@ function declarations(name){return find(n=>ts.isVariableDeclaration(n)&&n.name.g
 function body(name){return find(n=>ts.isFunctionDeclaration(n)&&n.name?.text===name).getText(source);}
 function actions(rec=record(),current='s-a',shown='s-a',status=rec.status,availability='available'){
  const calls=[];const selectedRecord={current:rec},sessionId={current},view={availability};
- const bindings={zoomedPaneIdRef:{current:null},setTerminalPaneZoom(){},terminalPaneVisible:()=>true,...layoutOperations,terminalPaneId,terminalPaneIndex,setRecoveryRevision(){},ownerConnectionAvailable:{current:{available:true,version:0}},session:{...rec.summary,session_id:shown},selectedRecord,sessionId,sessionStatus:status,starting:false,terminalViews:{current:{get:()=>view}},sessionRecovery,startSession:args=>calls.push(args)};
+ const bindings={adapters:[{id:"agy",agy_acp_resume:true}],zoomedPaneIdRef:{current:null},setTerminalPaneZoom(){},terminalPaneVisible:()=>true,...layoutOperations,terminalPaneId,terminalPaneIndex,setRecoveryRevision(){},ownerConnectionAvailable:{current:{available:true,version:0}},session:{...rec.summary,session_id:shown},selectedRecord,sessionId,sessionStatus:status,starting:false,terminalViews:{current:{get:()=>view}},sessionRecovery,startSession:args=>calls.push(args)};
  // Baseline has no policy function; final candidate executes the actual shared function.
  let policy='';function visit(n){if(ts.isFunctionDeclaration(n)&&n.name?.text==='selectedRecovery')policy=n.getText(source);ts.forEachChild(n,visit)}visit(source);
  const code=js(policy+'\n'+body('resumeSelectedSession')+'\n'+body('rerunSelectedSession'));
@@ -124,7 +125,7 @@ function connectionHarness(recoveryChanged=()=>{}){
  const view={availability:'available',attachVersion:1,disposed:false,frameInstance:'owner-a',frameRevision:1,live:false,ready:true,parsing:null,instance:{},element:{},lifecycleRevision:0};
  const ownerConnectionAvailable={current:{available:true,version:0}},terminalMounted={current:true},sessionId={current:'s-a'};
  const registered=new Map([['s-a',view]]);const pool={all:[view],registered,get:id=>registered.get(id),setRunning(){}};
- const bindings={zoomedPaneIdRef:{current:null},setTerminalPaneZoom(){},terminalPaneVisible:()=>true,...layoutOperations,terminalPaneId,terminalPaneIndex,createTerminalScroll,updateTerminalScroll,setRecoveryRevision:recoveryChanged,terminalViews:{current:pool},terminalMounted,ownerConnectionAvailable,sessionId,session:rec.summary,selectedRecord:{current:rec},sessionStatus:'stopped',starting:false,sessionRecovery,startSession:x=>calls.push(x),terminalReportedCwd,terminalReportedCommand,terminalClearDisplayVersion,terminalReportedPromptNavigation,validateTerminalFrame(){},applyTerminalFrame:()=>new Promise(resolve=>pending.push(resolve)),terminalStatuses:new Set(['stopped']),terminalPaneVisible:()=>true,outputCursor:{current:null},setSessionStatus:x=>status.push(x),setTerminalNotice(){},cancelLayoutRestore(){},setError(){},createView:{current:()=>({element:{dataset:{}},availability:'available'})}};
+ const bindings={zoomedPaneIdRef:{current:null},setTerminalPaneZoom(){},terminalPaneVisible:()=>true,...layoutOperations,terminalPaneId,terminalPaneIndex,createTerminalScroll,updateTerminalScroll,setRecoveryRevision:recoveryChanged,adapters:[{bound_terminal_resume:true}],terminalViews:{current:pool},terminalMounted,ownerConnectionAvailable,sessionId,session:rec.summary,selectedRecord:{current:rec},sessionStatus:'stopped',starting:false,sessionRecovery,startSession:x=>calls.push(x),terminalReportedCwd,terminalReportedCommand,terminalClearDisplayVersion,terminalReportedPromptNavigation,validateTerminalFrame(){},applyTerminalFrame:()=>new Promise(resolve=>pending.push(resolve)),terminalStatuses:new Set(['stopped']),terminalPaneVisible:()=>true,outputCursor:{current:null},setSessionStatus:x=>status.push(x),setTerminalNotice(){},cancelLayoutRestore(){},setError(){},createView:{current:()=>({element:{dataset:{}},availability:'available'})}};
  const listener=find(n=>ts.isArrayLiteralExpression(n)&&n.elements[0]?.getText(source)==='"session-error"').elements[1].getText(source);
  const code=js(body('refreshTerminalScroll')+'\n'+body('renderFrame')+'\n'+body('selectedRecovery')+'\n'+body('resumeSelectedSession')+'\n'+body('createTerminalView')+'\nconst ownerError='+listener);
  const functions=new Function(...Object.keys(bindings),code+';return {renderFrame,selectedRecovery,resumeSelectedSession,createTerminalView,ownerError};')(...Object.values(bindings));
@@ -202,7 +203,7 @@ function setupFixture(options={}){
  const declarations=app.body.statements.filter(ts.isFunctionDeclaration).filter(n=>!['refreshHistory','notifySession','updateAgentPhase'].includes(n.name?.text));
  const effects=app.body.statements.filter(n=>ts.isExpressionStatement(n)&&ts.isCallExpression(n.expression)&&n.expression.expression.getText(source)==='useEffect').map(n=>n.expression.arguments[0].getText(source));
  const initializers=app.body.statements.filter(ts.isVariableStatement).flatMap(n=>[...n.declarationList.declarations]).filter(n=>/terminalLayout|layoutRestore|layoutBoot|layoutPreference|restoreLayout|restoreVersion|restoreGeneration/i.test(n.name.getText(source))||n.initializer?.getText(source).includes('loadTerminalLayout'));
- const args={savedConversationForSession,restoredProjectLayout,beginTerminalReplay,parseTerminalReplay,terminalViewConstruction,disposeTerminalViewParts,readLastConnection,defaultTerminalLineHeight,TERMINAL_SCROLLBACK_LINES,terminalCursorOptions,defaultTerminalCursor,readSavedWindowPreference,windowPreferenceKey,terminalWindowClaim,layoutOperations,terminalPaneId,terminalPaneIndex,createTerminalScroll,updateTerminalScroll,source,ts,declarations,initializers,setupText:effects.find(text=>text.includes('createView.current =')&&text.includes('pending_notification_selection')),persistenceText:effects.filter(text=>text.includes('saveTerminalLayout')||text.includes('yam.terminalLayout')),transpile:js,settle:async()=>{for(let i=0;i<8;i++)await new Promise(setImmediate);},TerminalViews,createTerminalLayout,assignTerminalPane,removeTerminalPane,changeTerminalLayout,clampSplitPercent,swapTerminalPanes,isTerminalProtocolResponse,loadTerminalLayout,saveTerminalLayout,decodeTerminalLayout,encodeTerminalLayout,queueTerminalResize,applyTerminalFrame,terminalReportedCwd,terminalReportedCommand,terminalClearDisplayVersion,terminalReportedPromptNavigation,validateTerminalFrame,record:id=>({...record('running'),summary:{...record('running').summary,session_id:id}}),frame:()=>assert.fail('test supplies explicit frame'),sessionRecovery};
+ const args={restoreNewSessionLaunch,savedConversationForSession,restoredProjectLayout,beginTerminalReplay,parseTerminalReplay,terminalViewConstruction,disposeTerminalViewParts,readLastConnection,defaultTerminalLineHeight,TERMINAL_SCROLLBACK_LINES,terminalCursorOptions,defaultTerminalCursor,readSavedWindowPreference,windowPreferenceKey,terminalWindowClaim,layoutOperations,terminalPaneId,terminalPaneIndex,createTerminalScroll,updateTerminalScroll,source,ts,declarations,initializers,setupText:effects.find(text=>text.includes('createView.current =')&&text.includes('pending_notification_selection')),persistenceText:effects.filter(text=>text.includes('saveTerminalLayout')||text.includes('yam.terminalLayout')),transpile:js,settle:async()=>{for(let i=0;i<8;i++)await new Promise(setImmediate);},TerminalViews,createTerminalLayout,assignTerminalPane,removeTerminalPane,changeTerminalLayout,clampSplitPercent,swapTerminalPanes,isTerminalProtocolResponse,loadTerminalLayout,saveTerminalLayout,decodeTerminalLayout,encodeTerminalLayout,queueTerminalResize,applyTerminalFrame,terminalReportedCwd,terminalReportedCommand,terminalClearDisplayVersion,terminalReportedPromptNavigation,validateTerminalFrame,record:id=>({...record('running'),summary:{...record('running').summary,session_id:id}}),frame:()=>assert.fail('test supplies explicit frame'),sessionRecovery};
  return new Function(...Object.keys(args),js(fixture.getText(fixtureSource))+';return fixture;')(...Object.values(args))(null,options);
 }
 const settleInput=async()=>{for(let i=0;i<8;i++)await new Promise(setImmediate);};
@@ -253,7 +254,7 @@ test('F1 repair3 actual pending resize failure cannot overwrite owner error or s
 
 test('F1 repair4 actual raw parser availability transition refreshes toolbar and palette render props',async()=>{
  let rerender=()=>{},changes=0;const h=snapshotHarness(()=>{changes++;queueMicrotask(()=>rerender());});
- const bindings={zoomedPaneIdRef:{current:null},setTerminalPaneZoom(){},terminalPaneVisible:()=>true,...layoutOperations,terminalPaneId,terminalPaneIndex,setRecoveryRevision(){},...h.bindings,session:h.rec.summary,sessionStatus:'stopped',starting:false,sessionRecovery,React:{createElement:(tag,props,...children)=>({tag,props,children})},Play:()=>null,paletteEntries,paletteQuery:'',orderedHistory:[],titleFor:()=>'',resumeSelectedSession(){},shortcutHint,shortcuts:defaultAppShortcuts(true),shortcutMac:true};
+ const bindings={zoomedPaneIdRef:{current:null},setTerminalPaneZoom(){},terminalPaneVisible:()=>true,...layoutOperations,terminalPaneId,terminalPaneIndex,setRecoveryRevision(){},...h.bindings,adapters:[{bound_terminal_resume:true}],session:h.rec.summary,sessionStatus:'stopped',starting:false,sessionRecovery,React:{createElement:(tag,props,...children)=>({tag,props,children})},Play:()=>null,paletteEntries,paletteQuery:'',orderedHistory:[],titleFor:()=>'',resumeSelectedSession(){},shortcutHint,shortcuts:defaultAppShortcuts(true),shortcutMac:true};
  const button=find(n=>ts.isJsxElement(n)&&n.openingElement.getText(source).includes('aria-label="Continue conversation"'));
  bindings.canReopenTerminalTab=new Function('terminalReopen',js(body('canReopenTerminalTab'))+';return canReopenTerminalTab')({current:null});
  const renderNow=()=>new Function(...Object.keys(bindings),js(body('selectedRecovery')+'\nconst recovery=selectedRecovery();\nconst canContinue=recovery.canContinue;\nconst commandEntries='+declarations('commandEntries').initializer.getText(source)+';\nconst toolbar='+button.getText(source)+';')+'return {toolbar,commandEntries};')(...Object.values(bindings));
@@ -295,4 +296,64 @@ test('stopped Codex without a hook identity offers an explicit native history pi
  const r=record('stopped');r.agent.agent_session_id=null;r.agent.generation='';const result=policy(r);assert.equal(result.canContinue,true);assert.equal(result.chooseNative,true);assert.match(result.notice,/choose.*saved.*conversation/i);
  const trusted=policy(record('stopped'));assert.equal(trusted.chooseNative,false);
  const malicious=record('stopped');malicious.agent.agent_session_id='--last';assert.equal(policy(malicious).canContinue,false);
+});
+
+test('Codex model picker history resumes its own thread and retains the login selection',async()=>{
+ const {launchForModel}=await import('../src/model-launch.ts');
+ const r=record('stopped'), launch=launchForModel('codex/gpt-example',[]);
+ const saved=JSON.parse(rawReadFileSync(new URL('./fixtures/picked-codex-launch.json',import.meta.url),'utf8'));
+ assert.deepEqual({...launch,mode:'interactive',prompt:null},saved);
+ r.summary.launch=JSON.parse(JSON.stringify(saved));
+ const a=actions(r);a.resume();assert.deepEqual(a.calls,[{resumeFrom:'s-a'}]);
+ r.agent.agent_session_id=null;
+ assert.equal(policy(r).chooseNative,true);
+ for(const extra_args of [launch.extra_args+' --resume wrong',launch.extra_args.replace('chatgpt','api'),launch.extra_args.replace('openai','outside')]){
+  r.summary.launch.extra_args=extra_args;assert.equal(policy(r).canContinue,false);
+ }
+});
+
+test('Antigravity recovery binds the saved connection, exact ACP identity and owner capability',()=>{
+ const provider={id:'gemini',model:'fixture-model',base_url:'https://fixture.invalid',api_key_env:'MY_GEMINI_KEY'};
+ const nativeArgs=`--model fixture-model --settings '{"modelProvider":""}'`;
+ for(const launch of [
+  {adapter:'agy',mode:'interactive',extra_args:nativeArgs},
+  {adapter:'agy',mode:'interactive',extra_args:'',provider},
+ ]){
+  const r=record('stopped');r.summary.launch=launch;r.agent.agent_session_id=null;
+  const recovery=(enabled=true)=>sessionRecovery(r,'s-a','s-a','stopped',false,'available',enabled);
+  assert.equal(recovery().canContinue,false);assert.equal(recovery().chooseNative,false);
+  assert.match(recovery().notice,/same connection/i);
+  const a=actions(r);a.rerun();assert.deepEqual(a.calls,[{cwd:'/repo',command:'',launch}]);
+  r.agent.agent_session_id=uuid;
+  assert.equal(recovery().canContinue,false,'a PTY has no authenticated ACP open event');
+  r.summary.launch={...launch,extra_args:(launch.extra_args+' --yam-chat').trim()};
+  r.agent.agent_session_id=uuid;
+  assert.equal(recovery().canContinue,true);assert.equal(recovery(false).canContinue,false);
+  r.agent.generation='11111111-2222-3333-4444-555555555555';
+  for(const id of [null,'','opaque_123','--last','../foreign',r.agent.generation]){
+   r.agent.agent_session_id=id;assert.equal(recovery().canContinue,false,String(id));
+  }
+ }
+});
+
+test('an older owner advertises its update before enabling Continue and still permits Run again',()=>{
+ const saved=record('stopped');
+ const latest=sessionRecovery(saved,saved.summary.session_id,saved.summary.session_id,'stopped',false,'available',true,true);
+ assert.equal(latest.canContinue,true);
+ const old=sessionRecovery(saved,saved.summary.session_id,saved.summary.session_id,'stopped',false,'available',true,false);
+ assert.equal(old.canContinue,false);
+ assert.equal(old.chooseNative,false);
+ assert.equal(old.canRunAgain,true);
+ assert.match(old.notice,/update the YAM background/i);
+ saved.status='needs_attention';
+ assert.match(sessionRecovery(saved,saved.summary.session_id,saved.summary.session_id,'needs_attention',false,'available',true,false).notice,/update the YAM background/i);
+});
+
+test('Continue waits until the actual owner capability has been loaded',()=>{
+ const h=connectionHarness();
+ const initial={...h.bindings,adapters:[]};
+ const recovery=new Function(...Object.keys(initial),js(body('selectedRecovery'))+';return selectedRecovery();')(...Object.values(initial));
+ assert.equal(recovery.canContinue,false);
+ assert.equal(recovery.canRunAgain,true);
+ assert.match(recovery.notice,/has not confirmed/i);
 });

@@ -1,3 +1,5 @@
+import {LaunchModelPicker} from './LaunchModelPicker';
+import {apiConnectionArgs,preserveCodexOptions,editableLaunchArgs,replaceLaunchArgs,launchForModel,rememberModelChoice,restoreModelChoice,restoreNewSessionLaunch,rememberLaunchDefaultOpening,setPiDelegate,readPiDelegate,piDelegateIssue} from './model-launch';
 import {EndedSessions} from "./EndedSessions";
 import {ErrorRecovery} from './ErrorRecovery';
 import {restoredProjectLayout,type RestoredProjectBackup} from './project-backup';
@@ -192,6 +194,9 @@ type SessionRecord = {
 };
 
 type AgentAdapter = {
+  owner_unsupported?: boolean;
+  bound_terminal_resume?: boolean;
+  agy_acp_resume?: boolean;
   id: string;
   label: string;
   executable: string | null;
@@ -466,7 +471,7 @@ function App() {
     if(!isMainWindow||!terminalMounted.current||!view||sessionId.current!==origin.sessionId)throw "review_target_unavailable";
     const target=terminalPasteTarget(origin.sessionId,view);
     const agentVersion=reviewAgentVersion.current;
-    const usesRound=locations.some(point=>point.basis==="round"), baselineVersion=reviewBaselineFence.current.version;
+    const usesRound=locations.some(point=>point.basis==="round"&&!point.anchor?.receiptId), baselineVersion=reviewBaselineFence.current.version;
     const baselineCurrent=()=>!usesRound||(reviewBaselineFence.current.pending===0&&reviewBaselineFence.current.version===baselineVersion);
     try{
       const current=()=>terminalMounted.current&&sessionId.current===origin.sessionId&&terminalViews.current.get(origin.sessionId)===view
@@ -479,7 +484,7 @@ function App() {
         const valid=()=>current()&&baselineCurrent();
         let checked=await checkOriginalReviewLocations(origin,locations,valid);
         // Git allows one read at a time. Recheck the earliest samples last when a batch spans multiple comparisons.
-        const comparisons=new Set(locations.filter(point=>point.line!==null).map(point=>JSON.stringify([point.path,point.basis,point.anchor?.baselineId])));
+        const comparisons=new Set(locations.filter(point=>point.line!==null||point.anchor?.receiptId).map(point=>JSON.stringify([point.path,point.basis,point.anchor?.baselineId,point.anchor?.receiptId])));
         if(valid()&&comparisons.size>1&&checked.every(status=>status==="current")){
           checked=await checkOriginalReviewLocations(origin,[...locations].reverse(),valid);
         }
@@ -675,7 +680,7 @@ function App() {
   const projectToolsOpenRef=useRef(projectToolsOpen);projectToolsOpenRef.current=projectToolsOpen;
   const projectToolsIntent=useRef(0);
   const [projectToolsTab,setProjectToolsTab]=useState<"files"|"changes"|"worktrees">("changes");
-  const [inboxGitReview,setInboxGitReview]=useState<{sessionId:string;version:number}|null>(null);
+  const [inboxGitReview,setInboxGitReview]=useState<{sessionId:string;receiptId?:string;version:number}|null>(null);
   const [projectToolsRequest,setProjectToolsRequest]=useState<{directory:string;owner:number;path:string}|null>(null);
   function closeProjectTools(restoreFocus=true){
     projectToolsIntent.current++;
@@ -703,13 +708,18 @@ function App() {
     update(1);
     return ()=>update(-1);
   }
+  function openChangeOutput(){
+    if(!selectedReceipt){setLogSearchOpen(true);return;}
+    closeProjectTools(false);
+    showConversation(!terminalStatuses.has(sessionStatus)&&hasProcessConversation(session?.launch));
+  }
   function diffProjectPath(target:DiffTarget):string|null{
     if(!session||session.ssh||sessionId.current!==target.sessionId||session.session_id!==target.sessionId)return null;
     const path=relativeProjectFile(session.cwd,target.absolutePath);
     if(!path)setError("This file is outside the selected session project. Open it from the local file list instead.");
     return path;
   }
-  function openDiffFile(target:DiffTarget){const path=diffProjectPath(target);if(path){setProjectToolsTab("files");setProjectFileRequest({id:++projectFileSequence.current,sessionId:target.sessionId,path,line:target.side==="new"&&target.basis!=="staged"?target.line:null});}}
+  function openDiffFile(target:DiffTarget){const path=diffProjectPath(target);if(path){setProjectToolsTab("files");setProjectFileRequest({id:++projectFileSequence.current,sessionId:target.sessionId,path,expectedRoot:target.expectedRoot,line:target.side==="new"&&target.basis!=="staged"?target.line:null});}}
   async function reviewDiffFile(target:DiffTarget){
     const path=diffProjectPath(target),origin=reviewOriginRef.current;
     if(!path||!origin||origin.sessionId!==target.sessionId)return;
@@ -718,7 +728,7 @@ function App() {
     const current=()=>terminalMounted.current&&projectToolsOpenRef.current&&intent===reviewSelectionIntent.current
       &&selection===selectionVersion.current&&owner===ownerConnectionAvailable.current.version&&sameReviewOrigin(origin,reviewOriginRef.current);
     try{
-      if(location.line!==null){
+      if(location.line!==null||target.reviewPatch?.receiptId){
         if(!target.reviewPatch)throw "review_location_unavailable";
         location.anchor=await createReviewAnchor(location,target.reviewPatch);
       }
@@ -759,12 +769,14 @@ function App() {
   const ompSnapshot=selectedSnapshot?.adapter==="omp"?selectedSnapshot.route:formLaunch.omp;
   const ompRoute=formAdapter==="omp"?(routingChoice===launchRoutingPolicy?ompSnapshot&&compatibleOmpPolicy(ompSnapshot.policy)?{...ompSnapshot,auth:formLaunch.omp?.auth??ompSnapshot.auth??'yam'}:null:ompRoutingLaunch(routingChoice,routingPolicyLibrary.rows,formLaunch.omp?.auth??'yam')):undefined;
   const ompLaunchArgs=formAdapter==="omp"?ompRoutingArgs(formLaunch.extra_args,ompRoute):undefined;
-  const routingIssue=launchRoutingIssue(formAdapter,routingChoice,routingPolicyLibrary.rows,!shellWindows,currentPolicyMatches)??
+  const routingIssue=(formAdapter==="pi"?piDelegateIssue(formLaunch.extra_args,routingChoice):null)??launchRoutingIssue(formAdapter,routingChoice,routingPolicyLibrary.rows,!shellWindows,currentPolicyMatches)??
     (piLaunchArgs===null||ompRoute===null||ompLaunchArgs===null||codexRoute===null?"Choose a valid routing strategy or disable routing.":null)??
     (codexRoute&&(useProjectSettings||formLaunch.provider||Object.keys(sessionCopy?.settings.envRefs??{}).length||!canLaunchRoutedCodex(formLaunch.extra_args))
       ?"A managed Codex strategy requires a direct launch with no additional CLI options or connection overrides.":null);
   const selectedCliMissing=formAdapter!=="shell"&&adapters.some(a=>a.id===formAdapter&&!a.available);
-  const selectedCliInstaller=cliInstaller(formAdapter);
+  const agyOwnerUnsupported=adapters.some(a=>a.id==="agy"&&a.owner_unsupported);
+  const selectedOwnerUnsupported=formAdapter==="agy"&&agyOwnerUnsupported;
+  const selectedCliInstaller=selectedOwnerUnsupported?null:cliInstaller(formAdapter);
   const selectedAdapter=formAdapter,command=formLaunch.command??"",prompt=formLaunch.prompt??"",adapterArgs=formLaunch.extra_args,providerConfig=formLaunch.provider??null;
   function canLaunchRoutedCodex(args:string){
     try{return !buildNativeModelArgs("codex",args,{model:"",effort:""}).trim();}catch{return false;}
@@ -805,10 +817,11 @@ function App() {
     if(active)setInstalledGateways(value);
   }).catch(()=>{if(active)setGatewayDiscoveryError(true);});return()=>{active=false;};},[]);
   function changeProvider(value:string) {
-    const provider=value==="inherited"?null:providerPreset(value==="isolated"?"custom":value,formAdapter).provider;
+    const provider=value==="inherited"?null:providerPreset(value==="isolated"?(formAdapter==="agy"?"agy-gemini-api":"custom"):value,formAdapter).provider;
     if(provider&&!supportsProvider(formAdapter,provider)){setError("This connection does not support the selected CLI. Choose a compatible preset.");return;}
     setLaunchConnectionNotice(null);
-    editLaunch({provider,...(!provider?{codex:formAdapter==="codex"?{image_mode:"native"}:undefined}:{})});
+    const args=provider&&["agy","codex"].includes(formAdapter)?apiConnectionArgs(formAdapter,formLaunch.extra_args):formLaunch.extra_args;
+    editLaunch({provider,...(args!==formLaunch.extra_args?{extra_args:args}:{}),...(!provider?{codex:formAdapter==="codex"?{image_mode:"native"}:undefined}:{})});
   }
   function changeProviderFields(fields:Partial<ProviderConfig>) {
     const current=formLaunch.provider;if(!current)return;
@@ -818,7 +831,7 @@ function App() {
     if(adapter!==formAdapter&&routingChoice&&(routingPolicySelection===null||routingChoice===launchRoutingPolicy&&!launchPolicySnapshot))changeRoutingPolicy(routingChoice);
     const current=formLaunch.provider;
     const gateway=current?.id==="custom"?providerChoice(formAdapter,current):null;
-    const incompatible=!!current&&(!supportsProvider(adapter,current)||gateway==="echobird"&&adapter==="gemini");
+    const incompatible=!!current&&(!supportsProvider(adapter,current)||current.id==="gemini"&&[formAdapter,adapter].includes("claude")&&[formAdapter,adapter].includes("agy")||gateway==="echobird"&&adapter==="gemini");
     let provider=incompatible?null:current;
     if(adapter!==formAdapter&&!provider&&!useProjectSettings&&!sessionCopy)provider=readLastConnection(localStorage,adapter,null);
     if(adapter!==formAdapter&&!incompatible&&current&&["cc-switch","echobird"].includes(gateway??"")){
@@ -833,9 +846,17 @@ function App() {
     if(adapter!==formAdapter)setLaunchConnectionNotice(incompatible?(provider?"Switched to the saved connection for this CLI.":"Switched to this CLI’s existing configuration."):null);
     let nextArgs:string|undefined;
     if(adapter!==formAdapter){
-      if(["pi","omp"].includes(adapter)||["pi","omp"].includes(formAdapter))nextArgs=adapter==="pi"?defaultPiArgs:"";
+      if(adapter==="agy"||formAdapter==="agy"||formLaunch.extra_args.includes("forced_login_method")||["pi","omp"].includes(adapter)||["pi","omp"].includes(formAdapter))nextArgs=adapter==="pi"?defaultPiArgs:"";
       else if(supportsProcessConversation(formAdapter)&&usesNativeConversation(formLaunch.extra_args))nextArgs="";
-      if(openingChoice==="conversation"&&supportsProcessConversation(adapter))nextArgs=nativeConversationArgs("",true);
+      if(provider&&adapter==="codex"){
+        const previousArgs=nextArgs??formLaunch.extra_args;
+        const connectionArgs=apiConnectionArgs(adapter,previousArgs);
+        if(connectionArgs!==previousArgs)nextArgs=connectionArgs;
+      }
+      if(adapter==="agy"&&!useProjectSettings&&!sessionCopy)
+        nextArgs=restoreModelChoice(localStorage,adapter,provider??null,nextArgs??"");
+      if(openingChoice==="conversation"&&supportsProcessConversation(adapter))
+        nextArgs=nativeConversationArgs(adapter==="agy"?nextArgs??"":"",true);
     }
     editLaunch({adapter,...(adapter!=="omp"?{omp:undefined}:{}),...(provider!==current?{provider}:{}),...(adapter!=="shell"&&formAdapter==="shell"?{command:null}:{}),...(nextArgs!==undefined?{extra_args:nextArgs}:{})});
     if(adapter!==formAdapter&&!useProjectSettings&&!launchWorktreeAttempt&&launchDirectoryOverride===undefined){
@@ -845,7 +866,21 @@ function App() {
   }
   const [launchTemplateCollection]=useState(()=>{const storage={getItem:(key:string)=>localStorage.getItem(key),setItem:(key:string,value:string)=>localStorage.setItem(key,value)};const collection=new LaunchTemplateCollection(storage);collection.load();return collection;});
   const [,setLaunchTemplateRevision]=useState(0);
-  const compatibleSavedConnections=launchTemplateCollection.templates.filter(item=>item.provider&&supportsProvider(formAdapter,item.provider));
+  function chooseTerminalModel(key:string){
+    try{
+      const next=launchForModel(key,launchTemplateCollection.templates);
+      if(next.adapter==="codex"&&formAdapter==="codex")
+        next.extra_args=preserveCodexOptions(next.extra_args,formLaunch.extra_args);
+      if(next.adapter==="pi"&&formAdapter==="pi"){
+        const delegate=readPiDelegate(formLaunch.extra_args);
+        if(delegate)next.extra_args=setPiDelegate(next.extra_args,delegate);
+      }
+      setRoutingPolicySelection("");setLaunchPolicySnapshot(null);setSessionTerminal("yam");
+      editLaunch({...next,command:null,codex:undefined,omp:undefined});
+      setLaunchConnectionNotice(null);setError(null);
+    }catch(reason){setError(String(reason));}
+  }
+  const compatibleSavedConnections=launchTemplateCollection.templates.filter(item=>isProviderConfig(item.provider,formAdapter)&&supportsProvider(formAdapter,item.provider)&&!(item.provider.id==="gemini"&&[formAdapter,item.adapter].includes("agy")&&[formAdapter,item.adapter].includes("claude")));
   const [launchTemplateName,setLaunchTemplateName]=useState("");
   const [connectionName,setConnectionName]=useState("");
   function saveConnection(){if(!isMainWindow||!formLaunch.provider)return;try{launchTemplateCollection.save(connectionName,connectionTemplate(formAdapter,formLaunch.provider));setConnectionName("");setLaunchTemplateActionError(null);refreshLaunchTemplateUi();}catch(reason){handleLaunchTemplateError(reason);}}
@@ -883,7 +918,7 @@ function App() {
     try{await projectSelection.current.approve(preview=>invoke<ProjectPreview>("trust_project_config",{cwd:preview.root,preview}));if(version===projectConfigVersion.current)setProjectPreview(projectSelection.current.preview);}
     catch(reason){if(version===projectConfigVersion.current)setProjectConfigError(String(reason));}finally{if(version===projectConfigVersion.current)setProjectConfigBusy(false);}
   }
-  async function saveLaunchDefaults(){if(!isMainWindow){openMainSettings();return;}try{const defaults=projectLaunchFields(formLaunch.adapter==="omp"?{...formLaunch,extra_args:ompLaunchArgs??formLaunch.extra_args,omp:ompRoute}:formLaunch);await invoke("set_launch_defaults",{defaults});setGlobalLaunchDefaults(defaults);try{rememberConnection(localStorage,defaults.adapter,defaults.provider??null);localStorage.setItem("yam.lastSessionCli",JSON.stringify(defaults.adapter==="custom"?"shell":defaults.adapter));setLaunchDefaultsNotice("Defaults saved for new sessions.");}catch{setLaunchDefaultsNotice("Defaults saved, but the last CLI choice could not be updated.");}}catch(reason){setLaunchDefaultsNotice(String(reason));}}
+  async function saveLaunchDefaults(){if(!isMainWindow){openMainSettings();return;}try{const defaults=projectLaunchFields(formLaunch.adapter==="omp"?{...formLaunch,extra_args:ompLaunchArgs??formLaunch.extra_args,omp:ompRoute}:formLaunch);await invoke("set_launch_defaults",{defaults});setGlobalLaunchDefaults(defaults);try{rememberConnection(localStorage,defaults.adapter,defaults.provider??null);rememberModelChoice(localStorage,defaults);if(defaults.adapter==="agy")rememberLaunchDefaultOpening(localStorage,defaults,sessionTerminal);localStorage.setItem("yam.lastSessionCli",JSON.stringify(defaults.adapter==="custom"?"shell":defaults.adapter));setLaunchDefaultsNotice("Defaults saved for new sessions.");}catch{setLaunchDefaultsNotice("Defaults saved, but the last CLI choice could not be updated.");}}catch(reason){setLaunchDefaultsNotice(String(reason));}}
 
   const [session, setSession] = useState<SessionSummary | null>(null);
   const [selectedAgent,setSelectedAgent]=useState<AgentState|undefined>();
@@ -995,6 +1030,7 @@ function App() {
   const gitPolling = useRef(new GitContextPolling());
   const [gitOwner, setGitOwner] = useState(0);
   const [gitContext, setGitContext] = useState<{path:string;owner:number;value:GitContext}|null>(null);
+  const lastReviewWorktree=useRef<{path:string;root:string}|null>(null);
   useEffect(() => {
     let active = true;
     const disposers: UnlistenFn[] = [];
@@ -1806,7 +1842,7 @@ function App() {
     if(next&&outputTerminal!=="yam")try{await invoke("open_external_terminal",{sessionId:next.session_id,terminal:outputTerminal});}catch{setError("The session was created in YAM, but the external terminal could not be opened. Check macOS Automation permission; use this existing session instead of starting it again.");}
     if(next&&isMainWindow)try{
       localStorage.setItem("yam.lastSessionCli",JSON.stringify(next.launch?.adapter??"shell"));
-      if(next.launch&&!route&&!projectSettings&&!copy)rememberConnection(localStorage,next.launch.adapter,next.launch.provider??null);
+      if(next.launch&&!route&&!projectSettings&&!copy){rememberConnection(localStorage,next.launch.adapter,next.launch.provider??null);rememberModelChoice(localStorage,launch);}
     }catch{setError("Session started, but the CLI or connection choice could not be saved.");}
   }
   async function startSession(overrides?: { cwd?: string; command?: string; launch?: AgentLaunch | null; resumeFrom?: string; shell?: ShellLaunch; envRefs?: Record<string,string>; appearance?:TerminalSettings; viewAppearance?:TerminalSettings; directoryReporting?:boolean; commandReporting?:boolean; retainedLines?:number;ssh?:SshLaunch }, worktreeAttempt?: string, routingArgs?:string, codexRouting?:CodexRoutingLaunch) {
@@ -1825,9 +1861,9 @@ function App() {
     const workingDirectory = (overrides?.cwd ?? cwd).trim();
     const launchArgs =
       !overrides && selectedAdapter !== "shell" ? (routingArgs??adapterArgs).trim() : "";
-    const chatLaunch=["claude","gemini","opencode","dsh"].includes(selectedAdapter)&&usesNativeConversation(launchArgs);
+    const chatLaunch=["claude","gemini","opencode","dsh","agy"].includes(selectedAdapter)&&usesNativeConversation(launchArgs);
     const launchPrompt = !overrides && selectedAdapter !== "shell" && !chatLaunch ? prompt.trim() : "";
-    if(!projectStart&&!overrides&&providerConfig&&(!isProviderConfig(providerConfig)||!supportsProvider(selectedAdapter,providerConfig)||customCommand)){setError("Choose a compatible CLI and valid provider settings, or use native login.");return;}
+    if(!projectStart&&!overrides&&providerConfig&&(!isProviderConfig(providerConfig,selectedAdapter)||!supportsProvider(selectedAdapter,providerConfig)||customCommand)){setError("Choose a compatible CLI and valid provider settings, or use native login.");return;}
     if (!projectStart && !overrides && !customCommand && adapter && !adapter.available) {
       setError(`${adapter.label} was not found on PATH`);
       return;
@@ -1894,7 +1930,7 @@ function App() {
       catch{attachmentFailed=true;}
       const focusCurrent=restoreFocus&&(dialog?.open?dialog.contains(document.activeElement):document.activeElement===focusOrigin||document.activeElement===document.body);
       reveal();
-      if(attached?.view&&sessionId.current===next.session_id&&["claude","gemini","opencode","dsh"].includes(next.launch?.adapter??"")&&usesNativeConversation(next.launch?.extra_args))showConversation(true);
+      if(attached?.view&&sessionId.current===next.session_id&&["claude","gemini","opencode","dsh","agy"].includes(next.launch?.adapter??"")&&usesNativeConversation(next.launch?.extra_args))showConversation(true);
       if(restoreFocus&&focusCurrent&&!dialog?.open&&attached?.view?.ready&&!attached.view.disposed&&sessionId.current===next.session_id)attached.view.instance.focus();
       if(attached?.view?.ready){if(performance.getEntriesByName("yam.start.frame").length>=32)performance.clearMeasures("yam.start.frame");performance.measure("yam.start.frame",{start:clickStarted,end:performance.now()});}
       if(attachmentFailed)setError("The session was created, but YAM could not attach its view. Open the existing session from history; do not start it again.");
@@ -2215,6 +2251,70 @@ function App() {
       monitor.ids=monitor.ids.filter(candidate=>candidate!==id);
     }
     terminalViews.current.preserveLayout(terminalMembers(monitor.layout));
+  }
+  function sidebarWorkflowAction(record:HistoryItem,connected:boolean){
+    if(!connected)return "Reconnect background";
+    if(record.status==="needs_attention"||record.agent?.integration?.startsWith("unavailable")&&record.status==="running"&&!!record.summary.adapter)return "Open recovery";
+    if(record.status==="running"&&record.agent?.phase==="needs_permission")return "Review approval";
+    if(record.agent?.phase==="response_finished")return "Review round changes";
+    if(record.agent?.phase==="needs_attention")return "Review task changes";
+    if(["succeeded","failed","stopped"].includes(record.status))return "Review recorded output";
+    return "";
+  }
+  async function openSidebarWorkflow(record:HistoryItem,action:ReturnType<typeof sidebarWorkflowAction>){
+    const id=record.summary.session_id,detail=detailVersion.current;
+    const operation=++attentionOperation.current;
+    const active=()=>terminalMounted.current&&attentionOperation.current===operation;
+    try{
+      if(action==="Reconnect background"){
+        await reconnectBackground();
+        if(!active()||!ownerConnectionAvailable.current.available)return;
+        if(detailVersion.current!==detail)return;
+      }
+      const owner=ownerConnectionAvailable.current.version;
+      const current=()=>active()&&ownerConnectionAvailable.current.available&&ownerConnectionAvailable.current.version===owner;
+      if(!current())return;
+      if(action==="Review round changes"||action==="Review task changes"||action==="Review approval"){
+        const fresh=await invoke<SessionRecord>("get_session",{sessionId:id});
+        if(!current()||detailVersion.current!==detail||fresh.summary.session_id!==id)return;
+        const agent=fresh.agent;
+        const receipt=agent?.inbox.slice().reverse().find(entry=>entry.turn_id===agent.turn_id&&entry.id.startsWith(agent.generation+":"+entry.turn_id+":")&&
+          (action==="Review approval"?fresh.status==="running"&&agent.phase==="needs_permission"&&entry.kind==="needs_permission"&&
+            (!entry.permission_key||agent.permission_keys?.includes(entry.permission_key)):
+            entry.kind===(action==="Review round changes"?"response_finished":"needs_attention")&&!fresh.summary.ssh));
+        if(!receipt){setError("This session has changed. Reopen it to see its current status.");return;}
+        if(action!=="Review approval"){await openInboxReceipt(record,receipt,false,"changes");return;}
+        const opened=await openSession(id,undefined,current);
+        if(opened&&current()&&sessionId.current===id){
+          const selected=selectedRecord.current,attached=selected?.agent;
+          if(selected?.summary.session_id!==id||selected.status!=="running"||!attached||
+            attached.generation!==agent?.generation||attached.turn_id!==receipt.turn_id||
+            attached.phase!=="needs_permission"||attached.integration!=="connected"||attached.route_pending||
+            !attached.inbox.some(entry=>entry.id===receipt.id&&entry.revision===receipt.revision)||
+            (receipt.permission_key?!attached.permission_keys?.includes(receipt.permission_key):attached.revision!==receipt.revision)){
+            setError("This session has changed. Reopen it to see its current status.");return;
+          }
+          setInboxOpen(false);
+          const launch=selected.summary.launch;
+          showConversation(hasProcessConversation(launch)||!!launch?.codex?.route);
+        }
+        return;
+      }
+      if(await openSession(id,undefined,current,true)&&current()&&sessionId.current===id){
+        setInboxOpen(false);showConversation(false);
+      }
+    }catch(reason){if(active())setError(String(reason));}
+  }
+  function sidebarWorkflowButton(record:HistoryItem){
+    const action=sidebarWorkflowAction(record,ownerConnectionAvailable.current.available);
+    if(!isMainWindow||!action)return null;
+    const label=t(action);
+    return <button type="button" className="session-workflow-action icon-button small" title={label}
+      aria-label={label+" · "+titleFor(record.summary)} disabled={reconnecting}
+      onClick={()=>void openSidebarWorkflow(record,action)}>
+      {action==="Review approval"?<MessageSquare/>:action==="Review round changes"||action==="Review task changes"?<GitBranch/>:
+        action==="Review recorded output"?<TerminalSquare/>:<RotateCcw/>}
+    </button>;
   }
   function openSidebarSession(id:string){
     if(!taskMonitor.current){void openSession(id);return;}
@@ -2924,7 +3024,9 @@ function App() {
   function selectedRecovery() {
     return sessionRecovery(selectedRecord.current, sessionId.current, session?.session_id ?? null,
       sessionStatus, starting, ownerConnectionAvailable.current.available
-        ? terminalViews.current.get(sessionId.current ?? "")?.availability ?? "available" : "owner_unavailable");
+        ? terminalViews.current.get(sessionId.current ?? "")?.availability ?? "available" : "owner_unavailable",
+      selectedRecord.current?.summary.launch?.adapter === "agy" && adapters.some(row => row.id === "agy" && row.agy_acp_resume === true),
+      adapters.length ? !adapters.some(row => row.bound_terminal_resume === false) : null);
   }
   function openSelectedTerminal(){if(session&&selectedRecovery().canOpenTerminal)void newTerminal(session.cwd,null);}
   function resumeSelectedSession(){if(session && selectedRecovery().canContinue)void startSession({resumeFrom:session.session_id});}
@@ -2961,6 +3063,8 @@ function App() {
     return () => { active = false; clearInterval(timer); gitPolling.current.cancel(); };
   }, [gitProjectPath, gitOwner]);
   const visibleGitContext = gitContext?.path === gitProjectPath && gitContext.owner === gitOwner ? gitContext.value : null;
+  if(visibleGitContext?.root)lastReviewWorktree.current={path:gitProjectPath,root:visibleGitContext.root};
+  const reviewWorktree=visibleGitContext?.root??(!ownerConnectionAvailable.current.available&&lastReviewWorktree.current?.path===gitProjectPath?lastReviewWorktree.current.root:undefined);
   const inboxRepositorySessions=inboxRepositoryOnly?history
     .map(({summary})=>JSON.stringify([summary.session_id,summary.cwd])).sort():[];
   const inboxRepositoryScope=inboxRepositoryOnly&&visibleGitContext?.common_dir&&ownerConnectionAvailable.current.available
@@ -2969,7 +3073,7 @@ function App() {
   async function loadInboxRepository(scope:string,path:string,common:string,current:()=>boolean){
     try{
       const result=await invoke<GitContext>("get_git_context",{path,includeWorktrees:true});
-      if(current())setInboxRepository({scope,paths:isGitContext(result)&&result.common_dir===common&&result.worktrees?[path,...result.worktrees]:null});
+      if(current())setInboxRepository({scope,paths:isGitContext(result)&&result.common_dir===common&&result.worktrees?result.worktrees:null});
     }catch{if(current())setInboxRepository({scope,paths:null});}
   }
   useEffect(()=>{
@@ -2996,10 +3100,12 @@ function App() {
     if(inboxScroll.current)inboxScroll.current.scrollTop=0;
   },[inboxIncludeRead,inboxActionableOnly,inboxProjectOnly,inboxRepositoryOnly,inboxFilter.project]);
   // The context lookup and diff contend for the same background Git query lock.
+  const selectedReceipt=inboxGitReview?.sessionId===session?.session_id?inboxGitReview?.receiptId:undefined;
+  useEffect(()=>{setInboxGitReview(previous=>projectToolsOpen&&previous?.sessionId===session?.session_id?previous:null);},[projectToolsOpen,session?.session_id]);
   const waitingForInboxGitContext=!!inboxGitReview&&inboxGitReview.sessionId===session?.session_id&&!visibleGitContext;
   const requestedProjectToolsPath=projectToolsRequest?.directory===gitProjectPath&&projectToolsRequest.owner===gitOwner?projectToolsRequest.path:"";
   const projectToolsPath=visibleGitContext?.root||requestedProjectToolsPath||gitProjectPath;
-  function setProjectToolsPath(path:string){setProjectToolsRequest({directory:gitProjectPath,owner:gitOwner,path});}
+  function setProjectToolsPath(path:string){setInboxGitReview(()=>null);setProjectToolsRequest({directory:gitProjectPath,owner:gitOwner,path});}
   worktreeContextRef.current={root:projectToolsPath,owner:gitOwner};
   const titleFor = (summary: SessionSummary | HistoryItem["summary"]) => {
     if(sessionTitles[summary.session_id])return sessionTitles[summary.session_id];
@@ -3254,9 +3360,14 @@ function App() {
     cancelProjectPreview();setProjectLaunchEdits({});
     const defaults=globalLaunchDefaults.mode==="task"?{adapter:globalLaunchDefaults.adapter,mode:"interactive",extra_args:"",prompt:null,command:null,provider:null}:globalLaunchDefaults;
     const preferred=readPreference("yam.lastSessionCli",defaults.adapter==="custom"?"shell":defaults.adapter,(value):value is string=>typeof value==="string"&&adapters.some(item=>item.id===value));
-    const adapter=profileId!==undefined?"shell":preferred;
-    const provider=readLastConnection(localStorage,adapter,defaults.provider&&supportsProvider(adapter,defaults.provider)?defaults.provider:null);
-    setLaunchDraft({...defaults,adapter,provider,mode:"interactive",...(adapter!=="omp"?{omp:undefined}:{}),...(adapter!==defaults.adapter&&(["pi","omp"].includes(adapter)||["pi","omp"].includes(defaults.adapter))?{extra_args:adapter==="pi"?defaultPiArgs:""}:{}),...(adapter!=="shell"||!isMainWindow?{command:null}:{}),...(profileId!==undefined?{command:null,provider:null,prompt:null,extra_args:""}:{})});
+    const legacyGoogle=adapters.some(row=>row.id==="agy"&&!row.owner_unsupported)&&preferred==="gemini"&&!readLastConnection(localStorage,"gemini",defaults.adapter==="gemini"?defaults.provider??null:null)
+      &&(defaults.adapter!=="gemini"||["","--yam-chat"].includes(defaults.extra_args.trim()));
+    const adapter=profileId!==undefined?"shell":legacyGoogle?"agy":preferred;
+    const crossesGeminiProtocol=defaults.provider?.id==="gemini"&&[defaults.adapter,adapter].includes("claude")&&[defaults.adapter,adapter].includes("agy");
+    const provider=readLastConnection(localStorage,adapter,!crossesGeminiProtocol&&defaults.provider&&supportsProvider(adapter,defaults.provider)?defaults.provider:null);
+    const {extra_args,opening}=restoreNewSessionLaunch(localStorage,defaults,adapter,provider);
+    if(opening)setSessionTerminal(opening);
+    setLaunchDraft({...defaults,adapter,provider,extra_args,mode:"interactive",...(adapter!=="omp"?{omp:undefined}:{}),...(adapter!=="shell"||!isMainWindow?{command:null}:{}),...(profileId!==undefined?{command:null,provider:null,prompt:null,extra_args:""}:{})});
     let directory=path??currentProject?.path??session?.cwd??activeProject??"";
     if(adapter==="shell"&&!worktreeAttempt)try{directory=terminalDirectory(path,profileId);}catch(reason){setError(reason instanceof Error?reason.message:"Terminal profile is unavailable.");}
     setCwd(directory);
@@ -3280,7 +3391,7 @@ function App() {
   const showSubscriptionQuota=!!composerSession&&conversationVisible&&currentAgent?.phase!=="shell"&&
     usesNativeCodexQuota(session?.launch,currentPiCatalog?.nativeCodexQuota??false);
   const hasSessionRouting=currentAgent?.phase!=="shell"&&(composerAdapter==="pi"||composerAdapter==="codex"&&!!session?.launch?.codex?.route);
-  const processConversation=(composerAdapter==="claude"||composerAdapter==="gemini"||composerAdapter==="opencode"||composerAdapter==="dsh")&&usesNativeConversation(session?.launch?.extra_args);
+  const processConversation=(composerAdapter==="claude"||composerAdapter==="gemini"||composerAdapter==="opencode"||composerAdapter==="dsh"||composerAdapter==="agy")&&usesNativeConversation(session?.launch?.extra_args);
   const managedComposer=composerAdapter==="pi"||composerAdapter==="omp"||composerAdapter==="codex"&&!!session?.launch?.codex?.route||processConversation;
   const managedConversation=useManagedConversation(conversationVisible&&composerSession&&composerAdapter&&managedComposer&&
     ownerConnectionAvailable.current.available&&composerView?.live&&composerView.ready&&!composerView.disposed&&!composerView.moving&&
@@ -3298,6 +3409,7 @@ function App() {
   reviewOriginRef.current=currentReviewOrigin;
   const reviewLocation=reviewSelection&&sameReviewOrigin(reviewSelection.origin,currentReviewOrigin)?reviewSelection.location:null;
   const unreadTotal=inboxPage?.unread_total??0;
+  const legacyInbox=inboxPage?.legacy===true;
   function showInbox(){
     if(projectToolsOpen)closeProjectTools(false);
     setInboxOpen(true);
@@ -3331,10 +3443,10 @@ function App() {
     try{await invoke("read_agent_receipt",{sessionId:record.summary.session_id,receipt:entry.id,revision:entry.revision});if(valid())await refreshHistory(valid);}
     catch(reason){if(valid())setError(String(reason));}
   }
-  async function openReceipt(record:HistoryItem,entry:AgentReceipt,agent?:AgentState,ownerCurrent?:boolean,destination:"terminal"|"changes"="terminal"){
+  async function openReceipt(record:HistoryItem,entry:AgentReceipt,agent?:AgentState,ownerCurrent?:boolean,destination:"terminal"|"changes"|"result"="terminal"){
     const action=captureAttention(record,entry,agent),focusOrigin=document.activeElement;
     const operation=++attentionOperation.current,owner=ownerConnectionAvailable.current.version;
-    const toolsIntent=destination==="changes"?projectToolsIntent.current:null;
+    const toolsIntent=destination!=="terminal"?projectToolsIntent.current:null;
     const valid=()=>terminalMounted.current&&operation===attentionOperation.current&&owner===ownerConnectionAvailable.current.version
       &&(toolsIntent===null||toolsIntent===projectToolsIntent.current);
     let proof:{view:TerminalView;attachment:number|undefined;detail:number;intent:number}|null=null;
@@ -3350,15 +3462,15 @@ function App() {
       &&attachment.view.availability!=="terminal_unavailable";
     const current=()=>attached()&&attachment.view.live&&["starting","running"].includes(attachment.view.status??"");
     if(!attached())return;
-    if(destination==="changes"){
-      const summary=attachment.view.record?.summary;
-      if(!isMainWindow||!summary?.cwd||summary.ssh)return;
+    const summary=attachment.view.record?.summary;
+    if(destination==="changes"&&(!isMainWindow||!summary?.cwd||summary.ssh))return;
+    if(destination!=="terminal"&&isMainWindow&&summary?.cwd&&!summary.ssh){
       showConversation(false,focusOrigin);
       setProjectToolsRequest(null);
       setProjectToolsTab("changes");
-      setInboxGitReview(previous=>({sessionId:action.sessionId,version:(previous?.version??0)+1}));
+      setInboxGitReview(previous=>({sessionId:action.sessionId,receiptId:entry.kind==="response_finished"?entry.id:undefined,version:(previous?.version??0)+1}));
       setProjectToolsOpen(true);
-      return true;
+      if(destination==="changes")return true;
     }
     const historical=ownerCurrent===false||action.state==="historical"||!current();
     try {
@@ -3382,7 +3494,7 @@ function App() {
     return attached();
   }
 
-  async function openInboxReceipt(record:HistoryItem,entry:AgentReceipt,ownerCurrent?:boolean,destination:"terminal"|"changes"="terminal"){
+  async function openInboxReceipt(record:HistoryItem,entry:AgentReceipt,ownerCurrent?:boolean,destination:"terminal"|"changes"|"result"="terminal"){
     const agent=record.summary.session_id===sessionId.current?currentAgent:undefined;
     if(await openReceipt(record,entry,agent,ownerCurrent,destination))setInboxOpen(false);
   }
@@ -4000,7 +4112,9 @@ function App() {
             const key = projectKey(project.path);
             const expanded = !collapsedProjects.has(key) || !!normalizedQuery || statusFilter!=="all";
             const grouped=sidebarSessions(project.sessions,session?.session_id??null,pinnedSessions,!!normalizedQuery||statusFilter!=="all");
-            const renderSession=(record:HistoryItem)=>(
+            const renderSession=(record:HistoryItem)=>{
+              const runs=record.related_runs??record.previous_runs??[];
+              return (
 <div className="session-item" key={record.summary.session_id}><button
                         className={`session-row ${!inboxOpen && session?.session_id === record.summary.session_id ? "selected" : ""}`}
                         key={record.summary.session_id}
@@ -4027,8 +4141,9 @@ function App() {
                             <small>{t(record.status==="starting"||record.status==="failed"?statusLabels[record.status]:agentLabel({phase:record.agent.phase,integration:record.agent.integration,agent_session_id:null,inbox:[]},record.status))}</small>}
                         </span>
                         {record.agent?.unread_count>0&&<span className="session-unread" aria-label={t("{{value0}} unread",{value0:record.agent.unread_count})}>{record.agent.unread_count}</span>}
-                      </button><details className="toolbar-more session-context-menu" onToggle={event=>positionProjectMenu(event.currentTarget)} onKeyDown={event=>{if(event.key==="Escape"&&!event.nativeEvent?.isComposing&&event.keyCode!==229){event.preventDefault();event.stopPropagation();event.currentTarget.open=false;event.currentTarget.querySelector("summary")?.focus();}}}><summary className="session-menu-trigger" aria-label={t("Actions for session {{value0}}",{value0:titleFor(record.summary)})} title={t("Session actions")}><Ellipsis aria-hidden="true"/></summary><div className="toolbar-more-actions desktop-menu" role="menu" aria-label={t("Session actions")}><button type="button" role="menuitem" disabled={starting} onClick={()=>void duplicateSession(record.summary.session_id,true)}><Plus aria-hidden="true"/><span>{t("New with these settings")}</span></button><button type="button" role="menuitem" onClick={()=>void duplicateSession(record.summary.session_id)}><Copy aria-hidden="true"/><span>{t("Duplicate session…")}</span></button><div className="menu-separator" role="separator"/><button type="button" role="menuitem" onClick={()=>beginRename(record.summary.session_id,titleFor(record.summary))}><Pencil aria-hidden="true"/><span>{t("Rename session")}</span></button><button type="button" role="menuitem" onClick={()=>toggleSessionPin(record.summary.session_id)}>{pinnedSessions.includes(record.summary.session_id)?<PinOff aria-hidden="true"/>:<Pin aria-hidden="true"/>}<span>{pinnedSessions.includes(record.summary.session_id)?t("Unpin"):t("Pin")}</span></button>{isMainWindow&&<><div className="menu-separator" role="separator"/><button type="button" role="menuitem" className="session-delete-action menu-danger" disabled={!canArchiveSession(record)&&!["starting","running"].includes(record.status)} onClick={()=>beginSessionDeletion(record)}><Trash2 aria-hidden="true"/><span>{t("Delete")}</span></button></>}</div></details>{!!record.previous_runs?.length&&<details className="session-runs"><summary>{t("Previous runs (")}{record.previous_runs.length})</summary>{record.previous_runs.map((id,index)=><button key={id} type="button" onClick={()=>void openSession(id,undefined,undefined,true)}>{t("Open run")+" "}{record.previous_runs!.length-index}</button>)}</details>}</div>
-            );
+                      </button>{sidebarWorkflowButton(record)}<details className="toolbar-more session-context-menu" onToggle={event=>positionProjectMenu(event.currentTarget)} onKeyDown={event=>{if(event.key==="Escape"&&!event.nativeEvent?.isComposing&&event.keyCode!==229){event.preventDefault();event.stopPropagation();event.currentTarget.open=false;event.currentTarget.querySelector("summary")?.focus();}}}><summary className="session-menu-trigger" aria-label={t("Actions for session {{value0}}",{value0:titleFor(record.summary)})} title={t("Session actions")}><Ellipsis aria-hidden="true"/></summary><div className="toolbar-more-actions desktop-menu" role="menu" aria-label={t("Session actions")}><button type="button" role="menuitem" disabled={starting} onClick={()=>void duplicateSession(record.summary.session_id,true)}><Plus aria-hidden="true"/><span>{t("New with these settings")}</span></button><button type="button" role="menuitem" onClick={()=>void duplicateSession(record.summary.session_id)}><Copy aria-hidden="true"/><span>{t("Duplicate session…")}</span></button><div className="menu-separator" role="separator"/><button type="button" role="menuitem" onClick={()=>beginRename(record.summary.session_id,titleFor(record.summary))}><Pencil aria-hidden="true"/><span>{t("Rename session")}</span></button><button type="button" role="menuitem" onClick={()=>toggleSessionPin(record.summary.session_id)}>{pinnedSessions.includes(record.summary.session_id)?<PinOff aria-hidden="true"/>:<Pin aria-hidden="true"/>}<span>{pinnedSessions.includes(record.summary.session_id)?t("Unpin"):t("Pin")}</span></button>{isMainWindow&&<><div className="menu-separator" role="separator"/><button type="button" role="menuitem" className="session-delete-action menu-danger" disabled={!canArchiveSession(record)&&!["starting","running"].includes(record.status)} onClick={()=>beginSessionDeletion(record)}><Trash2 aria-hidden="true"/><span>{t("Delete")}</span></button></>}</div></details>{!!runs.length&&<details className="session-runs"><summary>{t(record.related_runs?"Other runs (":"Previous runs (")}{runs.length})</summary>{runs.map((id,index)=><button key={id} type="button" onClick={()=>void openSession(id,undefined,undefined,true)}>{t("Open run")+" "}{runs.length-index}</button>)}</details>}</div>
+              );
+            };
             return (
               <div className="project-group" key={key}>
                 <div
@@ -4104,7 +4219,7 @@ function App() {
         <details className="toolbar-more sidebar-more" onToggle={event=>positionProjectMenu(event.currentTarget)} onKeyDown={event=>{if(event.key==="Escape"&&!event.nativeEvent?.isComposing&&event.keyCode!==229){event.preventDefault();event.stopPropagation();event.currentTarget.open=false;event.currentTarget.querySelector("summary")?.focus();}}}><summary className="icon-button small" aria-label={t("Manage workspace")} title={t("Manage workspace")}><Ellipsis aria-hidden="true"/></summary><div className="toolbar-more-actions desktop-menu">
           <button type="button" className="secondary-button inbox-toggle" onClick={()=>{closeInbox();void jumpToAttention();}} disabled={!historyOverview.attention_sessions} title={shortcutHint(shortcuts.attention,shortcutMac)||undefined}><ArrowDown aria-hidden="true"/><span>{t("Next attention")}</span></button>
           <div className="menu-separator" role="separator"/>
-          <button type="button" className="secondary-button" disabled={!gitProjectPath} onClick={()=>{if(!isMainWindow){openMainSettings();return;}setProjectToolsOpen(true);}}><GitBranch aria-hidden="true"/><span>{t("Project Git and worktrees")}</span></button>
+          <button type="button" className="secondary-button" disabled={!gitProjectPath} onClick={()=>{if(!isMainWindow){openMainSettings();return;}setInboxGitReview(()=>null);setProjectToolsOpen(true);}}><GitBranch aria-hidden="true"/><span>{t("Project Git and worktrees")}</span></button>
           <button type="button" aria-label={t("Browse archived sessions")} onClick={()=>setArchiveOpen(true)}><Archive aria-hidden="true"/><span>{t("Browse archived sessions")}</span></button>
           <button type="button" onClick={()=>{setCapacityOpen(true);void scanCapacity();}}><HardDrive aria-hidden="true"/><span>{t("Manage history capacity")}</span></button>
           <div className="menu-separator" role="separator"/>
@@ -4347,7 +4462,7 @@ function App() {
             </div>
           )}
         </section>
-        <ConversationView recordedConversation={recordedConversation} nativeCursor={managedConversation?.state.beforeCursor} readEarlier={managedConversation?.readEarlier} findRequest={conversationFind&&conversationFind.id===session?.session_id?conversationFind.request:undefined} onCloseFind={()=>setConversationFind(null)} processConversation={processConversation} onTerminal={()=>selectSessionView(false)} roundRevision={conversationRoundRevision(currentAgent)} visible={conversationVisible} available={ownerConnectionAvailable.current.available} scope={JSON.stringify([ownerConnectionAvailable.current.version,session?.session_id,currentAgent?.generation,currentAgent?.agent_session_id,session?.cwd,session?.launch])} target={session?.launch?.adapter==="codex"&&!session.ssh&&currentAgent?.generation&&currentAgent.agent_session_id?{sessionId:session.session_id,threadId:currentAgent.agent_session_id,generation:currentAgent.generation}:null} awaitingCodexHooks={isRunning&&session?.launch?.adapter==="codex"&&!session.ssh&&currentAgent?.integration==="connecting"} hasDraft={!!composerSession} nativeMessages={managedConversation?.adapter!=="codex"?managedConversation?.state.messages:undefined} liveMessages={managedConversation?.adapter==="codex"?managedConversation.state.messages:undefined} invoke={invoke}/>
+        <ConversationView nativeHistoryLimited={managedConversation?.state.historyLimited} recordedConversation={recordedConversation} nativeCursor={managedConversation?.state.beforeCursor} readEarlier={managedConversation?.readEarlier} findRequest={conversationFind&&conversationFind.id===session?.session_id?conversationFind.request:undefined} onCloseFind={()=>setConversationFind(null)} processConversation={processConversation} onTerminal={()=>selectSessionView(false)} roundRevision={conversationRoundRevision(currentAgent)} visible={conversationVisible} available={ownerConnectionAvailable.current.available} scope={JSON.stringify([ownerConnectionAvailable.current.version,session?.session_id,currentAgent?.generation,currentAgent?.agent_session_id,session?.cwd,session?.launch])} target={session?.launch?.adapter==="codex"&&!session.ssh&&currentAgent?.generation&&currentAgent.agent_session_id?{sessionId:session.session_id,threadId:currentAgent.agent_session_id,generation:currentAgent.generation}:null} awaitingCodexHooks={isRunning&&session?.launch?.adapter==="codex"&&!session.ssh&&currentAgent?.integration==="connecting"} hasDraft={!!composerSession} nativeMessages={managedConversation?.adapter!=="codex"?managedConversation?.state.messages:undefined} liveMessages={managedConversation?.adapter==="codex"?managedConversation.state.messages:undefined} invoke={invoke}/>
         {showSubscriptionQuota&&<SubscriptionQuota key={piCatalogScope} invoke={invoke}/>}
         <ConversationComposer onStopSession={()=>void stopSession()} onAcceptedPrompt={titleFromPrompt} turnRoute={turnRoute} routingPolicy={conversationPolicy} piModels={currentPiCatalog?.models??[]} onRoutingDetails={hasSessionRouting?openSessionRouting:undefined} managed={managedComposer} sessionId={composerSession} visible={conversationVisible} native={managedConversation} agent={currentAgent} sessionStatus={sessionStatus} available={ownerConnectionAvailable.current.available} modifier={conversationSendMode==="modifier"} mac={shortcutMac}/>
         {!ownerConnectionAvailable.current.available&&<div className="terminal-notice" role="alert">{t("Background connection unavailable. Tasks were not restarted.")}<button type="button" disabled={reconnecting} onClick={()=>void reconnectBackground()}>{t("Reconnect background")}</button></div>}
@@ -4390,7 +4505,7 @@ function App() {
           <header className="workspace-inbox-header">
             <h1 id="inbox-title" ref={inboxTitle} tabIndex={-1}>{t("Inbox")}</h1>
             <div className="workspace-inbox-actions">
-              <button type="button" className="secondary-button" disabled={!unreadTotal||inboxBulkPending||!ownerConnectionAvailable.current.available}
+              <button type="button" className="secondary-button" disabled={legacyInbox||!unreadTotal||inboxBulkPending||!ownerConnectionAvailable.current.available}
                 aria-busy={inboxBulkPending} title={t("Mark notifications across all projects as read")} onClick={()=>void markAllReceiptsRead()}>
                 {inboxBulkPending&&<LoaderCircle className="inbox-bulk-spinner" aria-hidden="true"/>}
                 {t(inboxBulkPending?"Marking as read…":"Mark all as read")}
@@ -4399,15 +4514,16 @@ function App() {
               <button type="button" className="icon-button small" aria-label={t("Close inbox")} title={t("Close inbox")} onClick={()=>closeInbox(true)}><X aria-hidden="true"/></button>
             </div>
           </header>
+          {legacyInbox&&<p role="status">{t("This background supports unread notifications only. Update it after running tasks finish to use filters and mark all as read.")}</p>}
           <div className="workspace-inbox-filters">
             <div className="inbox-view-switch" role="group" aria-label={t("Notification view")}>
               <button type="button" aria-pressed={!inboxIncludeRead} onClick={()=>setInboxIncludeRead(false)}>{t("Unread")}</button>
-              <button type="button" aria-pressed={inboxIncludeRead} onClick={()=>setInboxIncludeRead(true)}>{t("All notifications")}</button>
+              <button type="button" aria-pressed={inboxIncludeRead} disabled={legacyInbox} onClick={()=>setInboxIncludeRead(true)}>{t("All notifications")}</button>
             </div>
             <div className="inbox-scope-filters">
-              <label><input type="checkbox" checked={inboxProjectOnly} disabled={!inboxProject} onChange={event=>{setInboxProjectOnly(event.currentTarget.checked);if(event.currentTarget.checked)setInboxRepositoryOnly(false);}}/>{t("Current project only")}</label>
-              <label><input type="checkbox" checked={inboxRepositoryOnly} disabled={!inboxRepositoryOnly&&!visibleGitContext?.common_dir} onChange={event=>{setInboxRepositoryOnly(event.currentTarget.checked);if(event.currentTarget.checked)setInboxProjectOnly(false);}}/>{t("Same Git repository only")}</label>
-              <label><input type="checkbox" checked={inboxActionableOnly} onChange={event=>setInboxActionableOnly(event.currentTarget.checked)}/>{t("Current actionable only")}</label>
+              <label><input type="checkbox" checked={inboxProjectOnly} disabled={legacyInbox||!inboxProject} onChange={event=>{setInboxProjectOnly(event.currentTarget.checked);if(event.currentTarget.checked)setInboxRepositoryOnly(false);}}/>{t("Current project only")}</label>
+              <label><input type="checkbox" checked={inboxRepositoryOnly} disabled={legacyInbox||!inboxRepositoryOnly&&!visibleGitContext?.common_dir} onChange={event=>{setInboxRepositoryOnly(event.currentTarget.checked);if(event.currentTarget.checked)setInboxProjectOnly(false);}}/>{t("Same Git repository only")}</label>
+              <label><input type="checkbox" checked={inboxActionableOnly} disabled={legacyInbox} onChange={event=>setInboxActionableOnly(event.currentTarget.checked)}/>{t("Current actionable only")}</label>
             </div>
           </div>
           {inboxRepositoryOnly&&!inboxRepositoryResult?.paths&&<div className="inbox-feedback" role="status">
@@ -4418,7 +4534,7 @@ function App() {
           {error&&<div className="inbox-feedback" role="alert"><span>{t(error)}</span><button type="button" onClick={()=>setError(null)}>{t("Dismiss error")}</button></div>}
           <div ref={inboxScroll} className="workspace-inbox-list">
             {visibleInbox?.items.length?<SessionInbox items={visibleInbox.items} titleFor={titleFor}
-              onOpen={(record,entry,current)=>void openInboxReceipt(record,entry,current)}
+              onOpen={(record,entry,current)=>void openInboxReceipt(record,entry,current,isMainWindow&&entry.kind==="response_finished"?"result":"terminal")}
               onMarkRead={(record,entry)=>void markReceiptRead(record,entry)}
               onReviewChanges={isMainWindow?(record,entry,current)=>void openInboxReceipt(record,entry,current,"changes"):undefined}/>
               :<p className="inbox-empty" role="status">{t(!visibleInbox?
@@ -4433,21 +4549,22 @@ function App() {
         <nav className="project-tools-tabs" role="tablist" aria-label={t("Project tools")} onKeyDown={event=>{
           const tabs=["files","changes","worktrees"] as const,index=tabs.indexOf(projectToolsTab);
           const next=event.key==="ArrowRight"?(index+1)%3:event.key==="ArrowLeft"?(index+2)%3:event.key==="Home"?0:event.key==="End"?2:-1;
-          if(next<0)return;event.preventDefault();setProjectToolsTab(tabs[next]);event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus();
+          if(next<0)return;event.preventDefault();setInboxGitReview(()=>null);setProjectToolsTab(tabs[next]);event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus();
         }}>
-          {(["files","changes","worktrees"] as const).map(tab=><button key={tab} id={`project-tools-tab-${tab}`} type="button" role="tab" tabIndex={projectToolsTab===tab?0:-1} aria-selected={projectToolsTab===tab} aria-controls={`project-tools-${tab}`} onClick={()=>setProjectToolsTab(tab)}>{t(tab==="files"?"Files":tab==="changes"?"Changes":"Worktrees")}</button>)}
+          {(["files","changes","worktrees"] as const).map(tab=><button key={tab} id={`project-tools-tab-${tab}`} type="button" role="tab" tabIndex={projectToolsTab===tab?0:-1} aria-selected={projectToolsTab===tab} aria-controls={`project-tools-${tab}`} onClick={()=>{setInboxGitReview(()=>null);setProjectToolsTab(tab);}}>{t(tab==="files"?"Files":tab==="changes"?"Changes":"Worktrees")}</button>)}
         </nav>
         <div className="project-tools-body">
           <section id="project-tools-files" className="project-tools-panel" role="tabpanel" aria-labelledby="project-tools-tab-files" hidden={projectToolsTab!=="files"}>
             {isMainWindow&&<ProjectFiles sessionId={session&&!session.ssh?session.session_id:null} root={session?.cwd??""} active={projectToolsOpen&&projectToolsTab==="files"} invoke={invoke} request={projectFileRequest}/>}
           </section>
           <section id="project-tools-changes" className="project-tools-panel" role="tabpanel" aria-labelledby="project-tools-tab-changes" hidden={projectToolsTab!=="changes"}>
-            <RunChanges sessionId={session&&!session.ssh?session.session_id:null} root={session?.cwd??""} owner={`${ownerConnectionAvailable.current.version}:${gitOwner}`} active={projectToolsOpen&&projectToolsTab==="changes"&&ownerConnectionAvailable.current.available} invoke={invoke} onOpenFile={openDiffFile} onReview={reviewDiffFile} onBaselineMutation={startReviewBaselineMutation}
+            {selectedReceipt&&<button type="button" onClick={()=>setInboxGitReview(()=>null)}>{t("View current working tree")}</button>}
+            <RunChanges receiptId={selectedReceipt} sessionId={session&&!session.ssh?session.session_id:null} root={session?.cwd??""} owner={`${ownerConnectionAvailable.current.version}:${gitOwner}`} active={projectToolsOpen&&projectToolsTab==="changes"&&ownerConnectionAvailable.current.available} invoke={invoke} onOpenFile={openDiffFile} onReview={reviewDiffFile} onBaselineMutation={startReviewBaselineMutation}
               branch={visibleGitContext?.branch} worktree={visibleGitContext?.root} deliveryNotice={taskDeliveryNotice(currentAgent,sessionStatus)}
-              onOpenWorktree={()=>setProjectToolsTab("worktrees")} onReviewOutput={()=>setLogSearchOpen(true)}/>
-            {projectToolsOpen&&projectToolsTab==="changes"&&waitingForInboxGitContext&&<p role="status">{t("Reading Git changes…")}</p>}
-            <GitChanges openRequest={inboxGitReview?.version} path={projectToolsPath} owner={gitOwner} active={projectToolsOpen&&projectToolsTab==="changes"&&!waitingForInboxGitContext} sessionId={session&&!session.ssh?session.session_id:null} onOpenFile={openDiffFile} onReview={reviewDiffFile}/>
-            {isMainWindow&&<ReviewFeedback active={projectToolsOpen&&projectToolsTab==="changes"} origin={currentReviewOrigin} ready={reviewReady(reviewRecord,currentReviewOrigin)&&ownerConnectionAvailable.current.available} location={reviewLocation} locationRevision={reviewBaseline.pending?null:reviewBaseline.version} onCheck={checkOriginalReviewLocations} onFill={fillReviewInOriginalTerminal}/>}
+              onOpenWorktree={()=>{setInboxGitReview(()=>null);setProjectToolsTab("worktrees");}} onReviewOutput={openChangeOutput}/>
+            {projectToolsOpen&&projectToolsTab==="changes"&&!selectedReceipt&&waitingForInboxGitContext&&<p role="status">{t("Reading Git changes…")}</p>}
+            <GitChanges openRequest={inboxGitReview?.version} path={projectToolsPath} owner={gitOwner} active={projectToolsOpen&&projectToolsTab==="changes"&&!selectedReceipt&&!waitingForInboxGitContext} sessionId={session&&!session.ssh?session.session_id:null} onOpenFile={openDiffFile} onReview={reviewDiffFile}/>
+            {isMainWindow&&<ReviewFeedback active={projectToolsOpen&&projectToolsTab==="changes"&&!!reviewWorktree} worktree={reviewWorktree} origin={currentReviewOrigin} ready={reviewReady(reviewRecord,currentReviewOrigin)&&ownerConnectionAvailable.current.available} location={reviewLocation} locationRevision={reviewBaseline.pending?null:reviewBaseline.version} onCheck={checkOriginalReviewLocations} onFill={fillReviewInOriginalTerminal}/>}
           </section>
           <section id="project-tools-worktrees" className="project-tools-panel" role="tabpanel" aria-labelledby="project-tools-tab-worktrees" hidden={projectToolsTab!=="worktrees"}>
             {projectToolsOpen&&projectToolsPath&&<div className="dialog-fields"><p>{projectToolsPath}</p><WorktreeControls root={projectToolsPath} owner={gitOwner} selected={selectedWorktree} onCreated={worktreeCreated} onStart={startManagedWorktree}/></div>}
@@ -4513,14 +4630,18 @@ function App() {
             </div>
             {launchWorkspace&&!launchWorktreeAttempt&&(!ownerConnectionAvailable.current.available||launchWorkspace.owner!==ownerConnectionAvailable.current.version?<p role="status">{t("The background connection changed. Choose Current directory before selecting isolation again.")}</p>:launchWorkspace.root?<WorktreeControls key={`${launchWorkspace.intent}:${gitOwner}`} creationOnly root={launchWorkspace.root} owner={gitOwner} selected={null} onCreated={launchWorktreeCreated}/>:!error&&<p role="status">{t("Checking repository for the isolated worktree…")}</p>)}
             {launchWorktreeAttempt&&<p role="status">{t("Worktree ready. Review the program and choose Start session. If startup fails, choose Current directory to reuse this worktree.")}</p>}
+            {!sessionCopy&&!useProjectSettings&&<LaunchModelPicker agyAvailable={adapters.some(row=>row.id==="agy"&&row.available)} launch={formLaunch} cwd={launchCatalogDirectory??cwd} templates={launchTemplateCollection.templates} invoke={invoke} onSelect={chooseTerminalModel} onDelegate={target=>{
+              try{editLaunch({extra_args:setPiDelegate(formLaunch.extra_args,target)});setError(null);}catch(reason){setError(String(reason));}
+            }}/>}
             <div className="startup-program-field">
               <span>{t("Startup program")}</span>
               <div className="startup-programs" role="group" aria-label={t("Startup program")}>
-                {adapters.map(adapter => {const label=adapter.id==="opencode"?"OpenCode v2":sessionCliName(adapter.id);return <button type="button" key={adapter.id} aria-pressed={formAdapter===adapter.id||(formAdapter==="custom"&&adapter.id==="shell")} title={!adapter.available&&adapter.id!=="shell"?`${label} · ${t("Not detected. Select to install.")}`:label}
+                {adapters.map(adapter => {if(adapter.id==="gemini"&&formAdapter!=="gemini"&&!agyOwnerUnsupported)return null;const label=adapter.id==="opencode"?"OpenCode v2":sessionCliName(adapter.id);return <button type="button" key={adapter.id} aria-pressed={formAdapter===adapter.id||(formAdapter==="custom"&&adapter.id==="shell")} title={adapter.owner_unsupported?t("Update the YAM background after running tasks finish to continue."):!adapter.available&&adapter.id!=="shell"?`${label} · ${t("Not detected. Select to install.")}`:label}
                   disabled={starting || adapterInstalling}
                   onClick={()=>changeAdapter(adapter.id)}><SessionCliIcon adapter={adapter.id} decorative/><span className="startup-program-name">{label}</span></button>;})}
               </div>
             </div>
+            {selectedOwnerUnsupported&&<small role="status">{t("Update the YAM background after running tasks finish to continue.")}</small>}
             {launchConnectionNotice&&<small role="status">{t(launchConnectionNotice)}</small>}
             {selectedCliMissing&&selectedCliInstaller&&<section className="cli-setup" aria-label={t("CLI setup")}>
               <div><p role="status">{t("{{name}} was not detected.",{name:selectedCliInstaller.name})}</p><button type="button" disabled={adapterChecking||adapterInstalling} onClick={()=>void refreshAdapters()}>{t(adapterChecking?"Checking…":"Check again")}</button></div>
@@ -4530,7 +4651,7 @@ function App() {
             </section>}
             <label><span>{t("Open in")}</span><Select aria-label={t("Open session in")} aria-invalid={!!openingIssue||undefined} value={openingChoice} onChange={event=>changeSessionOpening(event.target.value as SessionOpening)}>
               <option value="yam">{t("YAM terminal")}</option>
-              {supportsLaunchConversation(formAdapter,!!codexRoute)&&<option value="conversation">{t("YAM conversation")}</option>}
+              {supportsLaunchConversation(formAdapter,!!codexRoute,formLaunch.extra_args)&&<option value="conversation">{t("YAM conversation")}</option>}
               {!codexRoute&&installedTerminals.includes("terminal")&&<option value="terminal">{t("System Terminal")}</option>}
               {!codexRoute&&installedTerminals.includes("iterm2")&&<option value="iterm2">{t("iTerm2")}</option>}
               {openingIssue&&<option value={openingChoice} disabled>{t("Saved terminal unavailable")}</option>}
@@ -4544,7 +4665,7 @@ function App() {
             <LaunchPreflight adapter={adapters.find(item=>item.id===formAdapter)} cwd={cwd} provider={formLaunch.provider} invoke={invoke}/>
             <details className="advanced-options">
               <summary>{t("Advanced options")}</summary>
-              {["codex","claude","gemini"].includes(formAdapter)&&<label>
+              {["codex","claude","gemini","agy"].includes(formAdapter)&&<label>
                 <span>{t("Model connection")}</span>
                 <Select aria-label={t("Model connection")} value={formLaunch.provider?"isolated":"inherited"} onChange={event=>changeProvider(event.target.value)}>
                   <option value="inherited">{t("Use existing CLI configuration")}</option>
@@ -4552,10 +4673,13 @@ function App() {
                 </Select>
               </label>}
               {formAdapter==="omp"&&<label><span>{t("ChatGPT authentication")}</span><Select aria-label={t("ChatGPT authentication")} value={formLaunch.omp?.auth??"yam"} onChange={event=>changeOmpAuth(event.target.value as "yam"|"pi")}><option value="yam">{t("YAM ChatGPT sign-in")}</option><option value="pi">{t("Pi sign-in (backup)")}</option></Select></label>}
-              {!routingChoice&&(formAdapter==="codex"||formAdapter==="pi"||formAdapter==="omp")&&<NativeModelDefaults key={formAdapter} adapter={formAdapter} args={formLaunch.extra_args} cwd={launchCatalogDirectory??cwd} invoke={invoke} modelLocked={!!formLaunch.provider} onChange={extra_args=>editLaunch({extra_args})}/>}
+              {!routingChoice&&(formAdapter==="codex"||formAdapter==="pi"||formAdapter==="omp")&&<NativeModelDefaults key={formAdapter} adapter={formAdapter}
+                args={editableLaunchArgs(formAdapter,formLaunch.extra_args)} cwd={launchCatalogDirectory??cwd} invoke={invoke}
+                modelLocked={!!formLaunch.provider||editableLaunchArgs(formAdapter,formLaunch.extra_args)!==formLaunch.extra_args}
+                onChange={extra_args=>editLaunch({extra_args:replaceLaunchArgs(formAdapter,formLaunch.extra_args,extra_args)})}/>}
 
             {formAdapter!=="shell"&&<LaunchConfigurationSummary launch={{...formLaunch,extra_args:piLaunchArgs??formLaunch.extra_args}} label={sessionCliName(formAdapter)} routingName={routingChoice===ompLocalRoutingChoice?t("Local gateway routing (Magpie)"):routingChoice?(codexRoute?.name??routingPolicyLibrary.rows.find(row=>row.id===routingChoice)?.name??t("Current launch policy")):undefined} routingConfig={codexRoute?.config} invalid={!!routingIssue}/>}
-            {formLaunch.provider&&<div className="directory-field-heading"><small>{t("Session connection ·")+" "}{connectionDetails(formLaunch).model}</small><button className="directory-browse" type="button" onClick={()=>{const options=launchDialog.current?.querySelector<HTMLDetailsElement>(".advanced-options");if(options){options.open=true;options.scrollIntoView({block:"nearest"});}}}>{t("Connection settings")}</button></div>}
+            {formLaunch.provider&&<div className="directory-field-heading"><small>{t("Session connection ·")+" "}{t(connectionDetails(formLaunch).model)}</small><button className="directory-browse" type="button" onClick={()=>{const options=launchDialog.current?.querySelector<HTMLDetailsElement>(".advanced-options");if(options){options.open=true;options.scrollIntoView({block:"nearest"});}}}>{t("Connection settings")}</button></div>}
 
               {claudeLaunchModel&&<label><span>{t("Reasoning at launch")}</span>
                 <Select aria-label={t("Reasoning at launch")} value={claudeLaunchModel.effort} onChange={event=>{
@@ -4569,8 +4693,8 @@ function App() {
               {formLaunch.provider&&<label>
                 <span>{t("Service preset")}</span>
                 <Select aria-label={t("Service preset")} value={providerChoice(formAdapter,formLaunch.provider)} onChange={event=>changeProvider(event.target.value)}>
-                  <option value="custom">{t("Custom API / Magpie gateway")}</option>
-                  {(installedGateways.includes("cc-switch")||providerChoice(formAdapter,formLaunch.provider)==="cc-switch")&&<option value="cc-switch" disabled={!installedGateways.includes("cc-switch")}>{t("CC Switch")}{installedGateways.includes("cc-switch")?"":t(" (not detected)")}</option>}
+                  {formAdapter==="agy"?<option value="agy-gemini-api">{t("Gemini API")}</option>:<option value="custom">{t("Custom API / Magpie gateway")}</option>}
+                  {formAdapter!=="agy"&&(installedGateways.includes("cc-switch")||providerChoice(formAdapter,formLaunch.provider)==="cc-switch")&&<option value="cc-switch" disabled={!installedGateways.includes("cc-switch")}>{t("CC Switch")}{installedGateways.includes("cc-switch")?"":t(" (not detected)")}</option>}
                   {["codex","claude"].includes(formAdapter)&&(installedGateways.includes("echobird")||providerChoice(formAdapter,formLaunch.provider)==="echobird")&&<option value="echobird" disabled={!installedGateways.includes("echobird")}>{t("EchoBird")}{installedGateways.includes("echobird")?"":t(" (not detected)")}</option>}
                   {formAdapter==="codex"&&<option value="deepseek">{t("DeepSeek")}</option>}
                   {formAdapter==="claude"&&<><option value="claude-api">{t("Claude API")}</option><option value="deepseek-claude">{t("DeepSeek")}</option><option value="gemini-claude">{t("Gemini via compatible gateway")}</option></>}
@@ -4583,7 +4707,7 @@ function App() {
             {compatibleSavedConnections.length>0&&<label><span>{t("Saved connections")}</span>
               <Select aria-label={t("Saved connections")} value="" onChange={event=>{
                 const item=compatibleSavedConnections.find(item=>item.id===event.target.value);
-                if(item?.provider)editLaunch({provider:{...item.provider}});
+                if(item?.provider)editLaunch({provider:{...item.provider},...(["agy","codex"].includes(formAdapter)?{extra_args:apiConnectionArgs(formAdapter,formLaunch.extra_args)}:{})});
               }}>
                 <option value="">{t("Choose a saved connection…")}</option>
                 {compatibleSavedConnections.map(item=><option key={item.id} value={item.id}>{item.name}</option>)}
@@ -4592,9 +4716,9 @@ function App() {
             {formLaunch.provider&&<fieldset><legend>{t("Provider connection")}</legend>
               <label><span>{t("API / gateway URL")}</span><input aria-label={t("Provider endpoint")} value={formLaunch.provider.base_url} onChange={event=>changeProviderFields({base_url:event.target.value})}/></label>
               {formAdapter==='codex'?<small>{t("Codex requires a Responses API endpoint. Chat Completions compatibility alone is insufficient.")}</small>:formAdapter==='claude'?<small>{t("Claude requires an Anthropic Messages API endpoint. Check that the gateway supports this protocol.")}</small>:null}
-              <ProviderCatalog endpoint={formLaunch.provider.base_url} model={formLaunch.provider.model} identityCheck={!["cc-switch","echobird"].includes(providerChoice(formAdapter,formLaunch.provider))} apiKeyEnv={formLaunch.provider.api_key_env} invoke={invoke} onSelect={model=>changeProviderFields({model})}><ProviderPortCheck endpoint={formLaunch.provider.base_url} invoke={invoke}/></ProviderCatalog>
+              {formAdapter==="agy"?<label><span>{t("Model ID")}</span><input aria-label={t("Model ID")} value={formLaunch.provider.model} onChange={event=>changeProviderFields({model:event.target.value})}/></label>:<ProviderCatalog endpoint={formLaunch.provider.base_url} model={formLaunch.provider.model} identityCheck={!["cc-switch","echobird"].includes(providerChoice(formAdapter,formLaunch.provider))} apiKeyEnv={formLaunch.provider.api_key_env} invoke={invoke} onSelect={model=>changeProviderFields({model})}><ProviderPortCheck endpoint={formLaunch.provider.base_url} invoke={invoke}/></ProviderCatalog>}
               <label><span>{t("API key environment variable")}</span><input aria-label={t("API key environment variable")} value={formLaunch.provider.api_key_env??""} placeholder={t("Environment variable name")} onChange={event=>changeProviderFields({api_key_env:event.target.value||null})}/></label>
-              {isMainWindow&&<div className="connection-save"><input aria-label={t("Connection name")} value={connectionName} maxLength={80} placeholder={t("Connection name")} onChange={event=>setConnectionName(event.target.value)}/><button type="button" disabled={!connectionName.trim()||!isProviderConfig(formLaunch.provider)} onClick={saveConnection}>{t("Save connection")}</button></div>}
+              {isMainWindow&&<div className="connection-save"><input aria-label={t("Connection name")} value={connectionName} maxLength={80} placeholder={t("Connection name")} onChange={event=>setConnectionName(event.target.value)}/><button type="button" disabled={!connectionName.trim()||!isProviderConfig(formLaunch.provider,formAdapter)} onClick={saveConnection}>{t("Save connection")}</button></div>}
               {launchTemplateActionError&&<p role="alert">{t(launchTemplateActionError)}</p>}
               <small>{t("Variable name, not the key. A local gateway managing its own key can leave this empty.")}</small><details className="connection-help"><summary>{t("Connection scope and troubleshooting")}</summary><p>{t("Only this Agent and its child processes use this connection. Ordinary terminals keep their own CLI configuration. The background owner must have the selected variable; reopening a window does not reload its environment. Finish tasks before restarting the owner to load changes. Codex uses a private snapshot of its existing configuration, with a separate history directory; later global changes apply to new sessions.")}</p></details>
             </fieldset>}
@@ -4609,7 +4733,7 @@ function App() {
               {!["shell","custom"].includes(formAdapter)&&<>
                 {formChatLaunch?<small>{t("Write the initial message in the Conversation view.")}</small>:
                   <label><span>{t("Initial message (optional)")}</span><textarea aria-label={t("Initial message")} rows={3} value={formLaunch.prompt??""} onChange={event=>editLaunch({prompt:event.target.value||null})}/></label>}
-                <label><span>{t("CLI arguments")}</span><input aria-label={t("CLI arguments")} value={formLaunch.extra_args} onChange={event=>editLaunch({extra_args:event.target.value})}/></label>
+                <label><span>{t("CLI arguments")}</span><input aria-label={t("CLI arguments")} value={editableLaunchArgs(formAdapter,formLaunch.extra_args)} onChange={event=>editLaunch({extra_args:replaceLaunchArgs(formAdapter,formLaunch.extra_args,event.target.value)})}/></label>
               </>}
               {["shell","custom"].includes(formAdapter)&&<label><span>{t("Custom command (optional)")}</span><input aria-label={t("Custom command")} value={formLaunch.command??""} onChange={event=>editLaunch({command:event.target.value||null,adapter:event.target.value?"custom":"shell"})}/></label>}
               {launchTemplateCollection.templates.length>0&&<label><span>{t("Launch template")}</span><Select aria-label={t("Launch template")} value="" onChange={event=>{const template=launchTemplateCollection.templates.find(item=>item.id===event.target.value);if(template)applyLaunchTemplate(template);}}><option value="">{t("Apply a saved template…")}</option>{launchTemplateCollection.templates.map(template=><option key={template.id} value={template.id} disabled={template.mode!=="interactive"}>{template.name}{template.mode!=="interactive"?t(" (automation only)"):""}</option>)}</Select></label>}

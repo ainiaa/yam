@@ -31,7 +31,7 @@ test('delivery evidence buttons open the current task files, changes and recorde
  function visit(node){
   if(ts.isJsxElement(node)&&node.openingElement.tagName.getText(ast)==='button'){
    const text=node.children.map(child=>child.getText(ast)).join('');
-   if(/Review task changes|View task files|Review recorded output/.test(text))buttons.push(node);
+   if(['Review task changes','View task files','Review recorded output'].some(label=>text==='{t("'+label+'")}'))buttons.push(node);
   }
   ts.forEachChild(node,visit);
  }

@@ -32,7 +32,9 @@ const chromeSkip = process.env.YAM_TEST_HEADLESS_CHROME !== '1'
   : !existsSync(chrome) && 'Set CHROME_BIN to an installed Chromium browser';
 const source = ts.createSourceFile('App.tsx', readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 let header, sidebar, creation, viewbar;
+const sidebarActions=[];
 function visit(node) {
+  if(ts.isFunctionDeclaration(node)&&["sidebarWorkflowButton","sidebarWorkflowAction"].includes(node.name?.text))sidebarActions.push(node.getText(source));
   if(ts.isVariableDeclaration(node)&&node.name.getText(source)==="newSessionButton")creation=node.initializer;
   if (ts.isJsxElement(node) && node.openingElement.getText(source) === '<header className="topbar">') header = node;
   if (ts.isJsxElement(node) && node.openingElement.tagName.getText(source) === "aside") sidebar = node;
@@ -77,7 +79,7 @@ function markup(interactive, collapsed, longPath, stopped=false, pi=false, termi
   const creationCode=transpile('return ('+creation.getText(source)+');');
   bindings.newSessionButton=componentFunction(...Object.keys(bindings),creationCode)(...Object.values(bindings));
   const element = componentFunction(...Object.keys(bindings), code)(...Object.values(bindings));
-  const asideCode=transpile('return ('+sidebar.getText(source)+');');
+  const asideCode=transpile(sidebarActions.join('\n')+'\nreturn ('+sidebar.getText(source)+');');
   const aside=componentFunction(...Object.keys(bindings),asideCode)(...Object.values(bindings));
   const viewCode=transpile('return ('+viewbar.getText(source)+');');
   const view=componentFunction(...Object.keys(bindings),viewCode)(...Object.values(bindings));

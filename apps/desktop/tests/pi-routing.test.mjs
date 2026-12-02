@@ -841,13 +841,14 @@ test('Pi does not silently replace an image with a placeholder on a text-only st
 });
 
 test('Pi YAM event bridge commits native lifecycle and recovered retries with the final outcome',async()=>{
- const {createServer}=await import('node:net');const wires=[];
- const server=createServer({allowHalfOpen:true},socket=>{let raw='';socket.on('data',b=>raw+=b);socket.on('end',()=>{wires.push(JSON.parse(raw));socket.end(JSON.stringify({accepted:true}));});});
+ const {createServer}=await import('node:net');const wires=[];let modern=false;
+ const server=createServer({allowHalfOpen:true},socket=>{let raw='';socket.on('data',b=>raw+=b);socket.on('end',()=>{const wire=JSON.parse(raw);wires.push(wire);const accepted=modern||Object.keys(wire).every(key=>['version','token','run','event'].includes(key));socket.end(JSON.stringify({accepted}));});});
  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
- const oldAddress=process.env.YAM_AGENT_ADDRESS,oldToken=process.env.YAM_AGENT_TOKEN;
+ const oldAddress=process.env.YAM_AGENT_ADDRESS,oldToken=process.env.YAM_AGENT_TOKEN,oldCapability=process.env.YAM_AGENT_CAPTURE_PROTOCOL;
  process.env.YAM_AGENT_ADDRESS=`127.0.0.1:${server.address().port}`;process.env.YAM_AGENT_TOKEN='0'.repeat(64);
  try {
   for(const plain of [false,true]){
+   modern=plain;if(modern)process.env.YAM_AGENT_CAPTURE_PROTOCOL='1';else delete process.env.YAM_AGENT_CAPTURE_PROTOCOL;
    const f=plain?liveFixture():fixture();
    wires.length=0;
    f.ctx.sessionManager.getSessionFile=()=>'/owned/01234567-1234-1234-1234-0123456789ab.jsonl';
@@ -855,11 +856,14 @@ test('Pi YAM event bridge commits native lifecycle and recovered retries with th
    f.handlers.message_end({message:{role:'assistant',stopReason:'error'}});f.handlers.message_end({message:{role:'assistant',stopReason:'stop'}});
    await f.handlers.agent_settled({aborted:false},f.ctx);
    assert.deepEqual(wires.map(w=>w.event.kind),['SessionStart','UserPromptSubmit','TurnComplete']);
+   assert.equal(wires[0].capture_until_ms,undefined);
+   for(const wire of wires.slice(1))assert.equal(Number.isSafeInteger(wire.capture_until_ms),modern);
    assert.equal(wires[1].event.turn_id,wires[2].event.turn_id);assert.equal(wires[0].event.agent_session_id,'01234567-1234-1234-1234-0123456789ab');
   }
  }finally {
   if(oldAddress===undefined)delete process.env.YAM_AGENT_ADDRESS;else process.env.YAM_AGENT_ADDRESS=oldAddress;
   if(oldToken===undefined)delete process.env.YAM_AGENT_TOKEN;else process.env.YAM_AGENT_TOKEN=oldToken;
+  if(oldCapability===undefined)delete process.env.YAM_AGENT_CAPTURE_PROTOCOL;else process.env.YAM_AGENT_CAPTURE_PROTOCOL=oldCapability;
   await new Promise(resolve=>server.close(resolve));
  }
 });

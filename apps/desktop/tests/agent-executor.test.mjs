@@ -91,6 +91,16 @@ test('native task execution checks exit codes and never retries failures',{skip:
  let calls=0;const runner=async()=>{calls++;return {code:1,stdout:'',stderr:'not logged in'};};
  await assert.rejects(api.executeAgent({kind:'codex',executable:'/codex',auth:'subscription'},{prompt:'task'},runner),/exit/i);assert.equal(calls,1);
 });
+test('resuming a legacy Gemini task requires the CLI to confirm the saved session identity',async()=>{
+ const agent={kind:'gemini',executable:'/gemini',auth:'api'};
+ const run=sessionId=>api.executeAgent(agent,{prompt:'Continue',resume:uuid},async()=>({code:0,stdout:[
+  ...(sessionId?[{type:'init',session_id:sessionId}]:[]),
+  {type:'message',role:'assistant',content:'Done'}, {type:'result',status:'success'},
+ ].map(row=>JSON.stringify(row)).join('\n')}));
+ await assert.rejects(run(null),/verified session identity/);
+ await assert.rejects(run('12345678-1234-1234-1234-123456789000'),/different session/);
+ assert.equal((await run(uuid)).sessionId,uuid);
+});
 
 test('T2 failure facts trust owned codes rather than arbitrary authentication or quota messages',()=>{
  assert.equal(typeof failureApi.failureOf,'function');
@@ -421,4 +431,67 @@ test('graceful success exit cannot resolve after uncertain descendant pipe clean
   try{await started;if(mode==='shutdown')await api.stopAgents().catch(error=>{if(!error.mayBeRunning)throw error;});const result=await execution;assert.equal(result.error?.mayBeRunning,true,mode+' uncertainty became successful code '+result.value?.code);assert.equal(await groupStopped(root),true);}
   finally{if(root)try{process.kill(-root,'SIGKILL');}catch(error){if(error.code!=='ESRCH')throw error;}}
  });
+});
+
+test('Antigravity delegates a complete goal to the original CLI and verifies its own receipt',async()=>{
+ const [agent]=await api.discoverAgents({agy:'/native/agy'},async(_bin,args)=>{
+  assert.deepEqual(args,['--version']);return {code:0,stdout:'1.5.20',stderr:''};
+ });
+ assert.equal(agent.kind,'agy');
+ const profile={...agent,model:'gemini-4-carbon-high'};
+ const task={prompt:'Inspect fixture',resume:uuid};
+ const child=api.invocation(profile,task);
+ assert.ok(child.args.includes('--sandbox'));assert.ok(!child.args.includes('--dangerously-skip-permissions'));
+ assert.equal(child.args[child.args.indexOf('--model')+1],profile.model);
+ assert.equal(child.args[child.args.indexOf('--conversation')+1],uuid);
+ assert.equal(child.env.GEMINI_API_KEY,undefined);
+ const receipt={conversation_id:uuid,status:'SUCCESS',response:'verified',usage:{input_tokens:3}};
+ assert.equal(api.parseEvents('agy',JSON.stringify({event:'result',result:receipt})).sessionId,uuid);
+ assert.equal(api.parseEvents('agy',JSON.stringify({event:'result',result:receipt})).text,'verified');
+ for(const bad of [{...receipt,status:'ERROR'},{...receipt,conversation_id:''},{...receipt,response:''}])
+  assert.throws(()=>api.parseEvents('agy',JSON.stringify({event:'result',result:bad})));
+ assert.throws(()=>api.invocation(profile,{...task,images:[{}]}));
+ assert.deepEqual(await api.discoverAgents({agy:'/missing'},async()=>({code:1})),[]);
+});
+
+test('Antigravity subprocess receives one source-pinned goal on stdin and returns the matching session',async()=>{
+ await withCLI(`let input='';for await(const part of process.stdin)input+=part;
+ const args=process.argv.slice(2),body=JSON.parse(input);
+ if(args[args.indexOf('--model')+1]!=='gemini-fixture'||args.includes(body.message.content)||body.event!=='user'||body.message.content!=='Inspect the fixture'||process.env.GEMINI_API_KEY||process.env.AGY_ADC_AUTH)process.exit(2);
+ console.log(JSON.stringify({event:'result',result:{conversation_id:'${uuid}',status:'SUCCESS',response:'done'}}));`,async(executable,dir)=>{
+  const profile={kind:'agy',id:'agy',auth:'native-login',model:'gemini-fixture',executable};
+  const original={GEMINI_API_KEY:process.env.GEMINI_API_KEY,AGY_ADC_AUTH:process.env.AGY_ADC_AUTH};
+  try{
+   process.env.GEMINI_API_KEY='fixture';process.env.AGY_ADC_AUTH='true';
+   const result=await api.executeAgent(profile,{prompt:'Inspect the fixture',cwd:dir});
+   assert.equal(result.text,'done');assert.equal(result.sessionId,uuid);
+   await assert.rejects(api.executeAgent(profile,{prompt:'Inspect the fixture',cwd:dir,resume:'12345678-1234-4234-8234-123456789abc'}),/different session/);
+  }finally{for(const [name,value] of Object.entries(original))if(value===undefined)delete process.env[name];else process.env[name]=value;}
+ });
+});
+
+test('explicit Codex subscription overrides a local custom inference endpoint',()=>{
+ const job=api.invocation({kind:'codex',executable:'/fixture/codex',auth:'subscription',model:'fixture'},{prompt:'Test'});
+ assert.ok(job.args.includes('openai_base_url="https://chatgpt.com/backend-api/codex"'));
+ assert.ok(job.args.includes('chatgpt_base_url="https://chatgpt.com/backend-api"'));
+ assert.ok(job.args.indexOf('--no-daemon')>=0 && job.args.indexOf('--no-daemon')<job.args.indexOf('exec'));
+});
+
+test('Pi validates gateway keys using the native UTF-8 byte limit',()=>{
+ const env='FIXTURE_DELEGATE_KEY_SIZE';
+ try{
+  for(const [key,valid] of [['x'.repeat(4097),true],['界'.repeat(5461),true],['界'.repeat(5462),false],['',false],['x\ny',false]]){
+   process.env[env]=key;
+   const read=()=>api.delegateCredential({api_key_env:env});
+   if(valid)assert.equal(read(),key);
+   else assert.throws(read,/credential is unavailable/i);
+  }
+ }finally{delete process.env[env];}
+});
+
+test('AGY API delegation validates Gemini model IDs before preparing the native child',async()=>{
+ const {delegateConnection}=await import('../src-tauri/pi/agent-executor.mjs');
+ const binding=model=>JSON.stringify({adapter:'agy',model,provider:{id:'gemini',model,base_url:'https://example.invalid',api_key_env:'FIXTURE_KEY'}});
+ assert.throws(()=>delegateConnection(binding('models/gemini-pro')),/Invalid API delegation connection/);
+ assert.equal(delegateConnection(binding('g'.repeat(256))).model,'g'.repeat(256));
 });

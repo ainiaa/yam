@@ -7,31 +7,32 @@ use std::{
 };
 
 pub(super) fn enabled(launch: &super::AgentLaunch) -> bool {
-    matches!(launch.adapter.as_str(), "claude" | "gemini" | "opencode" | "dsh")
+    matches!(launch.adapter.as_str(), "claude" | "gemini" | "opencode" | "dsh" | "agy")
         && launch.mode == "interactive"
         && super::parse_agent_args(&launch.extra_args)
             .is_ok_and(|args| args.iter().any(|arg| arg == "--yam-chat"))
 }
 
 pub(super) fn validate_args(adapter: &str, args: &[String]) -> Result<(), String> {
-    if matches!(adapter, "opencode" | "dsh") && !args.is_empty() {
+    if adapter == "agy" && matches!(args, [flag, model, settings, value]
+        if flag == "--model" && settings == "--settings" && value == r#"{"modelProvider":""}"#
+        && model.len() <= 200 && model.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+        && model.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
+    {
+        return Ok(());
+    }
+    if matches!(adapter, "opencode" | "dsh" | "agy") && !args.is_empty() {
         return Err("This conversation uses the CLI configuration; remove additional launch arguments".into());
     }
     for arg in args.chunks(2) {
         match arg {
             [name, value]
                 if (name == "--model" || adapter == "claude" && name == "--effort")
-                    && !value.starts_with('-') =>
-            {
-                ()
-            }
+                    && !value.starts_with('-') => {}
             [name, value]
                 if adapter == "claude"
                     && name == "--permission-mode"
-                    && matches!(value.as_str(), "default" | "plan" | "acceptEdits") =>
-            {
-                ()
-            }
+                    && matches!(value.as_str(), "default" | "plan" | "acceptEdits") => {}
             _ => return Err("Unsupported argument for the native conversation view".into()),
         }
     }
@@ -48,6 +49,7 @@ pub(super) fn valid_opencode_id(id: &str) -> bool {
 
 pub(super) fn wrap(
     builder: &mut CommandBuilder,
+    node: &Path,
     root: &Path,
     session_id: &str,
     adapter: &str,
@@ -67,6 +69,7 @@ pub(super) fn wrap(
             "acp-conversation.mjs",
             include_str!("../pi/acp-conversation.mjs"),
         ),
+        ("conversation.mjs", include_str!("../pi/conversation.mjs")),
         ("control.mjs", include_str!("../pi/control.mjs")),
     ];
     let hash = Sha256::digest(
@@ -97,14 +100,13 @@ pub(super) fn wrap(
                 .map_err(|_| "Cannot save CLI conversation bridge")?;
         }
     }
-    let node = super::find_executable("node").ok_or("Node.js is required for CLI conversation")?;
     let program = if adapter == "claude" {
         "claude-conversation.mjs"
     } else {
         "acp-conversation.mjs"
     };
     let mut prefix = vec![
-        node.into_os_string(),
+        node.as_os_str().to_owned(),
         directory.join(program).into_os_string(),
     ];
     if adapter != "claude" {
@@ -132,8 +134,103 @@ mod tests {
     use super::*;
 
     #[test]
+    fn agy_acp_accepts_only_exact_picked_subscription_arguments() {
+        let settings = r#"{"modelProvider":""}"#;
+        for (model, config, accepted) in [
+            ("gemini-3.5-flash", settings, true),
+            ("--account", settings, false),
+            ("model/foreign", settings, false),
+            ("good-model", r#"{"modelProvider":"gemini"}"#, false),
+        ] {
+            let args = ["--model", model, "--settings", config].map(String::from);
+            assert_eq!(super::validate_args("agy", &args).is_ok(), accepted);
+            let mut extra = args.to_vec();
+            extra.push("--conversation".into());
+            assert!(super::validate_args("agy", &extra).is_err());
+        }
+    }
+
+    #[test]
+    fn staged_native_conversations_load_from_the_private_runtime_directory() {
+        let root =
+            std::env::temp_dir().join(format!("yam-chat-stage-{}", crate::next_session_id()));
+        let run = || {
+            let node = super::super::find_executable("node").unwrap().canonicalize().unwrap();
+            std::fs::create_dir_all(&root).unwrap();
+            #[cfg(unix)]
+            let private_node = {
+                let path = root.join("private-node");
+                std::os::unix::fs::symlink(&node, &path).unwrap();
+                path
+            };
+            #[cfg(not(unix))]
+            let private_node = node;
+            for adapter in ["claude", "gemini", "opencode", "dsh", "agy"] {
+                let mut builder = CommandBuilder::new("unused-fixture-cli");
+                wrap(
+                    &mut builder, &private_node,
+                    &root,
+                    "s-fixture",
+                    adapter,
+                    None,
+                    "fixture-generation",
+                )
+                .unwrap();
+                let argv = builder.get_argv();
+                if adapter == "agy" { assert_eq!(&argv[2..], &["agy", "unused-fixture-cli", "acp"]); }
+                assert_eq!(Path::new(&argv[0]), private_node);
+                let entry = Path::new(&argv[1]);
+                let output = std::process::Command::new(&argv[0])
+                    .current_dir(entry.parent().unwrap())
+                    .env_remove("NODE_OPTIONS")
+                    .env("PATH", "")
+                    .args([
+                        "--input-type=module",
+                        "-e",
+                        "await import('./' + process.argv[2])",
+                        "fixture-loader",
+                    ])
+                    .arg(entry.file_name().unwrap())
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{adapter}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            let mut builder = CommandBuilder::new("unused-fixture-cli");
+            wrap(
+                &mut builder, &private_node,
+                &root,
+                "s-fixture",
+                "claude",
+                None,
+                "fixture-generation",
+            )
+            .unwrap();
+            let staged = Path::new(&builder.get_argv()[1]).with_file_name("conversation.mjs");
+            std::fs::write(staged, "changed").unwrap();
+            assert!(wrap(
+                &mut builder, &private_node,
+                &root,
+                "s-fixture",
+                "claude",
+                None,
+                "fixture-generation"
+            )
+            .is_err());
+        };
+        let result = std::panic::catch_unwind(run);
+        std::fs::remove_dir_all(root).unwrap();
+        if let Err(reason) = result {
+            std::panic::resume_unwind(reason);
+        }
+    }
+
+    #[test]
     fn native_chat_options_are_opt_in_and_fence_protocol_flags() {
-        for adapter in ["claude", "gemini", "opencode", "dsh"] {
+        for adapter in ["claude", "gemini", "opencode", "dsh", "agy"] {
             let launch: super::super::AgentLaunch = serde_json::from_value(serde_json::json!({
                 "adapter": adapter, "mode": "interactive", "extra_args": "--yam-chat"
             }))

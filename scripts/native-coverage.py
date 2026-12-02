@@ -143,11 +143,11 @@ def run(manifest):
     env["CARGO_LLVM_COV_TARGET_DIR"] = str(target)
     env["CARGO_TARGET_DIR"] = str(target)
 
-    def cargo(arguments, capture=False):
+    def cargo(arguments, capture=False, *, environment=None):
         started = time.monotonic()
         cleaning = arguments[:2] == ["llvm-cov", "clean"]
         try:
-            result = subprocess.run(["cargo", *arguments], cwd=manifest.parent, env=env, check=True, text=True, stdout=subprocess.PIPE if capture else None, stderr=subprocess.PIPE if cleaning else None)
+            result = subprocess.run(["cargo", *arguments], cwd=manifest.parent, env=env if environment is None else environment, check=True, text=True, stdout=subprocess.PIPE if capture else None, stderr=subprocess.PIPE if cleaning else None)
             if cleaning:
                 sys.stderr.write(result.stderr)
                 # cargo-llvm-cov 0.9.1 warns but returns zero when cargo clean fails.
@@ -176,8 +176,24 @@ def run(manifest):
     if not any(not ignored for group in groups for ignored in group[2].values()):
         raise ValueError("Coverage requires a nonempty executable test inventory")
     print(json.dumps({"binaries": len(binaries), "groups": len(groups), "tests": sum(len(group[2]) for group in groups), "ignored": sum(sum(group[2].values()) for group in groups)}), flush=True)
-    run_groups(groups, env, cwd=manifest.parent)
-    cargo(["llvm-cov", "report", "--locked", "--fail-under-lines=85"])
+    # Keep the compilation cache reusable. The reporter should only discover
+    # the test executables and raw profiles produced for this invocation.
+    with tempfile.TemporaryDirectory(prefix="yam-coverage-report-", dir=target) as directory:
+        report = Path(directory)
+        report_env = dict(
+            env,
+            CARGO_LLVM_COV_TARGET_DIR=directory,
+            CARGO_TARGET_DIR=directory,
+            LLVM_PROFILE_FILE=str(report / Path(env["LLVM_PROFILE_FILE"]).name),
+        )
+        run_groups(groups, report_env, cwd=manifest.parent)
+        if not any(report.glob("*.profraw")):
+            raise ValueError("Coverage requires profiles from the current test run")
+        objects = report / "debug/deps"
+        objects.mkdir(parents=True)
+        for binary in map(Path, binaries):
+            os.link(binary, objects / binary.name)
+        cargo(["llvm-cov", "report", "--locked", "--fail-under-lines=85"], environment=report_env)
 
 
 if __name__ == "__main__":

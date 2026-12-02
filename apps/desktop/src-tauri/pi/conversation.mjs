@@ -16,6 +16,61 @@ export function turnExecution(turnId,model,effort,provider){
  return {turnId,model,...(nativeSelection(effort)||effort==='default')?{effort}:{},...nativeSelection(provider)?{provider}:{}};
 }
 
+// Paged process transcripts keep the original aggregate preview budget across more short rows.
+const messagePreviewLimit = 4000;
+const messagePageSize = 16;
+export function retainedConversationMessages() {
+ const messages = new Map(), replayed = new Set();
+ let units = 0, historyLimited = false;
+ function put(id, role, text, append = false) {
+  if (typeof id !== 'string' || !id || id.length > 160 || /[\p{Cc}\p{Cf}]/u.test(id) || typeof text !== 'string' || !text) return;
+  const previous = messages.get(id);
+  if (append && previous?.truncated) return;
+  const prefix = append ? previous?.text ?? '' : '';
+  const available = messagePreviewLimit - prefix.length;
+  const truncated = text.length > available;
+  let preview = prefix + text.slice(0, available);
+  // A cut between surrogate halves must not introduce a replacement character.
+  if (truncated && /[\uD800-\uDBFF]$/.test(preview)) preview = preview.slice(0,-1);
+  const row = {id, role, text:preview.toWellFormed(), ...(truncated ? {truncated:true} : {})};
+  units += row.text.length - (previous?.text.length ?? 0);
+  messages.set(id, row);
+  while (messages.size > 500 || units > messagePageSize * messagePreviewLimit) {
+   const oldest = messages.values().next().value;
+   units -= oldest.text.length;
+   messages.delete(oldest.id);
+   historyLimited = true;
+  }
+ }
+ function replay(id,role,text) {
+  if(!text)return;
+  if(replayed.has(id)){
+   if(messages.has(id))put(id,role,text,true);
+   return;
+  }
+  // Cap ID tracking separately so a late chunk cannot resurrect an evicted message.
+  if(replayed.size>=16384){historyLimited=true;return;}
+  replayed.add(id);
+  put(id,role,text);
+ }
+ function page(before) {
+  if (before !== undefined && !messages.has(before)) {
+   if (typeof before !== 'string' || !before || before.length > 160 || /[\p{Cc}\p{Cf}]/u.test(before)) return null;
+   return {messages:[],expiredCursor:before};
+  }
+  const rows = [...messages.values()];
+  const end = before === undefined ? rows.length : rows.findIndex(row => row.id === before);
+  const start = Math.max(0, end - messagePageSize);
+  return {messages:rows.slice(start,end), ...(start ? {beforeCursor:rows[start].id} : {}),
+   ...(historyLimited ? {historyLimited:true} : {})};
+ }
+ function markStopped(id,stopReason) {
+  const row=messages.get(id);
+  if(row)row.stopReason=stopReason;
+ }
+ return {put, replay, finishReplay:()=>replayed.clear(), page, markStopped};
+}
+
 function recentMessages(ctx,before) {
  const branch=ctx.sessionManager.getBranch();
  const end=before===undefined?branch.length:branch.findIndex(entry=>entry.id===before);
@@ -34,7 +89,7 @@ function recentMessages(ctx,before) {
  let userAt;
  for (const {entry,message,text} of page.reverse()) {
   if(message.role==='user')userAt=Number.isSafeInteger(message.timestamp)?message.timestamp:undefined;
-  const row={id:entry.id,role:message.role,text:text.slice(0,4000).toWellFormed()};
+  const row={id:entry.id,role:message.role,text:text.slice(0,messagePreviewLimit).toWellFormed(),...(text.length>messagePreviewLimit?{truncated:true}:{})};
   if(message.role==='assistant'){
    for(const [key,value] of [['model',message.model],['provider',message.provider],['effort',message.thinkingLevel]])
     if(typeof value==='string'&&value.length&&value.length<=256&&!/[\p{Cc}\p{Cf}]/u.test(value))row[key]=value;
@@ -138,7 +193,7 @@ export function installManagedConversation(pi,{identify=nativeId,legacyPrompt=fa
   if(data.beforeMessageId!==undefined){
    if(action!=='conversation-state'||requestId!=null||typeof data.beforeMessageId!=='string'||!/^[-_a-z0-9]{1,128}$/i.test(data.beforeMessageId))return reply('rejected');
    const page=recentMessages(ctx,data.beforeMessageId);
-   return page?{...reply('none'),...page}:reply('rejected');
+   return page?{...reply('none'),...page}:{...reply('rejected'),expiredCursor:data.beforeMessageId};
   }
   const previous = receipts.get(requestId);
   if(previous?.message){

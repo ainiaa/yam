@@ -32,7 +32,7 @@ const pickerOptions=picker=>picker.children.flatMap(node=>node.type==='optgroup'
 
 test('only running local interactive managed CLI sessions expose the composer',async()=>{
  const f=await fixture();
- for(const adapter of ['pi','omp','codex','claude','shell','gemini','opencode','dsh']){
+ for(const adapter of ['pi','omp','codex','claude','shell','gemini','opencode','dsh','agy']){
   const summary={session_id:'s-one',launch:{adapter,mode:'interactive'}};
   assert.equal(f.eligible(summary,'running'),adapter==='shell'?null:'s-one');
   assert.equal(f.eligible({...summary,ssh:{}},'running'),null);
@@ -188,7 +188,7 @@ test('conversation view eligibility comes from the local session launch',async()
  assert.equal(canShowSessionConversation(session('shell')),false);
  assert.equal(canShowSessionConversation(session('codex','',{})),false);
  for(const adapter of ['pi','omp','codex'])assert.equal(canShowSessionConversation(session(adapter)),true,adapter);
- for(const adapter of ['claude','gemini','opencode','dsh']){
+ for(const adapter of ['claude','gemini','opencode','dsh','agy']){
   assert.equal(canShowSessionConversation(session(adapter,'--yam-chat')),true,adapter);
   assert.equal(canShowSessionConversation(session(adapter)),false,adapter);
  }
@@ -550,7 +550,7 @@ test('the shared Pi and OMP bridge exposes a selected route and only aborts its 
 });
 
 test('every conversation CLI displays its native selection beside the clock and dispatches one turn stop',async()=>{
- for(const adapter of ['pi','omp','codex','claude','gemini','opencode','dsh']){
+ for(const adapter of ['pi','omp','codex','claude','gemini','opencode','dsh','agy']){
   const f=await fixture();
   let stops=0;
   const agent={integration:'connected',phase:'working',turn_id:'active',turn_started_at:100,last_state_at:100};
@@ -566,5 +566,35 @@ test('every conversation CLI displays its native selection beside the clock and 
   await stop.props.onClick();await stop.props.onClick();
   assert.equal(stops,1,adapter);
   assert.equal(render().find(node=>node.props?.['aria-label']==='Stop current response').props.disabled,true,adapter);
+ }
+});
+
+test('process conversation sends the older message cursor only to its bound runtime and validates limit metadata',async()=>{
+ const {managedConversationReply}=await import('../src/managed-conversation.ts');
+ const source=readFileSync(new URL('../src/managed-conversation.ts',import.meta.url),'utf8');
+ const code=ts.transpile(source.replace(/^import .*\n/gm,'').replace(/^export /gm,''),{target:ts.ScriptTarget.ES2022});
+ const state={nativeId:'native',requestId:null,receipt:'none',ready:true,messages:[{id:'m2',role:'assistant',text:'latest',truncated:true}],beforeCursor:'m2',historyLimited:true};
+ assert.equal(managedConversationReply({...state,historyLimited:1},'native',null),null);
+ assert.equal(managedConversationReply({...state,messages:[{...state.messages[0],truncated:1}]},'native',null),null);
+ for(const adapter of ['claude','opencode','gemini','dsh','pi','omp']){
+  const refs=[],requests=[];let index=0,cleanup;
+  const useRef=value=>refs[index++]??(refs[index-1]={current:value});
+  const hook=new Function('useEffect','useRef','useState','setTimeout','clearTimeout',code+';return useManagedConversation;')(
+   effect=>{cleanup??=effect();},useRef,()=>[0,()=>{}],()=>0,()=>{});
+  const target={adapter,sessionId:'s',generation:'g',nativeId:'native',desktopGeneration:1,owner:1};
+  const past={...state,beforeCursor:undefined,messages:[{id:'m1',role:'user',text:'first'}]};
+  const invoke=async(_,args)=>{requests.push(args);
+   const cursor=args.request.data.beforeMessageId;
+   if(cursor==='old')return {...state,receipt:'rejected',expiredCursor:'old'};
+   if(cursor==='transport')throw Error('connection unavailable');
+   if(cursor==='other')return {...state,receipt:'rejected',expiredCursor:'stale-reply'};
+   return cursor?past:state;
+  };
+  const render=()=>{index=0;return hook(target,invoke);};render();await tick();
+  assert.deepEqual(await render().readEarlier('m2'),past,adapter);
+  assert.deepEqual(requests.at(-1).request.data,{nativeId:'native',requestId:null,beforeMessageId:'m2'});
+  assert.deepEqual(await render().readEarlier('old'),{expiredCursor:'old'});
+  assert.equal(await render().readEarlier('other'),null);
+  assert.equal(await render().readEarlier('transport'),null);cleanup();
  }
 });

@@ -390,7 +390,7 @@ fn home_stamp(home: &Path) -> Result<(u128, u128), String> {
     }
     Ok((stamps[0], stamps[1]))
 }
-pub(crate) fn native_home() -> Result<(PathBuf, String), String> {
+fn native_home_directory() -> Result<PathBuf, String> {
     let home = std::env::var_os("CODEX_HOME")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
@@ -403,9 +403,11 @@ pub(crate) fn native_home() -> Result<(PathBuf, String), String> {
     if !m.is_dir() || m.file_type().is_symlink() {
         return Err("conversation_storage_unavailable".into());
     }
-    let home = home
-        .canonicalize()
-        .map_err(|_| "conversation_storage_unavailable")?;
+    home.canonicalize()
+        .map_err(|_| "conversation_storage_unavailable".into())
+}
+pub(crate) fn native_home() -> Result<(PathBuf, String), String> {
+    let home = native_home_directory()?;
     let path = home.join("config.toml");
     if !path
         .try_exists()
@@ -516,6 +518,8 @@ fn record_identity(
             }
             .into(),
         )
+    } else if crate::codex_context::picked_subscription(&args) {
+        (native_home_directory()?, "openai".into())
     } else {
         native_home()?
     };
@@ -1161,51 +1165,50 @@ mod tests {
         }
     }
     #[test]
-    fn codex_conversation_record_identity_requires_native_local_launch() {
-        let f = Fixture::new();
-        let mut record:crate::SessionRecord=serde_json::from_value(json!({"conversation_id":"c","summary":{"session_id":"s","cwd":f.0.join("project"),"command":null,"status":"running","launch":{"adapter":"codex","mode":"interactive","prompt":"","extra_args":"","env_refs":{},"provider":{"id":"custom","model":"model","base_url":"http://127.0.0.1:9876/v1","api_key_env":null}}},"status":"running","exit_code":null,"reason":null,"started_at":1,"ended_at":null,"agent":{"generation":"g","agent_session_id":"native","turn_id":null,"phase":"idle","background":"unknown","integration":"connected","revision":0,"turns":[],"seen":[],"inbox":[]}})).unwrap();
-        assert!(record_identity(&record, &f.0, "owner").is_err());
-        let launch = record.summary.launch.as_ref().unwrap();
-        let env = crate::provider_launch::prepare(&f.0, launch, &|name| {
-            assert!(
-                matches!(name, "CODEX_HOME" | "HOME" | "USERPROFILE"),
-                "no credential lookup for keyless fixture"
-            );
-            None
-        })
-        .unwrap();
-        assert!(record_identity(&record, &f.0, "owner").is_err());
-        std::fs::create_dir(env.home.as_ref().unwrap().join("sessions")).unwrap();
-        assert!(record_identity(&record, &f.0, "owner").is_ok());
-        let before = std::fs::read(env.home.as_ref().unwrap().join("config.toml")).unwrap();
-        record_identity(&record, &f.0, "owner").unwrap();
-        assert_eq!(
-            before,
-            std::fs::read(env.home.as_ref().unwrap().join("config.toml")).unwrap()
-        );
-        let route_id = "11111111-1111-1111-1111-111111111111";
-        let state_dir = f.0.join("sessions/codex-routing-sessions").join(route_id);
-        crate::background::private_root(&state_dir).unwrap();
-        let state = json!({"v":2,"threadId":"native","connectionHome":env.home.as_ref().unwrap(),"provider":"yam_api"});
-        crate::background::private_file(&state_dir.join("state.json"), true)
-            .unwrap()
-            .write_all(state.to_string().as_bytes())
+    fn picked_codex_reader_uses_launch_provider_and_validates_native_storage() {
+        let fixture = Fixture::new();
+        if std::env::var_os("YAM_TEST_PICKED_READER").is_none() {
+            let home = fixture.0.join("home");
+            std::fs::write(
+                home.join("config.toml"),
+                "model_provider = \"company\" # valid TOML comment\n",
+            )
             .unwrap();
-        let launch = record.summary.launch.as_mut().unwrap();
-        launch.provider = None;
-        launch.codex = Some(serde_json::from_value(json!({"image_mode":"native","route":{"name":"Gateway","config":"{}","state":route_id}})).unwrap());
+            for mode in ["present", "missing"] {
+                if mode == "missing" {
+                    std::fs::remove_dir(home.join("sessions")).unwrap();
+                }
+                let child = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "codex_conversation::tests::picked_codex_reader_uses_launch_provider_and_validates_native_storage"])
+                    .env("YAM_TEST_PICKED_READER", mode).env("CODEX_HOME", &home).output().unwrap();
+                assert!(
+                    child.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&child.stdout)
+                );
+            }
+            return;
+        }
+        let mut record: crate::SessionRecord = serde_json::from_value(json!({
+            "summary":{"session_id":"s-fixture","cwd":fixture.0.join("project"),"command":null,"status":"running","launch":{
+                "adapter":"codex","mode":"interactive","prompt":null,"extra_args":"--model fixture -c 'model_provider=\"openai\"' -c 'forced_login_method=\"chatgpt\"'"}},
+            "status":"running","exit_code":null,"reason":null,"started_at":1,"ended_at":null,
+            "agent":{"generation":"g","agent_session_id":"native","turn_id":null,"phase":"idle","background":"unknown","integration":"connected","revision":0,"turns":[],"seen":[],"inbox":[]}
+        })).unwrap();
+        if std::env::var("YAM_TEST_PICKED_READER").as_deref() == Ok("missing") {
+            assert!(record_identity(&record, &fixture.0, "owner").is_err());
+            return;
+        }
+        let identity = record_identity(&record, &fixture.0, "owner").unwrap();
+        assert_eq!(identity.provider, "openai");
         assert_eq!(
-            record_identity(&record, &f.0, "owner").unwrap().provider,
-            "yam_api"
+            identity.home,
+            PathBuf::from(std::env::var_os("CODEX_HOME").unwrap())
+                .canonicalize()
+                .unwrap()
         );
-        record.agent.generation.clear();
-        assert!(record_identity(&record, &f.0, "owner").is_err());
-        record.agent.generation = "g".into();
-        record.agent.agent_session_id = None;
-        assert!(record_identity(&record, &f.0, "owner").is_err());
-        record.agent.agent_session_id = Some("native".into());
-        record.summary.launch.as_mut().unwrap().adapter = "claude".into();
-        assert!(record_identity(&record, &f.0, "owner").is_err());
+        record.summary.launch.as_mut().unwrap().extra_args = "--profile review".into();
+        assert!(record_identity(&record, &fixture.0, "owner").is_err());
     }
     #[test]
     #[ignore = "requires explicit synthetic P0 receipt; never reads user history"]

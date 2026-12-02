@@ -130,22 +130,30 @@ fn executable_candidates<'a>(name: &'a str, path: &'a OsStr) -> impl Iterator<It
 
 fn opencode_v2(path: &OsStr) -> Option<PathBuf> {
     let mut seen = std::collections::HashSet::new();
-    ["opencode", "opencode2"].into_iter()
-        .flat_map(|name| executable_candidates(name, path))
-        .map(|candidate| {
-            #[cfg(windows)]
-            if candidate.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat")) {
-                if let Some(directory) = candidate.parent() {
-                    return directory.join("node_modules/@opencode/cli/bin/opencode.exe");
-                }
+    let candidates = ["opencode", "opencode2"]
+        .into_iter()
+        .flat_map(|name| executable_candidates(name, path));
+    #[cfg(windows)]
+    let candidates = candidates.map(|candidate| {
+        if candidate
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+        {
+            if let Some(directory) = candidate.parent() {
+                return directory.join("node_modules/@opencode/cli/bin/opencode.exe");
             }
-            candidate
-        })
-        .find(|candidate| {
-            candidate.canonicalize().is_ok_and(|identity| seen.insert(identity))
-                && super::agent_bridge::opencode_v2_version(candidate).is_some()
-        })
+        }
+        candidate
+    });
+    let mut candidates = candidates;
+    candidates.find(|candidate| {
+        candidate
+            .canonicalize()
+            .is_ok_and(|identity| seen.insert(identity))
+            && super::agent_bridge::opencode_v2_version(candidate).is_some()
+    })
 }
+
 fn executable(path: &Path) -> bool {
     if !path.is_file() {
         return false;

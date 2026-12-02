@@ -456,6 +456,25 @@ test('Codex catalog uses official model capabilities and reports inaccessible co
  const failed=await routes.codexCatalog({config:routingPolicy,codex:process.execPath,cwd:'/tmp'},{inspect:async()=>{throw Error('login missing');}});
  assert.deepEqual(failed.checkedConnections,[]);
  assert.equal(failed.models.length,0);assert.match(failed.warning,/login missing/);
+ assert.equal(failed.nativeLoginRequired,undefined);
+
+});
+test('official catalog identifies missing ChatGPT login from the structured account reply',async t=>{
+ const {writeFile}=await import('node:fs/promises');
+ const root=await mkdtemp('/tmp/yam-account-fixture-');
+ t.after(()=>rm(root,{recursive:true,force:true}));
+ const cli=join(root,'account.mjs');
+ for(const [accountReply,loginRequired] of [[{result:{account:null}},true],[{result:{account:{type:'apiKey'}}},true],[{result:{}},undefined],[{error:{message:'Sign in to this Codex connection with ChatGPT'}},undefined]]){
+  await writeFile(cli,`#!${process.execPath}
+import {createInterface} from 'node:readline';
+for await (const line of createInterface({input:process.stdin})){
+ const {id,method}=JSON.parse(line);
+ if(id!==undefined)console.log(JSON.stringify({id,...(method==='initialize'?{result:{}}:${JSON.stringify(accountReply)})}));
+}`,{mode:0o700});
+  const reply=await routes.codexCatalog({config:routingPolicy,codex:cli,cwd:root});
+  assert.equal(reply.nativeLoginRequired,loginRequired);
+  assert.deepEqual(reply.models,[]);
+ }
 });
 test('independent Codex homes cannot overlap the canonical effective native home',async t=>{
  const root=await mkdtemp('/tmp/yam-home-isolation-'),previous=process.env.CODEX_HOME;

@@ -14,7 +14,7 @@ import {projectLaunchFields} from '../src/launch-templates.ts';
 import {shellStartError} from '../src/shell-launch.ts';
 import * as layout from '../src/terminal-layout.ts';
 import {cliInstaller} from '../src/cli-setup.ts';
-import {usesNativeConversation} from '../src/managed-conversation.ts';
+import {launchOpening,nativeConversationArgs,usesNativeConversation} from '../src/managed-conversation.ts';
 import * as sessionActions from '../src/session-actions.ts';
 
 const raw=readFileSync(new URL('../src/App.tsx',import.meta.url),'utf8');
@@ -63,7 +63,7 @@ test('the opening chooser changes the process flag only for CLI conversations',a
  assert.equal(native.launchOpening('codex','','conversation',true),'conversation');
  assert.equal(native.launchOpening('pi','','conversation',false),'conversation');
  assert.equal(native.launchOpening('pi','',null,false),'conversation');
- for(const cli of ['omp','claude','gemini','opencode','dsh'])
+ for(const cli of ['omp','claude','gemini','opencode','dsh','agy'])
   assert.equal(native.launchOpening(cli,'',null,false),'conversation');
  assert.equal(native.launchOpening('codex','',null,true),'conversation');
  assert.equal(native.launchOpening('codex','',null,false),'yam');
@@ -113,11 +113,11 @@ test('advanced options uses the launch disclosure style and offers only compatib
  assert.match(select.parent.parent.getText(file),/compatibleSavedConnections\.length\s*>\s*0\s*&&/);
  assert.match(select.getText(file),/compatibleSavedConnections\.map/);
  const connections=nodes(n=>ts.isVariableDeclaration(n)&&n.name.getText(file)==='compatibleSavedConnections')[0];
- const available=new Function('launchTemplateCollection','formAdapter','supportsProvider',`return ${connections.initializer.getText(file)};`);
- const templates=[{id:'connection',provider:{id:'custom'}},{id:'template',provider:null}];
- assert.deepEqual(available({templates},'shell',providers.supportsProvider),[]);
- assert.deepEqual(available({templates:[]},'codex',providers.supportsProvider),[]);
- assert.deepEqual(available({templates},'codex',providers.supportsProvider),[templates[0]]);
+ const available=new Function('launchTemplateCollection','formAdapter','supportsProvider','isProviderConfig',`return ${connections.initializer.getText(file)};`);
+ const templates=[{id:'connection',adapter:'codex',provider:providers.providerPreset('magpie').provider},{id:'template',provider:null}];
+ assert.deepEqual(available({templates},'shell',providers.supportsProvider,providers.isProviderConfig),[]);
+ assert.deepEqual(available({templates:[]},'codex',providers.supportsProvider,providers.isProviderConfig),[]);
+ assert.deepEqual(available({templates},'codex',providers.supportsProvider,providers.isProviderConfig),[templates[0]]);
  const css=rawReadFileSync(new URL('../src/App.css',import.meta.url),'utf8');
  assert.match(css,/\.launch-dialog :is\(\.launch-preflight,\.advanced-options\) > summary\s*\{[^}]*color:\s*var\(--text\)/);
 });
@@ -307,6 +307,22 @@ test('explicitly saving application defaults replaces an older remembered connec
  assert.equal(readLastConnection(localStorage,'codex',null),null);
 });
 
+test('saving default AGY settings and opening a fresh dialog preserves conversation and connection',async()=>{
+ const {launchForModel}=await import('../src/model-launch.ts');
+ const values=new Map(),localStorage={getItem:key=>values.get(key)??null,setItem:(key,value)=>values.set(key,value)};
+ for(const selection of [launchForModel('agy/fixture-model',[]),{adapter:'agy',extra_args:'',provider:providers.providerPreset('agy-gemini-api','agy').provider}])for(const opening of ['conversation','yam']){
+  let defaults,next,requested;
+  const formLaunch={...draft,...selection,extra_args:nativeConversationArgs(selection.extra_args,opening==='conversation')};
+  await callback('saveLaunchDefaults',{formLaunch,sessionTerminal:opening,projectLaunchFields,localStorage,invoke:async(_command,args)=>assert.equal(args.defaults.extra_args,formLaunch.extra_args),setGlobalLaunchDefaults:value=>defaults=value,setLaunchDefaultsNotice(){}})();
+  const fresh=callback('newSession',{globalLaunchDefaults:defaults,adapters:[{id:'agy',available:true}],readPreference:(key,fallback)=>JSON.parse(localStorage.getItem(key)??JSON.stringify(fallback)),supportsProvider:providers.supportsProvider,localStorage,cancelLayoutRestore(){},cancelProjectPreview(){},setProjectLaunchEdits(){},setLaunchDraft:value=>next=value,setSessionTerminal:value=>requested=value,setError:reason=>{if(reason)assert.fail(reason);},launchDialog:{current:null}});
+  fresh('/fixture');
+  assert.equal(next.adapter,'agy');
+  assert.deepEqual(next.provider,selection.provider);
+  assert.equal(nativeConversationArgs(next.extra_args,false),selection.extra_args);
+  assert.equal(launchOpening(next.adapter,next.extra_args,requested,false),opening);
+ }
+});
+
 test('editing trusted fields keeps the effective draft rather than reviving hidden manual values',()=>{
  const effective={...draft,adapter:'claude',provider:providers.providerPreset('claude-api').provider};
  let manual={...draft,provider:null},edits={};
@@ -431,7 +447,7 @@ test('launch explanation uses resolved routing or fixed model without leaking pr
  const render=await launchSummaryFixture(),launch={adapter:'codex',extra_args:'--model deepseek -c model_reasoning_effort="high"'},label='Codex';
  assert.match(render({launch,label}),/Codex executes.*Fixed model: deepseek.*high.*Inherited CLI configuration/);
  const provider={id:'custom',model:'deepseek-v4',base_url:'http://127.0.0.1:3425/v1',api_key_env:'PRIVATE_API_KEY'};
- const fixed=render({launch:{...launch,provider},label});assert.match(fixed,/Fixed model: deepseek-v4.*Local gateway/);assert.doesNotMatch(fixed,/PRIVATE_API_KEY|127.0.0.1/);
+ const fixed=render({launch:{...launch,extra_args:launch.extra_args.split(" ").slice(2).join(" "),provider},label});assert.match(fixed,/Fixed model: deepseek-v4.*Local gateway/);assert.doesNotMatch(fixed,/PRIVATE_API_KEY|127.0.0.1/);
  const routingConfig=JSON.stringify({connections:{native:{native:true,billing:'subscription',home:'/private/me'},local:{gateway:true,billing:'paid',baseUrl:'http://127.0.0.1:3425'},unused:{billing:'paid',apiKeyEnv:'SECRET'}},classifiers:['native/a'],executionGroups:[{small:'local/deepseek',strong:'native/sol'}]});
  const routed=render({launch,label,routingName:'Daily development',routingConfig});assert.match(routed,/Automatic routing · Daily development.*Routing channels: ChatGPT subscription.*Local gateway/);assert.doesNotMatch(routed,/Fixed model:|private|SECRET|API connection/);
  assert.match(render({launch:{adapter:'pi',extra_args:'--yam-billing subscription'},label:'Pi',routingName:'Pi policy'}),/Pi executes.*Automatic routing · Pi policy.*Subscription only/);
@@ -458,4 +474,211 @@ for(const preferred of ['codex','claude'])test(`unavailable preferred ${preferre
  let next;const calls=[];const adapters=[{id:'codex',available:preferred!=='codex'},{id:'claude',available:preferred!=='claude'},{id:'shell',available:true}];
  callback('newSession',{globalLaunchDefaults:{...draft,adapter:preferred},adapters,readPreference:(key,fallback,valid)=>valid(preferred)?preferred:fallback,readLastConnection:()=>null,supportsProvider:()=>false,localStorage:{},cancelLayoutRestore(){},cancelProjectPreview(){},setProjectLaunchEdits(){},setLaunchDraft:v=>next=v,setError(){},invoke:(...v)=>calls.push(v),launchDialog:{current:null}})('/project');
  assert.equal(next.adapter,preferred);assert.deepEqual(calls,[]);
+});
+
+test('model launch uses connection identity, retains explicit API routes and rejects ambiguous input',async()=>{
+ const {launchForModel}=await import('../src/model-launch.ts');
+ const native=launchForModel('agy/gemini-example',[]);assert.equal(native.adapter,'agy');assert.ok(native.extra_args.includes('gemini-example'));assert.equal(native.provider,null);
+ assert.equal(launchForModel('codex/gpt-example',[]).adapter,'codex');
+ const provider={id:'custom',base_url:'http://127.0.0.1:3425',api_key_env:null,model:'gemini-example'};
+ const template={id:'gateway',name:'Magpie',adapter:'claude',mode:'interactive',provider};
+ assert.deepEqual(launchForModel('saved/gateway',[template]).provider,provider);
+ assert.equal(launchForModel('saved/gateway',[template]).adapter,'claude');
+ for(const invalid of ['gemini-example','agy/--other','codex/foo --other','saved/missing','google/gemini-example'])
+  assert.throws(()=>launchForModel(invalid,[template]));
+});
+
+test('reopening an explicitly selected Antigravity model keeps its native arguments in a terminal',async()=>{
+ const {launchForModel}=await import('../src/model-launch.ts');
+ const {launchOpening,supportsLaunchConversation}=await import('../src/managed-conversation.ts');
+ const {extra_args}=launchForModel('agy/gemini-example',[]);
+ assert.equal(launchOpening('agy',extra_args,null,false),'yam');
+ assert.equal(supportsLaunchConversation('agy',false,extra_args),true);
+ assert.equal(launchOpening('agy',extra_args,'conversation',false),'conversation');
+ assert.equal(supportsLaunchConversation('agy',false,extra_args+' --conversation other'),false);
+ assert.equal(launchOpening('agy','',null,false),'conversation');
+});
+
+test('Pi API and Magpie model names retain their full provider namespace when chosen from the catalog',async()=>{
+ const {launchForModel}=await import('../src/model-launch.ts');
+ for(const id of ['openai/gpt-example','magpie/google/gemini-example']){
+  const launch=launchForModel('pi/'+id,[]);assert.equal(launch.adapter,'pi');
+  const {parseNativeModelDefaults}=await import('../src/pi-routing.ts');
+  assert.equal(parseNativeModelDefaults('pi',launch.extra_args).model,id);
+ }
+ for(const id of ['pi/yam-gateway/no-endpoint','pi/yam-codex/subscription','pi/google','pi/magpie/--bad --provider'])
+  assert.throws(()=>launchForModel(id,[]));
+});
+
+test('selecting a model replaces stale launch credentials, route and parameters before opening the indicated terminal',async()=>{
+ const {launchForModel}=await import('../src/model-launch.ts');
+ const f=formFixture({...draft,adapter:'codex',provider:providers.providerPreset('deepseek').provider});
+ const updates=[];
+ callback('chooseTerminalModel',{...f.bindings,launchForModel,launchTemplateCollection:{templates:[]},setRoutingPolicySelection:v=>updates.push(v),
+  setLaunchPolicySnapshot(){},setLaunchConnectionNotice(){},setSessionTerminal:v=>updates.push(v)})('agy/gemini-fixture');
+ assert.equal(f.state.draft.adapter,'agy');assert.equal(f.state.draft.provider,null);assert.ok(!f.state.draft.extra_args.includes('--verbose'));
+ assert.equal(f.state.draft.command,null);assert.deepEqual(updates,['','yam']);
+});
+
+test('launch model catalogs retain available models, surface partial warnings and refresh after retry',async()=>{
+ const {loadLaunchModelCatalog}=await import('../src/model-launch.ts');
+ let healthy=false;
+ const invoke=async command=>{
+  if(command==='antigravity_models'){if(!healthy)throw Error('offline');return ['google-model'];}
+  if(command==='codex_routing_catalog')return healthy?{models:[{key:'yam-codex/gpt-model',billing:'subscription'}]}:{models:[],warning:'secret native diagnostic',nativeLoginRequired:true,checkedConnections:[]};
+  return {models:[{key:'custom/model',billing:'api'}],warning:healthy?null:'gateway unreachable'};
+ };
+ const first=await loadLaunchModelCatalog('/fixture',invoke);
+ assert.deepEqual(first.keys,['pi/custom/model']);
+ assert.deepEqual(first.errors,['Antigravity','Sign in to the official Codex CLI with codex login, then retry the model list.','Pi']);
+ assert.doesNotMatch(JSON.stringify(first),/secret native diagnostic|gateway unreachable/);
+ const rawPicker=rawReadFileSync(new URL('../src/LaunchModelPicker.tsx',import.meta.url),'utf8');
+ const picker=ts.createSourceFile('LaunchModelPicker.tsx',rawPicker,ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
+ const renderSource=picker.statements.find(node=>ts.isFunctionDeclaration(node)&&node.name?.text==='LaunchModelPicker').getText(picker).replace(/^export /,'');
+ const React=await import('react'),{renderToStaticMarkup}=await import('react-dom/server');
+ const {t,setLocale}=await import('../src/i18n.ts');
+ const {launchModelRows}=await import('../src/model-launch.ts');
+ const component=new Function('React','useState','useEffect','Select','t','launchModelRows','connectionDetails',ts.transpileModule(renderSource,{compilerOptions:{jsx:ts.JsxEmit.React,target:ts.ScriptTarget.ESNext}}).outputText+';return LaunchModelPicker;');
+ const render=(launch={adapter:'shell'})=>{
+  const state=[true,0,first];
+  const Picker=component(React,()=>[state.shift(),()=>{}],()=>{},({children})=>React.createElement('select',null,children),t,launchModelRows,providers.connectionDetails);
+  return renderToStaticMarkup(React.createElement(Picker,{launch,templates:[]}));
+ };
+ try{
+  setLocale('en');assert.match(render(),/Sign in to the official Codex CLI with codex login/);
+  const provider={id:'custom',model:'saved-model',base_url:'http://127.0.0.1:3425/v1',api_key_env:null};
+  assert.match(render({adapter:'codex',provider,extra_args:'--model actual-model'}),/Choose terminal by model · actual-model/);
+  setLocale('zh-CN');assert.match(render(),/在终端运行 codex login/);
+ }finally{setLocale('en');}
+ const general=await loadLaunchModelCatalog('/fixture',async command=>command==='antigravity_models'?[]:{models:[],warning:'Sign in to this Codex connection with ChatGPT'});
+ assert.deepEqual(general.errors,['Codex','Pi']);
+ const older=await loadLaunchModelCatalog('/fixture',async command=>command==='antigravity_models'?[]:command==='codex_routing_catalog'?{models:[],checkedConnections:[],warning:'yam-codex: Sign in to this Codex connection with ChatGPT'}:{models:[]});
+ assert.deepEqual(older.errors,[first.errors[1]]);
+ healthy=true;
+ assert.deepEqual(await loadLaunchModelCatalog('/fixture',invoke),{keys:['agy/google-model','codex/gpt-model','pi/custom/model'],errors:[]});
+});
+
+test('migrating a Gemini preference requires a known Antigravity-capable owner',()=>{
+ let next;
+ const gemini={id:'gemini',available:true};
+ for(const [adapters,expected] of [
+  [[], 'gemini'],
+  [[gemini,{id:'agy',available:false,owner_unsupported:true}], 'gemini'],
+  [[gemini,{id:'agy',available:true,owner_unsupported:false}], 'agy'],
+ ]) {
+ callback('newSession',{globalLaunchDefaults:{...draft,adapter:'gemini',extra_args:''},adapters,readPreference:()=> 'gemini',readLastConnection:()=>null,supportsProvider:()=>false,localStorage:{},cancelLayoutRestore(){},cancelProjectPreview(){},setProjectLaunchEdits(){},setLaunchDraft:v=>next=v,setError(){},launchDialog:{current:null}})('/project');
+ assert.equal(next.adapter,expected);
+ }
+});
+
+test('new Antigravity sessions can switch between the Google account and an isolated Gemini endpoint',async()=>{
+ const {launchForModel}=await import('../src/model-launch.ts');
+ const account=launchForModel('agy/same',[]), f=formFixture({...draft,...account});
+ callback('changeProvider',f.bindings)('isolated');
+ assert.equal(f.state.draft.adapter,'agy');assert.equal(f.state.draft.provider.id,'gemini');
+ assert.equal(f.state.draft.extra_args,'');
+ callback('changeProvider',{...f.bindings,formLaunch:f.state.draft})('inherited');
+ assert.equal(f.state.draft.provider,null);
+ const binding=nodes(n=>ts.isJsxSelfClosingElement(n)&&n.tagName.getText(file)==='LaunchModelPicker',launchDialog)[0];
+ const select=attribute(binding,'onDelegate').expression.getText(file);
+ const {setPiDelegate,readPiDelegate}=await import('../src/model-launch.ts');
+ let updated;const target={adapter:'agy',model:'same',provider:null};
+ new Function('formLaunch','editLaunch','setError','setPiDelegate','return ('+select+')')(
+  {extra_args:'--thinking high'},v=>updated=v,reason=>assert.equal(reason,null),setPiDelegate)(target);
+ assert.deepEqual(readPiDelegate(updated.extra_args),target);
+});
+
+test('Codex connection controls carry display flags when switching from the account to Magpie',async()=>{
+ const {launchForModel,apiConnectionArgs}=await import('../src/model-launch.ts');
+ const account=launchForModel('codex/gpt-example',[]), f=formFixture({...draft,...account,extra_args:account.extra_args+' --no-alt-screen'});
+ callback('changeProvider',{...f.bindings,apiConnectionArgs})('magpie');
+ assert.equal(f.state.draft.provider.id,'custom');
+ assert.equal(f.state.draft.extra_args,'--no-alt-screen');
+
+ const saved=nodes(n=>ts.isJsxElement(n)&&attribute(n,'aria-label')?.getText(file).includes('Saved connections'),launchDialog)[0];
+ assert.ok(saved);
+ const onChange=attribute(saved,'onChange').expression.getText(file);
+ const gateway={...f.state.draft.provider,model:'from-saved-connection'};
+ let selection;
+ new Function('compatibleSavedConnections','formAdapter','formLaunch','editLaunch','apiConnectionArgs','nativeConversationArgs','usesNativeConversation','return ('+onChange+')')(
+  [{id:'gateway',provider:gateway}],'codex',{...draft,...account,extra_args:account.extra_args+' --no-alt-screen'},value=>selection=value,apiConnectionArgs,()=>'',()=>false)({target:{value:'gateway'}});
+ assert.deepEqual(selection,{provider:gateway,extra_args:'--no-alt-screen'});
+});
+
+test('a remembered Antigravity CLI never adopts a Claude-protocol Gemini gateway default',()=>{
+ const gateway=providers.providerPreset('gemini-claude').provider;
+ let next;
+ callback('newSession',{globalLaunchDefaults:{...draft,adapter:'claude',provider:gateway},adapters:[{id:'agy',available:true}],readPreference:()=> 'agy',
+  readLastConnection:(_s,_a,fallback)=>fallback,supportsProvider:providers.supportsProvider,
+  cancelLayoutRestore(){},cancelProjectPreview(){},setProjectLaunchEdits(){},setLaunchDraft:value=>next=value,setError(){},launchDialog:{current:null}})('/project');
+ assert.equal(next.adapter,'agy');
+ assert.equal(next.provider,null);
+});
+
+test('switching CLI to a saved Codex gateway discards the previous CLI model',()=>{
+ const provider={id:'custom',base_url:'http://127.0.0.1:3425/v1',model:'gateway-model',api_key_env:null};
+ const f=formFixture({...draft,adapter:'claude',extra_args:'--model former-model --no-alt-screen'});
+ callback('changeAdapter',{...f.bindings,readLastConnection:()=>provider})('codex');
+ assert.equal(f.state.draft.provider.model,'gateway-model');
+ assert.equal(f.state.draft.extra_args,'--no-alt-screen');
+});
+
+test('the default reasoning control cannot replace a selected Codex account model',async()=>{
+ const {launchForModel,editableLaunchArgs,replaceLaunchArgs}=await import('../src/model-launch.ts');
+ const {buildNativeModelArgs}=await import('../src/pi-routing.ts');
+ const launch=launchForModel('codex/gpt-example',[]);
+ const control=nodes(n=>ts.isJsxSelfClosingElement(n)&&n.tagName.getText(file)==='NativeModelDefaults',launchDialog)[0];
+ const bindings={formAdapter:'codex',formLaunch:launch,editableLaunchArgs,replaceLaunchArgs};
+ const prop=(name,extra={})=>new Function(...Object.keys({...bindings,...extra}),'return ('+attribute(control,name).expression.getText(file)+')')(...Object.values({...bindings,...extra}));
+ assert.equal(prop('modelLocked'),true);
+ const args=prop('args');
+ assert.equal(args,'');
+ let changed;
+ prop('onChange',{editLaunch:next=>changed=next})(buildNativeModelArgs('codex',args,{model:'',effort:'high'}));
+ assert.equal(changed.extra_args,launch.extra_args+` -c 'model_reasoning_effort="high"'`);
+});
+
+test('switching back to AGY recalls the selected account model from a prior conversation launch',async()=>{
+ const {launchForModel,rememberModelChoice}=await import('../src/model-launch.ts');
+ const generations=new Map(),localStorage={getItem:key=>generations.get(key)??null,setItem:(key,value)=>generations.set(key,value)};
+ const account=launchForModel('agy/same',[]);
+ rememberModelChoice(localStorage,{...account,extra_args:account.extra_args+' --yam-chat'});
+ const f=formFixture(draft);
+ callback('changeAdapter',{...f.bindings,localStorage,readLastConnection:()=>null,openingChoice:'conversation'})('agy');
+ assert.equal(f.state.draft.extra_args,account.extra_args+' --yam-chat');
+});
+
+test('picking a different Codex model keeps sandbox and approval options',async()=>{
+ const {launchForModel,preserveCodexOptions}=await import('../src/model-launch.ts');
+ const first=launchForModel('codex/first',[]);
+ const permissions='--sandbox read-only --ask-for-approval untrusted';
+ const f=formFixture({...draft,...first,extra_args:first.extra_args+' '+permissions});
+ callback('chooseTerminalModel',{...f.bindings,launchForModel,preserveCodexOptions,launchTemplateCollection:{templates:[]},setRoutingPolicySelection(){},setLaunchPolicySnapshot(){},setLaunchConnectionNotice(){},setSessionTerminal(){}})('codex/second');
+ assert.equal(f.state.draft.extra_args,launchForModel('codex/second',[]).extra_args+' '+permissions);
+});
+
+test('managed API launch summaries report the effective native model or a CLI profile',async()=>{
+ const render=await launchSummaryFixture();
+ const provider={id:'custom',base_url:'http://127.0.0.1:3425/v1',api_key_env:null,model:'saved-model'};
+ for(const extra_args of ['--model actual-model','-mactual-model',"-c 'model=\"actual-model\"'"]){
+  assert.match(render({launch:{adapter:'codex',provider,extra_args},label:'Codex'}),/actual-model/);
+  assert.doesNotMatch(render({launch:{adapter:'codex',provider,extra_args},label:'Codex'}),/saved-model/);
+ }
+ const cliPrecedence=render({launch:{adapter:'codex',provider,extra_args:`--model cli-model -c 'model="config-model" # keep'`},label:'Codex'});
+ assert.match(cliPrecedence,/cli-model/);
+ assert.doesNotMatch(cliPrecedence,/config-model/);
+ const profile=render({launch:{adapter:'codex',provider,extra_args:'--profile team'},label:'Codex'});
+ assert.match(profile,/Model selected by CLI configuration/);
+ assert.doesNotMatch(profile,/Fixed model|saved-model/);
+});
+
+test('the ordinary saved connections dropdown keeps legacy Gemini models out of AGY',()=>{
+ const declaration=nodes(node=>ts.isVariableDeclaration(node)&&node.name.getText(file)==='compatibleSavedConnections')[0];
+ const available=new Function('launchTemplateCollection','formAdapter','supportsProvider','isProviderConfig',`return ${declaration.initializer.getText(file)};`);
+ const config=providers.providerPreset('gemini-api').provider;
+ const legacy={id:'legacy',adapter:'gemini',provider:{...config,model:'models/gemini-pro'}};
+ const supported={id:'supported',adapter:'gemini',provider:{...config,model:'gemini-pro'}};
+ const select=adapter=>available({templates:[legacy,supported]},adapter,providers.supportsProvider,providers.isProviderConfig);
+ assert.deepEqual(select('agy'),[supported]);
+ assert.deepEqual(select('gemini'),[legacy,supported]);
 });

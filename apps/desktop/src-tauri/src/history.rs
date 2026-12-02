@@ -4,13 +4,13 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const START_FAILURE_REASON_BYTES: usize = 128;
@@ -31,7 +31,7 @@ static CAPACITY_LOCK: Mutex<()> = Mutex::new(());
 
 pub(crate) struct HistoryStore {
     pub(crate) root: PathBuf,
-    pub(crate) records: Mutex<Vec<SessionRecord>>,
+    pub(crate) records: Arc<Mutex<Vec<SessionRecord>>>,
     pub(crate) pending_start_failures: Mutex<BTreeMap<String, (String, u64)>>,
     pub(crate) revision: AtomicU64,
     pub(crate) instance: String,
@@ -122,6 +122,44 @@ impl Drop for PendingSessionLog {
     }
 }
 
+fn same_resume_launch(left: &SessionSummary, right: &SessionSummary) -> bool {
+    if left.cwd != right.cwd || left.command != right.command || left.ssh != right.ssh {
+        return false;
+    }
+    match (&left.launch, &right.launch) {
+        (Some(left), Some(right)) => {
+            let mut left = left.clone();
+            let mut right = right.clone();
+            left.prompt = None;
+            right.prompt = None;
+            if left.extra_args != right.extra_args {
+                let (Ok(left_args), Ok(right_args)) = (
+                    crate::parse_agent_args(&left.extra_args),
+                    crate::parse_agent_args(&right.extra_args),
+                ) else {
+                    return false;
+                };
+                if left_args != right_args {
+                    return false;
+                }
+                left.extra_args.clear();
+                right.extra_args.clear();
+            }
+            left == right
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn recorded_native_resume_id(record: &SessionRecord) -> Option<&str> {
+    let launch = record.summary.launch.as_ref()?;
+    record.agent.agent_session_id.as_deref().filter(|id| {
+        !record.agent.generation.is_empty()
+            && crate::valid_record_resume_id(launch, &record.agent.generation, id)
+    })
+}
+
 fn execution_order(record: &SessionRecord) -> (u64, Option<u128>, Option<u64>) {
     let mut parts = record.summary.session_id.split('-').skip(1);
     (
@@ -210,7 +248,7 @@ impl HistoryStore {
         }
         let store = Self {
             root,
-            records: Mutex::new(records),
+            records: Arc::new(Mutex::new(records)),
             pending_start_failures: Mutex::new(BTreeMap::new()),
             revision: AtomicU64::new(0),
             instance: next_session_id(),
@@ -281,6 +319,7 @@ impl HistoryStore {
         let records = self.lock_records()?;
         let original = self.get_locked(&records, source)?;
         let conversation = original.conversation_id.as_deref().unwrap_or(source);
+        let native_id = recorded_native_resume_id(&original);
         Ok(records
             .iter()
             .chain(std::iter::once(&original))
@@ -290,11 +329,40 @@ impl HistoryStore {
                     .as_deref()
                     .unwrap_or(&record.summary.session_id)
                     == conversation
+                    && same_resume_launch(&original.summary, &record.summary)
+                    && recorded_native_resume_id(record) == native_id
             })
             .max_by_key(|record| execution_order(record))
             .cloned()
             .unwrap_or(original))
     }
+    #[cfg(unix)]
+    pub(crate) fn record_interactive_launch(
+        &self,
+        session: &str,
+        cwd: &Path,
+        launch: &crate::AgentLaunch,
+        starts_new_conversation: bool,
+    ) -> Result<(), String> {
+        let mut records = self.lock_records()?;
+        let mut next = records.clone();
+        let index = next.iter()
+            .position(|record| record.summary.session_id == session)
+            .ok_or("Terminal history unavailable")?;
+        let record = &mut next[index];
+        record.summary.cwd = cwd.to_string_lossy().into_owned();
+        record.summary.launch = Some(launch.clone());
+        if starts_new_conversation {
+            record.conversation_id = Some(crate::next_session_id());
+        }
+        self.save_locked(&next)?;
+        if next[index].summary.ssh.is_none() {
+            crate::run_changes::note_session_start(&self.instance, &next[index].summary, &next);
+        }
+        *records = next;
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn start_continuation(
         &self,
@@ -358,6 +426,9 @@ impl HistoryStore {
             },
         });
         self.save_locked(&updated)?;
+        if summary.ssh.is_none() {
+            crate::run_changes::note_session_start(&self.instance, summary, &updated);
+        }
         *records = updated;
         Ok(())
     }
@@ -555,6 +626,8 @@ pub(crate) struct InboxPage {
     pub items: Vec<InboxItem>,
     pub next_cursor: Option<PageCursor>,
     pub unread_total: usize,
+    #[serde(default)]
+    pub legacy: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -575,6 +648,8 @@ pub(crate) struct ItemAgent {
 pub(crate) struct HistoryItem {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub previous_runs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related_runs: Vec<String>,
     pub summary: ItemSummary,
     pub status: String,
     pub started_at: u64,
@@ -714,6 +789,7 @@ fn item(record: &SessionRecord) -> HistoryItem {
     let launch = record.summary.launch.as_ref();
     HistoryItem {
         previous_runs: vec![],
+        related_runs: vec![],
         summary: ItemSummary {
             session_id: record.summary.session_id.clone(),
             cwd: record.summary.cwd.clone(),
@@ -763,6 +839,77 @@ pub(crate) fn deletion_history_items(
         .collect()
 }
 
+// The filter contains Git-verified worktree roots. Check the nearest repository
+// boundary so a nested checkout or submodule cannot inherit its parent's inbox.
+fn inbox_worktree_member(
+    cwd: &str,
+    roots: &HashSet<PathBuf>,
+    checked: &mut HashMap<PathBuf, bool>,
+    mut boundary: impl FnMut(&Path, &HashSet<PathBuf>) -> Option<bool>,
+) -> bool {
+    let path = Path::new(cwd);
+    if roots.is_empty() || !path.is_absolute() {
+        return false;
+    }
+    let Ok(path) = fs::canonicalize(path) else {
+        return false;
+    };
+    if !path.is_dir() || !roots.iter().any(|root| path.starts_with(root)) {
+        return false;
+    }
+    let mut visited = Vec::new();
+    let member = path.ancestors().find_map(|directory| {
+        if let Some(&member) = checked.get(directory) {
+            return Some(member);
+        }
+        visited.push(directory);
+        boundary(directory, roots)
+    }).unwrap_or(false);
+    checked.extend(visited.into_iter().map(|directory| (directory.to_owned(), member)));
+    member
+}
+
+fn inbox_worktree_boundary(directory: &Path, roots: &HashSet<PathBuf>) -> Option<bool> {
+    if directory.file_name().is_some_and(|name| name == ".git") {
+        return Some(false);
+    }
+    let marker_path = directory.join(".git");
+    match fs::symlink_metadata(&marker_path) {
+        Ok(_) if !roots.contains(directory) => return Some(false),
+        Ok(marker) if marker.is_symlink() => {
+            return Some(fs::metadata(marker_path).is_ok_and(|target| target.is_dir() || target.is_file()));
+        }
+        Ok(marker) => return Some(marker.is_dir() || marker.is_file()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Some(false),
+    }
+    if directory.join("HEAD").is_file() && directory.join("objects").is_dir() {
+        // A fixture may look like a bare repository. Let Git resolve ambiguous directories.
+        let git = crate::find_executable("git").and_then(|git| {
+            crate::git_context::fixed_git(&git, &std::env::current_dir().ok()?).ok()
+        });
+        let Some(git) = git else { return Some(false) };
+        let Ok(env) = crate::git_context::config_environment() else {
+            return Some(false);
+        };
+        let mut budget = crate::git_context::Budget {
+            deadline: Instant::now() + Duration::from_secs(1),
+            remaining: 4096,
+        };
+        let result = crate::git_context::git_command(
+            &git,
+            directory,
+            &env,
+            &mut budget,
+            &["rev-parse", "--is-inside-work-tree"],
+        );
+        if !result.is_ok_and(|out| out.status.success() && out.stdout.trim_ascii() == b"true") {
+            return Some(false);
+        }
+    }
+    roots.contains(directory).then_some(false)
+}
+
 impl PageRequest {
     fn validate(&self) -> Result<(usize, String), String> {
         let size = self.page_size.unwrap_or(100);
@@ -796,19 +943,18 @@ impl PageRequest {
         context.hash(&mut hash);
         Ok((size, format!("{:016x}", hash.finish())))
     }
-    fn matches(&self, record: &SessionRecord) -> bool {
+    fn matches(&self, record: &SessionRecord, query: &str) -> bool {
         let status = match self.status.as_str() {
             "active" => matches!(record.status.as_str(), "starting" | "running"),
             "attention" => attention(record) || record.status == "failed",
             "" | "all" => true,
             status => record.status == status,
         };
-        let query = self.query.trim().to_lowercase();
         status
             && (query.is_empty()
-                || record.summary.session_id.to_lowercase().contains(&query)
-                || record.summary.cwd.to_lowercase().contains(&query)
-                || title(record).to_lowercase().contains(&query)
+                || record.summary.session_id.to_lowercase().contains(query)
+                || record.summary.cwd.to_lowercase().contains(query)
+                || title(record).to_lowercase().contains(query)
                 || self
                     .matched_session_ids
                     .contains(&record.summary.session_id)
@@ -845,55 +991,43 @@ impl HistoryStore {
             return Err("Invalid history cursor offset".into());
         }
         // Restore changes storage order; generated IDs retain the millisecond/counter order.
-        let mut latest: std::collections::HashMap<&str, &SessionRecord> = Default::default();
+        fn conversation(record: &SessionRecord) -> &str {
+            record.conversation_id.as_deref().unwrap_or(&record.summary.session_id)
+        }
+        let mut groups: std::collections::HashMap<&str, Vec<&SessionRecord>> = Default::default();
+        let mut matching: std::collections::HashMap<&str, &SessionRecord> = Default::default();
+        let query = request.query.trim().to_lowercase();
         for record in records.iter() {
-            let conversation = record
-                .conversation_id
-                .as_deref()
-                .unwrap_or(&record.summary.session_id);
-            let head = latest.entry(conversation).or_insert(record);
-            if execution_order(record) >= execution_order(head) {
-                *head = record;
+            let group = conversation(record);
+            groups.entry(group).or_default().push(record);
+            if request.matches(record, &query) {
+                let result = matching.entry(group).or_insert(record);
+                if execution_order(record) >= execution_order(result) {
+                    *result = record;
+                }
             }
         }
         let mut items = records
             .iter()
             .rev()
             .filter(|record| {
-                latest[record
-                    .conversation_id
-                    .as_deref()
-                    .unwrap_or(&record.summary.session_id)]
-                .summary
-                .session_id
-                    == record.summary.session_id
+                matching.get(conversation(record)).is_some_and(|head| head.summary.session_id == record.summary.session_id)
             })
-            .filter(|record| request.matches(record))
             .skip(offset)
             .take(size + 1)
             .map(|record| {
                 let mut entry = item(record);
-                let conversation = record
-                    .conversation_id
-                    .as_deref()
-                    .unwrap_or(&record.summary.session_id);
-                let mut previous = records
-                    .iter()
-                    .rev()
-                    .filter(|other| {
-                        other.summary.session_id != record.summary.session_id
-                            && other
-                                .conversation_id
-                                .as_deref()
-                                .unwrap_or(&other.summary.session_id)
-                                == conversation
-                    })
-                    .collect::<Vec<_>>();
-                previous.sort_by_key(|other| std::cmp::Reverse(execution_order(other)));
-                entry.previous_runs = previous
-                    .into_iter()
-                    .map(|other| other.summary.session_id.clone())
-                    .collect();
+                let members = groups.get_mut(conversation(record)).expect("group indexed from the same records");
+                members.reverse();
+                members.sort_by_key(|other| std::cmp::Reverse(execution_order(other)));
+                let runs = members.iter().filter(|other| other.summary.session_id != record.summary.session_id)
+                    .map(|other| other.summary.session_id.clone()).collect();
+                if members[0].summary.session_id == record.summary.session_id {
+                    entry.previous_runs = runs;
+                } else {
+                    // Older clients migrate local metadata using only previous_runs.
+                    entry.related_runs = runs;
+                }
                 entry
             })
             .collect::<Vec<_>>();
@@ -942,14 +1076,50 @@ impl HistoryStore {
         Ok(result)
     }
     pub(crate) fn inbox(&self, request: PageRequest) -> Result<InboxPage, String> {
-        let (size, context) = request.validate()?;
+        // Recheck on each page so a new nested checkout still invalidates an older cursor.
+        let mut checked = HashMap::new();
+        self.inbox_with_membership(request, |cwd, roots| {
+            inbox_worktree_member(cwd, roots, &mut checked, inbox_worktree_boundary)
+        })
+    }
+
+    fn inbox_with_membership(
+        &self,
+        request: PageRequest,
+        mut member: impl FnMut(&str, &HashSet<PathBuf>) -> bool,
+    ) -> Result<InboxPage, String> {
+        let (size, mut context) = request.validate()?;
         let filter = request.inbox_filter.as_ref();
+        let mut checked_revision = None;
+        let repository_members =
+            if let Some(paths) = filter.and_then(|f| f.repository_paths.as_ref()) {
+                let roots = paths.iter().map(PathBuf::from).collect();
+                let records = self.lock_records()?;
+                checked_revision = Some(self.revision.load(Ordering::Acquire));
+                let directories: HashSet<_> = records
+                    .iter()
+                    .filter(|r| r.summary.ssh.is_none() && !r.agent.inbox.is_empty())
+                    .map(|r| r.summary.cwd.clone())
+                    .collect();
+                drop(records);
+                let members: BTreeSet<_> = directories
+                    .into_iter()
+                    .filter(|cwd| member(cwd, &roots))
+                    .collect();
+                // A new nested checkout can change this page without a history write.
+                let mut hash = std::collections::hash_map::DefaultHasher::new();
+                members.hash(&mut hash);
+                context.push_str(&format!("-{:016x}", hash.finish()));
+                Some(members)
+            } else {
+                None
+            };
         let records = self.lock_records()?;
-        let revision = format!(
-            "{}:{}",
-            self.instance,
-            self.revision.load(Ordering::Acquire)
-        );
+        let current_revision = self.revision.load(Ordering::Acquire);
+        if checked_revision.is_some_and(|checked| checked != current_revision) {
+            return Err("History cursor expired; reload history".into());
+        }
+        let revision = format!("{}:{}", self.instance, current_revision);
         let offset = request.offset(&revision, &context)?;
         let mut matching = Vec::new();
         let mut unread_total = 0;
@@ -957,8 +1127,8 @@ impl HistoryStore {
             unread_total += unread(record);
             if let Some(filter) = filter {
                 let cwd = &record.summary.cwd;
-                if let Some(paths) = &filter.repository_paths {
-                    if !paths.contains(cwd) {
+                if let Some(paths) = &repository_members {
+                    if record.summary.ssh.is_some() || !paths.contains(cwd) {
                         continue;
                     }
                 } else if let Some(project) = &filter.project {
@@ -1015,6 +1185,7 @@ impl HistoryStore {
             items,
             next_cursor,
             unread_total,
+            legacy: false,
         })
     }
 
@@ -5442,6 +5613,108 @@ mod tests {
     }
 
     #[test]
+    fn history_search_returns_an_older_matching_execution_when_the_group_head_does_not_match() {
+        let history = archive_fixture(5);
+        {
+            let mut records = history.records.lock().unwrap();
+            records[0].summary.cwd = "/older-worktree".into();
+            records[1].summary.cwd = "/newer-worktree".into();
+            records[1].conversation_id = Some("s-00000".into());
+            records[0].status = "failed".into();
+            records[2].status = "failed".into();
+            records[3].conversation_id = Some("s-00002".into());
+            records[4].conversation_id = Some("s-00002".into());
+            history.save_locked(&records).unwrap();
+        }
+        for query in ["s-00000", "older-worktree"] {
+            let page = history.page(PageRequest {query: query.into(), ..Default::default()}).unwrap();
+            assert_eq!(page.items.len(), 1, "{query}");
+            assert_eq!(page.items[0].summary.session_id, "s-00000");
+            assert!(page.items[0].previous_runs.is_empty(), "legacy clients migrate only these IDs");
+            assert_eq!(page.items[0].related_runs, ["s-00001"]);
+        }
+        let page = history.page(PageRequest::default()).unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert!(page.items.iter().all(|item| item.related_runs.is_empty()));
+        assert_eq!(page.items[0].previous_runs, ["s-00003", "s-00002"]);
+        assert_eq!(page.items[1].previous_runs, ["s-00000"]);
+        let request = PageRequest {page_size: Some(1), status: "failed".into(), ..Default::default()};
+        let first = history.page(request.clone()).unwrap();
+        assert_eq!(first.items[0].summary.session_id, "s-00002");
+        assert_eq!(first.items[0].related_runs, ["s-00004", "s-00003"]);
+        let second = history.page(PageRequest {cursor: first.next_cursor, ..request}).unwrap();
+        assert_eq!(second.items[0].summary.session_id, "s-00000");
+        assert!(second.items[0].previous_runs.is_empty());
+        assert_eq!(second.items[0].related_runs, ["s-00001"]);
+        assert!(second.next_cursor.is_none());
+        fs::remove_dir_all(history.root).unwrap();
+    }
+
+    #[test]
+    fn reopen_ignores_legacy_same_lineage_terminals_that_changed_bindings() {
+        let history = archive_fixture(3);
+        let launch: crate::AgentLaunch = serde_json::from_str(include_str!("../../tests/fixtures/picked-codex-launch.json")).unwrap();
+        {
+            let mut records = history.records.lock().unwrap();
+            for record in records.iter_mut() {
+                record.summary.cwd = history.root.to_string_lossy().into();
+                record.summary.launch = Some(launch.clone());
+                record.conversation_id = Some("s-00000".into());
+            }
+            records[2].started_at = u64::MAX;
+            records[2].summary.launch.as_mut().unwrap().extra_args = "--model from-another-connection".into();
+            history.save_locked(&records).unwrap();
+        }
+        assert_eq!(history.latest_terminal("s-00000").unwrap().summary.session_id, "s-00001");
+        assert_eq!(history.latest_terminal("s-00002").unwrap().summary.session_id, "s-00002");
+        fs::remove_dir_all(history.root).unwrap();
+    }
+
+    #[test]
+    fn reopen_stays_on_original_native_thread_after_a_legacy_same_model_new_run() {
+        let history = archive_fixture(3);
+        let launch: crate::AgentLaunch = serde_json::from_str(include_str!("../../tests/fixtures/picked-codex-launch.json")).unwrap();
+        {
+            let mut records = history.records.lock().unwrap();
+            for record in records.iter_mut() {
+                record.summary.cwd = history.root.to_string_lossy().into();
+                record.summary.launch = Some(launch.clone());
+                record.conversation_id = Some("s-00000".into());
+                record.agent.generation = "fixture".into();
+                record.agent.agent_session_id = Some("00000000-0000-4000-8000-000000000001".into());
+            }
+            records[2].started_at = u64::MAX;
+            records[2].agent.agent_session_id = Some("00000000-0000-4000-8000-000000000002".into());
+            history.save_locked(&records).unwrap();
+        }
+        assert_eq!(history.latest_terminal("s-00000").unwrap().summary.session_id, "s-00001");
+        assert_eq!(history.latest_terminal("s-00002").unwrap().summary.session_id, "s-00002");
+        fs::remove_dir_all(history.root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interactive_new_agent_detaches_even_when_model_and_connection_match() {
+        let history = archive_fixture(2);
+        let launch: crate::AgentLaunch = serde_json::from_str(include_str!("../../tests/fixtures/picked-codex-launch.json")).unwrap();
+        {
+            let mut records = history.records.lock().unwrap();
+            for record in records.iter_mut() {
+                record.summary.cwd = history.root.to_string_lossy().into();
+                record.summary.launch = Some(launch.clone());
+                record.conversation_id = Some("s-00000".into());
+            }
+            history.save_locked(&records).unwrap();
+        }
+        history.record_interactive_launch("s-00001", &history.root, &launch, false).unwrap();
+        assert_eq!(history.latest_terminal("s-00000").unwrap().summary.session_id, "s-00001");
+        history.record_interactive_launch("s-00001", &history.root, &launch, true).unwrap();
+        assert_eq!(history.latest_terminal("s-00000").unwrap().summary.session_id, "s-00000");
+        assert_eq!(history.latest_terminal("s-00001").unwrap().summary.session_id, "s-00001");
+        fs::remove_dir_all(history.root).unwrap();
+    }
+
+    #[test]
     fn terminal_reopen_uses_latest_execution_and_never_replays_custom_commands() {
         let history = archive_fixture(3);
         {
@@ -6049,6 +6322,179 @@ mod tests {
         assert_eq!(value["items"][0]["current"], false);
         fs::remove_dir_all(store.root).unwrap();
     }
+    #[test]
+    fn inbox_repository_filter_includes_verified_subdirectories_before_paging() {
+        let store = store(6);
+        let repo = store.root.join("worktree");
+        let nested = repo.join("vendor/other");
+        let sibling = store.root.join("worktree-other");
+        let git_init = |dir: &Path| {
+            fs::create_dir_all(dir).unwrap();
+            assert!(std::process::Command::new("git")
+                .args(["init", "--quiet"])
+                .arg(dir)
+                .status()
+                .unwrap()
+                .success());
+        };
+        git_init(&repo);
+        git_init(&nested);
+        git_init(&sibling);
+        let subdir = repo.join("services/api");
+        fs::create_dir_all(&subdir).unwrap();
+        let paths = [
+            &repo,
+            &subdir,
+            &nested,
+            &sibling,
+            &repo.join("missing"),
+            &repo.join(".git/objects"),
+        ];
+        for (index, record) in store.records.lock().unwrap().iter_mut().enumerate() {
+            record.summary.cwd = paths[index].to_str().unwrap().into();
+            record.agent.inbox.push(agent_events::AgentReceipt {
+                id: format!("receipt-{index}"),
+                revision: 1,
+                arrival_revision: index as u64 + 1,
+                turn_id: "turn".into(),
+                kind: "response_finished".into(),
+                permission_key: None,
+                delivery: "accepted".into(),
+                read: false,
+                error: None,
+            });
+        }
+        let mut request = PageRequest {
+            page_size: Some(1),
+            inbox_filter: Some(InboxFilter {
+                repository_paths: Some(vec![repo.canonicalize().unwrap().to_str().unwrap().into()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let first = store.inbox(request.clone()).unwrap();
+        assert_eq!(first.unread_total, 6);
+        assert_eq!(first.items.len(), 1);
+        assert_eq!(first.items[0].session.summary.cwd, subdir.to_str().unwrap());
+        request.cursor = Some(first.next_cursor.unwrap());
+        let last = store.inbox(request.clone()).unwrap();
+        assert_eq!(last.items[0].session.summary.cwd, repo.to_str().unwrap());
+        assert!(last.next_cursor.is_none());
+        git_init(&subdir);
+        assert!(store
+            .inbox(request.clone())
+            .unwrap_err()
+            .contains("cursor expired"));
+        request.cursor = None;
+        assert_eq!(
+            store.inbox(request).unwrap().items[0].session.summary.cwd,
+            repo.to_str().unwrap()
+        );
+        let fixture = repo.join("fixtures/git-format");
+        fs::create_dir_all(fixture.join("objects")).unwrap();
+        fs::write(fixture.join("HEAD"), "sample fixture").unwrap();
+        let roots = HashSet::from([repo.canonicalize().unwrap()]);
+        assert!(inbox_worktree_member(fixture.to_str().unwrap(), &roots, &mut HashMap::new(), inbox_worktree_boundary));
+        let bare = repo.join("backup.git");
+        assert!(std::process::Command::new("git")
+            .args(["init", "--quiet", "--bare"])
+            .arg(&bare)
+            .status()
+            .unwrap()
+            .success());
+        assert!(!inbox_worktree_member(
+            bare.join("objects").to_str().unwrap(),
+            &roots, &mut HashMap::new(), inbox_worktree_boundary,
+        ));
+        fs::remove_dir_all(store.root).unwrap();
+    }
+
+    #[test]
+    fn inbox_repository_membership_reuses_nearest_ancestor_probes_per_request() {
+        let store = store(0);
+        let repo = store.root.join("worktree");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let parent = repo.join("services/region/team");
+        let directories: Vec<_> = (0..64).map(|i| parent.join(format!("project-{i}"))).collect();
+        for cwd in &directories { fs::create_dir_all(cwd).unwrap(); }
+        let roots = HashSet::from([repo.canonicalize().unwrap()]);
+        let measure = |reuse: bool| {
+            let timer = Instant::now();
+            let mut checked = HashMap::new();
+            let mut probes = 0;
+            for cwd in &directories {
+                if !reuse { checked.clear(); }
+                assert!(inbox_worktree_member(cwd.to_str().unwrap(), &roots, &mut checked, |path, roots| {
+                    probes += 1;
+                    inbox_worktree_boundary(path, roots)
+                }));
+            }
+            (probes, timer.elapsed())
+        };
+        let (uncached, before) = measure(false);
+        let (cached, after) = measure(true);
+        eprintln!("inbox membership: {uncached} → {cached} probes; {before:?} → {after:?}");
+        assert_eq!(uncached, 64 * 5);
+        assert_eq!(cached, 64 + 4);
+        fs::remove_dir_all(store.root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inbox_repository_includes_verified_checkout_with_linked_git_metadata() {
+        let store = store(0);
+        let repo = store.root.join("worktree");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        assert!(std::process::Command::new("git").args(["init", "--quiet"]).arg(&repo).status().unwrap().success());
+        let metadata = store.root.join("git-metadata");
+        fs::rename(repo.join(".git"), &metadata).unwrap();
+        std::os::unix::fs::symlink(&metadata, repo.join(".git")).unwrap();
+        let git = std::process::Command::new("git").current_dir(&repo).args(["rev-parse", "--show-toplevel"]).output().unwrap();
+        assert!(git.status.success());
+        let roots = HashSet::from([PathBuf::from(String::from_utf8(git.stdout).unwrap().trim()).canonicalize().unwrap()]);
+        let child = repo.join("src");
+        assert!(inbox_worktree_member(child.to_str().unwrap(), &roots, &mut HashMap::new(), inbox_worktree_boundary));
+        fs::rename(&metadata, store.root.join("moved")).unwrap();
+        assert!(!inbox_worktree_member(child.to_str().unwrap(), &roots, &mut HashMap::new(), inbox_worktree_boundary));
+        fs::remove_dir_all(store.root).unwrap();
+    }
+
+    #[test]
+    fn inbox_repository_filter_rejects_membership_from_an_older_revision() {
+        let store = store(1);
+        store.records.lock().unwrap()[0]
+            .agent
+            .inbox
+            .push(agent_events::AgentReceipt {
+                id: "first".into(),
+                revision: 1,
+                arrival_revision: 1,
+                turn_id: "turn".into(),
+                kind: "response_finished".into(),
+                permission_key: None,
+                delivery: "accepted".into(),
+                read: false,
+                error: None,
+            });
+        let request = PageRequest {
+            inbox_filter: Some(InboxFilter {
+                repository_paths: Some(vec!["/repo".into()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let result = store.inbox_with_membership(request, |_, _| {
+            let _guard = store
+                .records
+                .try_lock()
+                .expect("repository verification cannot hold the history lock");
+            store.revision.fetch_add(1, Ordering::AcqRel);
+            true
+        });
+        assert!(result.unwrap_err().contains("cursor expired"));
+        fs::remove_dir_all(store.root).unwrap();
+    }
+
     #[test]
     fn inbox_filters_before_paging_and_returns_the_global_unread_total() {
         let store = store(2);

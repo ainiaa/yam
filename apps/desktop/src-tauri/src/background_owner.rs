@@ -107,6 +107,8 @@ pub(crate) fn run() -> Result<(), String> {
                         .map_err(|_| "Terminal query queue exceeded its budget".into())
                 },
             )?);
+            app.state::<crate::SessionManager>().conversation_node.set(node)
+                .map_err(|_| "YAM terminal runtime was already initialized")?;
             *app.state::<crate::SessionManager>()
                 .terminal_runtime
                 .lock()

@@ -159,3 +159,20 @@ test('Claude projects the resolved model and launch effort before any reply text
  assert.deepEqual(state.execution,{model:'claude-resolved',effort:'high',turnId:requestId});
  assert.equal(state.messages.some(message=>message.role==='assistant'),false);
 });
+
+test('Claude history pages older replies and enforces the retained text budget',async()=>{
+ const {createClaudeConversation}=await import('../src-tauri/pi/claude-conversation.mjs');
+ const writes=[],session=createClaudeConversation(nativeId,value=>writes.push(value),()=>{});
+ session.initialize();await session.observe({type:'control_response',response:{request_id:writes[0].request_id,subtype:'success'}});
+ assert.equal(session.handle('conversation-send',{nativeId,requestId,text:'question'}).receipt,'pending');
+ await session.observe({type:'user',session_id:nativeId,uuid:requestId,message:{role:'user',content:[{type:'text',text:'question'}]}});
+ async function append(id,text){await session.observe({type:'assistant',session_id:nativeId,uuid:id,message:{content:[{type:'text',text}]}});}
+ for(let n=0;n<17;n++)await append('reply-'+n,'answer-'+n);
+ const read=beforeMessageId=>session.handle('conversation-state',{nativeId,beforeMessageId});
+ const last=read();assert.equal(last.beforeCursor,'reply-1');assert.deepEqual(read(last.beforeCursor).messages.map(row=>row.text),['question','answer-0']);
+ for(let n=0;n<16;n++)await append('long-'+n,'x'.repeat(4001));
+ const full=read();assert.equal(full.historyLimited,true);assert.equal(full.beforeCursor,undefined);
+ assert.ok(full.messages.every(row=>row.text.length===4000&&row.truncated));
+ assert.equal(read(last.beforeCursor).receipt,'rejected');
+ assert.equal(read(last.beforeCursor).expiredCursor,last.beforeCursor);
+});

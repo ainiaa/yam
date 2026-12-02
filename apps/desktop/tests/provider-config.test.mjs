@@ -1,3 +1,4 @@
+import {apiConnectionArgs} from '../src/model-launch.ts';
 import {englishUiRead} from './fixtures/english-ui-source.mjs';
 const readFileSync=(...args)=>englishUiRead(rawReadFileSync,...args);
 import './fixtures/i18n-test-init.mjs';
@@ -61,7 +62,7 @@ function changeActualCli(adapter,provider,target,previousEdits={}) {
  const body=compileCliChange(readFileSync(new URL('../src/App.tsx',import.meta.url),'utf8'));
  const selected={adapter,provider,edits:previousEdits};
  const formLaunch={adapter,provider,mode:'interactive',extra_args:'--verbose',prompt:'keep prompt'};
- const bindings={readLastConnection:(_storage,_adapter,fallback)=>fallback,localStorage:{},sessionCopy:null,adapter:{id:target},useProjectSettings:false,launchWorktreeAttempt:undefined,launchDirectoryOverride:"/project",formLaunch,formAdapter:adapter,providerPreset,providerChoice,supportsProvider,supportsProcessConversation,usesNativeConversation,routingChoice:'',openingChoice:'yam',setLaunchConnectionNotice:value=>selected.notice=value,setError:value=>selected.error=value,setLaunchDraft:update=>{const next=update({adapter:selected.adapter,provider:selected.provider});selected.adapter=next.adapter;selected.provider=next.provider;},setProjectLaunchEdits:update=>selected.edits=update(selected.edits)};
+ const bindings={apiConnectionArgs,readLastConnection:(_storage,_adapter,fallback)=>fallback,localStorage:{},sessionCopy:null,adapter:{id:target},useProjectSettings:false,launchWorktreeAttempt:undefined,launchDirectoryOverride:"/project",formLaunch,formAdapter:adapter,providerPreset,providerChoice,supportsProvider,supportsProcessConversation,usesNativeConversation,routingChoice:'',openingChoice:'yam',setLaunchConnectionNotice:value=>selected.notice=value,setError:value=>selected.error=value,setLaunchDraft:update=>{const next=update({adapter:selected.adapter,provider:selected.provider});selected.adapter=next.adapter;selected.provider=next.provider;},setProjectLaunchEdits:update=>selected.edits=update(selected.edits)};
  const change=new Function(...Object.keys(bindings),body)(...Object.values(bindings));
  change();return selected;
 }
@@ -139,7 +140,22 @@ test('actual App launch submits a separate DeepSeek connection snapshot',async()
  assert.deepEqual(calls[0].args.launch,{adapter:'codex',mode:'interactive',extra_args:'',prompt:null,provider,codex:{image_mode:'native'}});
 });
 
-test('history exposes previous execution logs within a continued conversation',()=>{const src=readFileSync(new URL('../src/App.tsx',import.meta.url),'utf8');assert.match(src,/record\.previous_runs\.map/);assert.match(src,/onClick=\{\(\)=>void openSession\(id,undefined,undefined,true\)\}/);});
+test('history opens the exact previous or related execution without resuming it',()=>{
+ const source=ts.createSourceFile('App.tsx',readFileSync(new URL('../src/App.tsx',import.meta.url),'utf8'),ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
+ let runList,openRun;
+ const visit=node=>{
+  if(ts.isVariableDeclaration(node)&&node.name.getText(source)==='runs'&&node.initializer?.getText(source).includes('record.previous_runs'))runList=node.initializer.getText(source);
+  if(ts.isJsxAttribute(node)&&node.name.getText(source)==='onClick'&&node.initializer?.expression?.getText(source).includes('openSession(id,undefined,undefined,true)'))openRun=node.initializer.expression.getText(source);
+  ts.forEachChild(node,visit);
+ };
+ visit(source);assert.ok(runList);assert.ok(openRun);
+ const calls=[];
+ const open=new Function('record','openSession',`for(const id of ${runList})(${openRun})();`);
+ const invoke=(...args)=>calls.push(args);
+ open({previous_runs:['older']},invoke);
+ open({related_runs:['newer','previous']},invoke);
+ assert.deepEqual(calls,['older','newer','previous'].map(id=>[id,undefined,undefined,true]));
+});
 
 test('Claude and Gemini API snapshots retain the chosen native runner',()=>{for(const [id,adapter] of [['claude','claude'],['gemini','gemini'],['gemini','claude']]){const v={...launch,adapter,provider:{id,model:'editable-model',base_url:'http://127.0.0.1:3425',api_key_env:null}};assert.equal(isLaunchDefaults(v),true,`${id}/${adapter}`);assert.deepEqual(decodeLaunchTemplates(encodeLaunchTemplates([createLaunchTemplate(id,v,()=>"11111111-1111-4111-8111-111111111111")]))[0].provider,v.provider);}});
 

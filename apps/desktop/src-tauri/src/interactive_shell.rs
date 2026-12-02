@@ -60,6 +60,16 @@ fn configured_launch(
             env_refs: BTreeMap::new(),
         });
     launch.prompt = None;
+    if adapter == "pi" && super::pi_router::launch_options(extra)
+        .any(|(key, _)| key == "--yam-delegate-connection")
+    {
+        let saved = super::parse_agent_args(&launch.extra_args)?;
+        launch.extra_args = super::pi_router::launch_options(&saved)
+            .filter(|(key, _)| *key != "--yam-delegate-connection")
+            .flat_map(|(_, words)| words.iter().map(|word| quote(word)))
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
     if !extra.is_empty() {
         launch.extra_args.push(' ');
         launch
@@ -68,6 +78,32 @@ fn configured_launch(
     }
     if launch.extra_args.len() > 65536 {
         return Err("Agent options are too large".into());
+    }
+    Ok(launch)
+}
+
+fn saved_resume_launch(
+    saved: Option<&super::AgentLaunch>,
+    adapter: &str,
+    extra: &[String],
+) -> Result<super::AgentLaunch, String> {
+    let saved = saved.filter(|launch| launch.adapter == adapter && launch.mode == "interactive")
+        .ok_or("No matching native conversation is available")?;
+    let changes_connection = if adapter == "pi" {
+        super::pi_router::launch_options(extra).any(|(key, _)| {
+            matches!(key, "--model" | "--provider") || key.starts_with("--yam-")
+        })
+    } else {
+        super::has_launch_model_override(adapter, extra)
+    };
+    if changes_connection
+        || !extra.is_empty() && super::codex_context::uses_picked_subscription(saved)
+    {
+        return Err("Resume uses the model and connection selected for this conversation".into());
+    }
+    let launch = configured_launch(Some(saved), adapter, extra)?;
+    if let Some(provider) = &launch.provider {
+        provider.validate(adapter, &launch.extra_args)?;
     }
     Ok(launch)
 }
@@ -219,14 +255,14 @@ fn shell(
 > {
     if !matches!(
         adapter,
-        "pi" | "codex" | "claude" | "gemini" | "opencode" | "omp" | "dsh"
+        "pi" | "codex" | "claude" | "gemini" | "opencode" | "omp" | "dsh" | "agy"
     ) {
         return Err("Unsupported interactive Agent".into());
     }
     let helper = quote(helper.to_str().ok_or("Invalid helper path")?);
     let manifest = quote(manifest.to_str().ok_or("Invalid Agent launch path")?);
     let mut startup=format!("function yam-agent {{ local mode=${{1:-new}}; if (( $# )); then shift; fi; case \"$mode\" in new|resume|recover) ;; *) printf \"Usage: yam-agent new|resume|recover\\n\"; return 2;; esac; {helper} --yam-interactive-agent {manifest} \"$mode\" last -- \"$@\"; }}\n");
-    for name in ["pi", "codex", "claude", "gemini", "opencode", "omp", "dsh"] {
+    for name in ["pi", "codex", "claude", "gemini", "opencode", "omp", "dsh", "agy"] {
         startup.push_str(&format!("function {name} {{ case \"${{1-}}\" in --help|-h|--version|-v|-V) command {name} \"$@\";; *) {helper} --yam-interactive-agent {manifest} new {name} -- \"$@\";; esac; }}\n"));
     }
     startup.push_str(&format!(
@@ -363,10 +399,13 @@ pub(super) fn wrap(
         _ => return Err("Incomplete Agent launch".into()),
     };
     let default_adapter = launch.map_or("pi", |l| l.adapter.as_str());
-    let manifest = LaunchFile {
+    let mut manifest = LaunchFile {
         terminal: terminal.into(),
         initial,
     };
+    if let Some(initial) = manifest.initial.as_mut() {
+        omit_agy_credentials(initial);
+    }
     let bytes = serde_json::to_vec(&manifest).map_err(|e| e.to_string())?;
     if bytes.len() > 2 * 1024 * 1024 {
         return Err("Interactive Agent configuration is too large".into());
@@ -921,6 +960,20 @@ fn native_argument_identity(adapter: &str, builder: &CommandBuilder) -> Option<S
     })
 }
 #[cfg(unix)]
+fn omit_agy_credentials(manifest: &mut Manifest) {
+    if manifest.launch.adapter == "agy" {
+        if let Some(provider) = &manifest.launch.provider {
+            manifest.env.remove("GEMINI_API_KEY");
+            if let Some(name) = &provider.api_key_env {
+                manifest.env.remove(name);
+            }
+            for name in manifest.launch.env_refs.keys() {
+                manifest.env.remove(name);
+            }
+        }
+    }
+}
+#[cfg(unix)]
 fn run(manifest: Manifest, mode: &str, extra: &[String]) -> Result<i32, String> {
     use std::os::unix::process::CommandExt;
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
@@ -960,6 +1013,20 @@ fn run(manifest: Manifest, mode: &str, extra: &[String]) -> Result<i32, String> 
         .current_dir(&cwd)
         .envs(builder.iter_extra_env_as_str())
         .env("YAM_AGENT_RUN", &run);
+    if super::codex_context::uses_picked_subscription(&manifest.launch) {
+        for key in super::codex_context::SUBSCRIPTION_ENV_OVERRIDES { child.env_remove(key); }
+    }
+    if manifest.launch.adapter == "agy" {
+        for key in super::AGY_API_ENV { child.env_remove(key); }
+        if manifest.launch.provider.is_some() {
+            let refs = super::project_config::resolve_env_refs(&manifest.launch.env_refs, &|key| std::env::var(key).ok())?;
+            let environment = super::provider_launch::prepare(&manifest.root, &manifest.launch, &|key| {
+                refs.get(key).cloned().or_else(|| std::env::var(key).ok())
+            })?.with_project_env(&refs);
+            environment.validate_before_spawn()?;
+            environment.apply_command(&mut child);
+        }
+    }
     if manifest.launch.adapter == "omp" {
         super::omp_router::sanitize_process(&mut child);
     }
@@ -1080,7 +1147,7 @@ pub(super) fn entry(argv: &[std::ffi::OsString]) -> Option<Result<i32, String>> 
                 .filter(|s| {
                     matches!(
                         *s,
-                        "pi" | "codex" | "claude" | "gemini" | "opencode" | "omp" | "dsh" | "last"
+                        "pi" | "codex" | "claude" | "gemini" | "opencode" | "omp" | "dsh" | "agy" | "last"
                     )
                 })
                 .ok_or("Invalid Agent adapter")?;
@@ -1883,6 +1950,55 @@ mod lifecycle_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    fn interactive_shell_resume_keeps_last_connection_and_rejects_source_overrides() {
+        let picked: crate::AgentLaunch = serde_json::from_str(include_str!("../../tests/fixtures/picked-codex-launch.json")).unwrap();
+        let resume = saved_resume_launch(Some(&picked), "codex", &[]).unwrap();
+        assert_eq!(resume, picked);
+        assert!(saved_resume_launch(Some(&picked), "codex", &["--profile".into(), "other".into()]).is_err());
+        assert!(saved_resume_launch(None, "codex", &[]).is_err());
+        assert!(saved_resume_launch(Some(&picked), "agy", &[]).is_err());
+        let mut api = picked.clone();
+        api.extra_args.clear();
+        api.provider = Some(serde_json::from_value(serde_json::json!({
+            "id":"deepseek","model":"fixture-model","base_url":"https://fixture.invalid",
+            "api_key_env":"FIXTURE_KEY"
+        })).unwrap());
+        let resumed = saved_resume_launch(Some(&api), "codex", &["--no-alt-screen".into()]).unwrap();
+        assert_eq!(resumed.provider, api.provider);
+        for extra in [vec!["--model", "other"], vec!["-mother"], vec!["--profile=other"],
+            vec!["--config", r#"model="other""#]] {
+            let extra: Vec<_> = extra.into_iter().map(str::to_owned).collect();
+            assert!(saved_resume_launch(Some(&api), "codex", &extra).is_err(), "{extra:?}");
+        }
+
+        assert!(saved_resume_launch(Some(&api), "codex", &["-c".into(), r#"model_provider="openai""#.into()]).is_err());
+    }
+
+    #[test]
+    fn pi_resume_keeps_saved_connection_and_billing_flags() {
+        let saved: crate::AgentLaunch = serde_json::from_value(serde_json::json!({
+            "adapter":"pi","mode":"interactive","extra_args":"--yam-billing subscription","prompt":null
+        })).unwrap();
+        for extra in [vec!["--yam-billing", "configured"], vec!["--provider=api"],
+            vec!["--yam-gateway", "http://127.0.0.1:9000"], vec!["--yam-delegate-connection", "{}"],
+            vec!["--yam-routing-off"]] {
+            let args: Vec<_> = extra.into_iter().map(str::to_owned).collect();
+            assert!(saved_resume_launch(Some(&saved), "pi", &args).is_err(), "{args:?}");
+        }
+        let safe = saved_resume_launch(Some(&saved), "pi", &["--thinking".into(), "low".into()]).unwrap();
+        assert!(safe.extra_args.contains("subscription"));
+        assert!(saved_resume_launch(Some(&saved), "pi", &["--append-system-prompt".into(), "--yam-example".into()]).is_ok());
+
+        let delegate = |model: &str| serde_json::json!({"adapter":"agy","model":model,"provider":null}).to_string();
+        let mut template = saved;
+        template.extra_args.push_str(&format!(" --yam-delegate-connection={}", quote(&delegate("previous"))));
+        let updated = configured_launch(Some(&template), "pi", &["--yam-delegate-connection".into(), delegate("next")]).unwrap();
+        assert!(crate::pi_router::command(std::path::Path::new("pi"), &updated, false).is_ok());
+        assert!(!updated.extra_args.contains("previous"));
+
+    }
+
+    #[test]
     fn interactive_shell_invocations_keep_configuration_without_accumulating_arguments() {
         let template = crate::AgentLaunch {
             omp: None,
@@ -2136,7 +2252,7 @@ pub(super) fn start(
     let _guard = super::worktree_manager::start_guard()?;
     if !matches!(
         adapter,
-        "pi" | "codex" | "claude" | "gemini" | "opencode" | "omp" | "dsh" | "last"
+        "pi" | "codex" | "claude" | "gemini" | "opencode" | "omp" | "dsh" | "agy" | "last"
     ) || !matches!(mode, "new" | "resume")
         || extra.len() > 250
         || extra.iter().any(|s| s.len() > 65536 || s.contains('\0'))
@@ -2178,25 +2294,16 @@ pub(super) fn start(
     }
     super::validate_working_directory(cwd.to_str().ok_or("Invalid Agent directory")?)?;
     super::worktree_manager::prepare_start(&history.root, &cwd, None)?;
-    let mut launch = configured_launch(
-        active
-            ._interactive_assets
-            .as_ref()
-            .unwrap()
-            .launch_template
-            .as_ref(),
-        adapter,
-        &extra,
-    )?;
+    let mut launch = if mode == "resume" {
+        saved_resume_launch(record.summary.launch.as_ref(), adapter, &extra)?
+    } else {
+        configured_launch(
+            active._interactive_assets.as_ref().unwrap().launch_template.as_ref(),
+            adapter,
+            &extra,
+        )?
+    };
     let native = if mode == "resume" {
-        if record
-            .summary
-            .launch
-            .as_ref()
-            .is_none_or(|l| l.adapter != adapter)
-        {
-            return Err("No matching native conversation is available".into());
-        }
         if cwd.canonicalize().map_err(|e| e.to_string())?
             != Path::new(&record.summary.cwd)
                 .canonicalize()
@@ -2314,18 +2421,7 @@ pub(super) fn start(
         &manifest.prepared,
         &mut builder,
     )?;
-    {
-        let mut records = history.lock_records()?;
-        let mut next = records.clone();
-        let record = next
-            .iter_mut()
-            .find(|r| r.summary.session_id == session)
-            .ok_or("Terminal history unavailable")?;
-        record.summary.cwd = cwd.to_string_lossy().into_owned();
-        record.summary.launch = Some(manifest.launch.clone());
-        history.save_locked(&next)?;
-        *records = next;
-    }
+    history.record_interactive_launch(session, &cwd, &manifest.launch, mode == "new")?;
     manifest.argv = builder
         .get_argv()
         .iter()
@@ -2361,6 +2457,7 @@ pub(super) fn start(
             data: "updated".into(),
         },
     );
+    omit_agy_credentials(&mut manifest);
     serde_json::to_value(manifest).map_err(|e| e.to_string())
 }
 

@@ -43,6 +43,6 @@ test('Git review entry always opens Changes after visiting other panels',()=>{
 
 test('closing the workspace keeps Git review mounted while pausing its background reads',()=>{
  let target;function find(node){if(ts.isJsxSelfClosingElement(node)&&node.tagName.getText(source)==='GitChanges')target=node;ts.forEachChild(node,find);}find(source);assert.ok(target);
- assert.match(target.attributes.getText(source),/active=\{projectToolsOpen&&projectToolsTab==="changes"&&!waitingForInboxGitContext\}/);
+ assert.match(target.attributes.getText(source),/active=\{projectToolsOpen&&projectToolsTab==="changes"&&!selectedReceipt&&!waitingForInboxGitContext\}/);
  for(let parent=target.parent;parent&&parent!==dialog;parent=parent.parent)assert.ok(!(ts.isBinaryExpression(parent)&&parent.left.getText(source)==='projectToolsOpen'),'closing must not unmount the selected diff');
 });

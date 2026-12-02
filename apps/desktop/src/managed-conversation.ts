@@ -4,14 +4,14 @@ import {isNativeConversationProgress,type NativeConversationProgress} from "./co
 import type {AgentState} from "./agent-events";
 import type {ConversationInvoke} from "./conversation-view";
 
-export type ManagedConversationTarget={adapter:"pi"|"omp"|"codex"|"claude"|"gemini"|"opencode"|"dsh";sessionId:string;nativeId:string;generation:string;desktopGeneration:number;owner:number};
+export type ManagedConversationTarget={adapter:"pi"|"omp"|"codex"|"claude"|"gemini"|"opencode"|"dsh"|"agy";sessionId:string;nativeId:string;generation:string;desktopGeneration:number;owner:number};
 type Receipt="none"|"pending"|"accepted"|"rejected"|"unknown";
-export type ManagedConversationMessage={id:string;role:"user"|"assistant";text:string;model?:string;provider?:string;effort?:string;durationMs?:number};
+export type ManagedConversationMessage={id:string;role:"user"|"assistant";text:string;model?:string;provider?:string;effort?:string;durationMs?:number;truncated?:boolean;stopReason?:"max_tokens"|"max_turn_requests"|"refusal"};
 type Choice={value:string;label:string};
 type Control={id:string;category:"model"|"effort"|"permission";label:string;value:string;choices:Choice[]};
 type Approval={id:string;title:string;detail:string;choices:Choice[]};
 type NativeTurnExecution={turnId:string;model:string;provider?:string;effort?:string};
-type Reply={nativeId:string;requestId:string|null;receipt:Receipt;ready:boolean;messages:ManagedConversationMessage[];beforeCursor?:string;turnId?:string|null;controls?:Control[];approval?:Approval|null;approvalTooLarge?:boolean;unconfirmedOption?:string;progress?:NativeConversationProgress;execution?:NativeTurnExecution};
+type Reply={nativeId:string;requestId:string|null;receipt:Receipt;ready:boolean;messages:ManagedConversationMessage[];beforeCursor?:string;expiredCursor?:string;historyLimited?:boolean;turnId?:string|null;controls?:Control[];approval?:Approval|null;approvalTooLarge?:boolean;unconfirmedOption?:string;progress?:NativeConversationProgress;execution?:NativeTurnExecution};
 type Key={key:string;shiftKey:boolean;metaKey:boolean;ctrlKey:boolean;altKey:boolean;repeat:boolean;nativeEvent:{isComposing:boolean;keyCode:number}};
 const cliSpace=/\p{White_Space}/u;
 function conversationFlags(args:string){
@@ -40,14 +40,21 @@ export function nativeConversationArgs(args:string,enabled:boolean){
  return args.trim();
 }
 
-export const supportsProcessConversation=(adapter:string)=>["claude","gemini","opencode","dsh"].includes(adapter);
-export const supportsLaunchConversation=(adapter:string,routedCodex:boolean)=>supportsProcessConversation(adapter)||adapter==="pi"||adapter==="omp"||adapter==="codex"&&routedCodex;
+export const supportsProcessConversation=(adapter:string)=>["claude","gemini","opencode","dsh","agy"].includes(adapter);
+export function supportsLaunchConversation(adapter:string,routedCodex:boolean,args=""){
+ if(adapter==="agy"){
+  const native=nativeConversationArgs(args,false);
+  return !native||/^--model [A-Za-z0-9][A-Za-z0-9._-]{0,199} --settings '\{"modelProvider":""\}'$/.test(native);
+ }
+ return supportsProcessConversation(adapter)||adapter==="pi"||adapter==="omp"||adapter==="codex"&&routedCodex;
+}
 export type SessionOpening="yam"|"conversation"|"terminal"|"iterm2";
 
 export function launchOpening(adapter:string,args:string,requested:SessionOpening|null,routedCodex:boolean):SessionOpening{
  if(supportsProcessConversation(adapter)&&usesNativeConversation(args))return "conversation";
- requested??=supportsLaunchConversation(adapter,routedCodex)?"conversation":"yam";
- if(requested==="conversation")return supportsLaunchConversation(adapter,routedCodex)?"conversation":"yam";
+ requested??=adapter==="agy"&&nativeConversationArgs(args,false)?"yam":
+  supportsLaunchConversation(adapter,routedCodex,args)?"conversation":"yam";
+ if(requested==="conversation")return supportsLaunchConversation(adapter,routedCodex,args)?"conversation":"yam";
  return routedCodex?"yam":requested;
 }
 
@@ -75,13 +82,19 @@ export function managedConversationReply(value:unknown,nativeId:string,requestId
   !["none","pending","accepted","rejected","unknown"].includes(result.receipt)||
   !Array.isArray(result.messages)||result.messages.length>16||!result.messages.every(message=>
    message&&typeof message.id==="string"&&["user","assistant"].includes(message.role)&&typeof message.text==="string"&&message.text.length<=4000&&
+   (message.truncated===undefined||typeof message.truncated==="boolean")&&
+   (message.stopReason===undefined||message.role==="user"&&["max_tokens","max_turn_requests","refusal"].includes(message.stopReason))&&
    [message.model,message.provider,message.effort].every(value=>value===undefined||typeof value==="string"&&value.length<=256&&!/[\p{Cc}\p{Cf}]/u.test(value))&&
    (message.durationMs===undefined||Number.isSafeInteger(message.durationMs)&&message.durationMs>=0)))return null;
  const string=(v:unknown,length:number)=>typeof v==="string"&&v.length>0&&v.length<=length;
  const execution=result.execution;
  if(execution!==undefined&&(!execution||!string(execution.turnId,128)||!goodExecutionText(execution.model)||
   [execution.provider,execution.effort].some(entry=>entry!==undefined&&!goodExecutionText(entry))))return null;
- if(result.beforeCursor!==undefined&&(!/^[-_a-z0-9]{1,128}$/i.test(result.beforeCursor)||result.beforeCursor!==result.messages[0]?.id))return null;
+ if(result.expiredCursor!==undefined&&(result.receipt!=="rejected"||typeof result.expiredCursor!=="string"||
+  !result.expiredCursor.length||result.expiredCursor.length>160||/[\p{Cc}\p{Cf}]/u.test(result.expiredCursor)))return null;
+ if(result.historyLimited!==undefined&&typeof result.historyLimited!=="boolean")return null;
+ if(result.beforeCursor!==undefined&&(typeof result.beforeCursor!=="string"||!result.beforeCursor.length||result.beforeCursor.length>160||
+  /[\p{Cc}\p{Cf}]/u.test(result.beforeCursor)||result.beforeCursor!==result.messages[0]?.id))return null;
  if(result.approvalTooLarge!==undefined&&typeof result.approvalTooLarge!=="boolean"||
   result.progress!==undefined&&!isNativeConversationProgress(result.progress)||
   result.unconfirmedOption!==undefined&&!string(result.unconfirmedOption,128))return null;
@@ -247,8 +260,9 @@ export function useManagedConversation(target:ManagedConversationTarget|null,inv
  }
  return {key,state,adapter:target.adapter,
   async readEarlier(beforeMessageId:string){
-   if(target.adapter!=="pi"&&target.adapter!=="omp")return null;
+   if(target.adapter==="codex")return null;
    const page=await request("conversation-state",null,{beforeMessageId});
+   if(page?.receipt==="rejected"&&page.expiredCursor===beforeMessageId)return {expiredCursor:beforeMessageId};
    return page?.receipt==="none"?page:null;
   },
   async send(requestId:string,text:string){
@@ -262,7 +276,7 @@ export function useManagedConversation(target:ManagedConversationTarget|null,inv
   },
   async check(requestId:string){
    const receipt=(await request("conversation-state",requestId))?.receipt;
-   return receipt==="accepted"||receipt==="pending"||["codex","gemini","opencode","dsh"].includes(target.adapter)&&receipt==="rejected"?receipt:"unknown";
+   return receipt==="accepted"||receipt==="pending"||["codex","gemini","opencode","dsh","agy"].includes(target.adapter)&&receipt==="rejected"?receipt:"unknown";
   },
   async interrupt(){return state.turnId?(await request("conversation-interrupt",null,{turnId:state.turnId}))?.receipt??"unknown":"rejected";},
   configure:(option:string,value:string)=>change("conversation-config",{option,value}),

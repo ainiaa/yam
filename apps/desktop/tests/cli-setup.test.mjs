@@ -5,7 +5,9 @@ test('installer definitions are explicit official commands and reject unknown pr
  assert.ok(fs.existsSync(file),'CLI installer definitions exist');const {cliInstaller}=await import(file.href);
  assert.match(cliInstaller('codex').command,/https:\/\/chatgpt.com\/codex\/install.sh/);
  assert.match(cliInstaller('claude').command,/https:\/\/claude.ai\/install.sh/);
- for(const id of ['codex','claude'])assert.match(cliInstaller(id).command,/pipefail/);
+ assert.equal(cliInstaller('agy').name,'Google Antigravity CLI (agy)');
+ assert.ok(cliInstaller('agy').command.includes('https://antigravity.google/cli/install.sh'));
+ for(const id of ['codex','claude','agy'])assert.match(cliInstaller(id).command,/pipefail/);
  assert.equal(cliInstaller('shell'),undefined);assert.equal(cliInstaller('custom; touch /tmp/unsafe'),undefined);assert.equal(cliInstaller('__proto__'),undefined);
 });
 test('npm-only installers declare the Node.js prerequisite on fresh machines',async()=>{

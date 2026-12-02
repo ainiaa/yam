@@ -6,7 +6,7 @@ import {connect} from 'node:net';
 import {createInterface} from 'node:readline';
 import {pathToFileURL} from 'node:url';
 import {serveControls} from './control.mjs';
-import {turnExecution} from './conversation.mjs';
+import {retainedConversationMessages,turnExecution} from './conversation.mjs';
 
 const uuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const textOf=msg=>Array.isArray(msg?.content)?msg.content.filter(block=>block?.type==='text'&&typeof block.text==='string').map(block=>block.text).join('\n'):'';
@@ -17,7 +17,7 @@ const choice=(value,label=value)=>({value,label});
 const permittedModes=[choice('default','Ask'),choice('plan','Plan only'),choice('acceptEdits','Accept edits')];
 
 export function createClaudeConversation(nativeId,write,notify,initialMode='default',initialModel='',initialEffort=''){
- const receipts=new Map(),messages=new Map(),controls=new Map(),init=randomUUID();
+ const receipts=new Map(),transcript=retainedConversationMessages(),controls=new Map(),init=randomUUID();
  const approvals=new Map();
  let ready=false,active=null,initialized=false,configuring=false,model=initialModel,resolvedModel=initialModel,mode=initialMode,models=[],lastExecution;
  async function publish(kind,id,key){
@@ -33,11 +33,7 @@ export function createClaudeConversation(nativeId,write,notify,initialMode='defa
    try{writeControl(subtype,id,values);}catch{finish('unknown');}
   });
  }
- function put(id,role,text){
-  if(typeof id!=='string'||id.length>128||!text)return;
-  messages.set(id,{id,role,text:text.slice(0,4000).toWellFormed()});
-  if(messages.size>16)messages.delete(messages.keys().next().value);
- }
+
  function handle(action,data){
   const requestId=data?.requestId??null;
   const {input,key,...approval}=approvals.values().next().value??{};
@@ -47,8 +43,13 @@ export function createClaudeConversation(nativeId,write,notify,initialMode='defa
   if(models.length)options.unshift({id:'model',category:'model',label:'Model',value:model||'default',choices:modelChoices});
   const reply=receipt=>({nativeId,requestId,receipt,ready:ready&&!active&&!configuring,turnId:active?.id??null,
    execution:active?turnExecution(active.id,resolvedModel,initialEffort):lastExecution,
-   controls:options,approval:approval.id?approval:null,messages:[...messages.values()]});
+   controls:options,approval:approval.id?approval:null,...transcript.page()});
   if(data?.nativeId!==nativeId||requestId!==null&&(typeof requestId!=='string'||!uuid.test(requestId)))return reply('unknown');
+  if(data.beforeMessageId!==undefined){
+   if(action!=='conversation-state'||requestId!==null)return reply('rejected');
+   const page=transcript.page(data.beforeMessageId);
+   return page?{nativeId,requestId,receipt:page.expiredCursor?'rejected':'none',ready:false,...page}:reply('rejected');
+  }
   const previous=receipts.get(requestId);
   if(action==='conversation-state')return reply(previous?.status??(requestId?'unknown':ready?'none':'unknown'));
   if(action==='conversation-config'){
@@ -128,10 +129,10 @@ export function createClaudeConversation(nativeId,write,notify,initialMode='defa
    return;
   }
   if(frame.type==='user'&&frame.uuid===active.id&&frame.message?.role==='user'&&textOf(frame.message)===active.text&&active.status==='pending'){
-   active.status='accepted';put(active.id,'user',active.text);await publish('UserPromptSubmit',active.id);
+   active.status='accepted';transcript.put(active.id,'user',active.text);await publish('UserPromptSubmit',active.id);
   }else if(frame.type==='assistant'&&active.status==='accepted'&&!frame.parent_tool_use_id){
    if(typeof frame.message?.model==='string'&&frame.message.model!=='<synthetic>')resolvedModel=frame.message.model;
-   put(frame.uuid,'assistant',textOf(frame.message));
+   transcript.put(frame.uuid,'assistant',textOf(frame.message));
   }
   else if(frame.type==='result'){
    approvals.clear();

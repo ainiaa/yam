@@ -465,6 +465,7 @@ async function localGatewayModels(connection,signal){
 
 export async function codexCatalog({config,codex,cwd,session,probeModel,signal,onlyConnections},{inspect=openCodexThread,probe=executeAgent}={}){
  const {connections,candidate}=validateCodexPolicy(config),models=[],warnings=[],checkedConnections=[];
+ let nativeLoginRequired=false;
  for(const connection of connections.values()){
   if(onlyConnections&&!onlyConnections.has(connection.name))continue;
   try{
@@ -477,7 +478,11 @@ export async function codexCatalog({config,codex,cwd,session,probeModel,signal,o
     connectionModels.push({key,cli:'codex',name:row.displayName??row.model,levels:row.supportedReasoningEfforts.map(item=>item.reasoningEffort==='none'?'off':item.reasoningEffort),input:row.inputModalities??['text'],context_window:0,billing:connection.billing==='subscription'?'subscription':'api',source:connection.billing==='subscription'?'chatgpt-subscription':undefined});
    }
    models.push(...connectionModels);checkedConnections.push(connection.name);
-  }catch(error){if(signal?.aborted)throw error;warnings.push(connection.name+': '+error.message);}
+  }catch(error){
+   if(signal?.aborted)throw error;
+   if(connection.native&&error.code==='codex_chatgpt_login_required')nativeLoginRequired=true;
+   warnings.push(connection.name+': '+error.message);
+  }
  }
  let verified;
  if(probeModel){
@@ -492,7 +497,7 @@ export async function codexCatalog({config,codex,cwd,session,probeModel,signal,o
    {prompt:'Reply exactly YAM_MODEL_OK. Do not use tools.',mode:'readonly',signal},(file,args,options)=>runProcess(file,[...args.slice(0,-1),...codexConnectionArgs(entry.connection,config.respectSystemProxy),args.at(-1)],{...options,env}));
   verified={ok:result.finalText.trim()==='YAM_MODEL_OK'};
  }
- return {models,checkedConnections,preferred:models.find(model=>model.key.endsWith('/gpt-6.1-sol'))?.key??models[0]?.key??null,warning:warnings.length?warnings.join('; '):null,...verified?{probe:verified}:{}};
+ return {models,checkedConnections,...nativeLoginRequired?{nativeLoginRequired:true}:{},preferred:models.find(model=>model.key.endsWith('/gpt-6.1-sol'))?.key??models[0]?.key??null,warning:warnings.length?warnings.join('; '):null,...verified?{probe:verified}:{}};
 }
 
 export async function classifyNativeTurn({policy,prompt,previousPrompt,previous,signal,task},codex,cwd,session,{classify=classifyCodex,timeout}={}){

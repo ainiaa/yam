@@ -17,12 +17,13 @@ export async function deliver(kind,ctx,turn) {
  if(!address||!token)return;
  if(!/^127\.0\.0\.1:\d+$/.test(address)||!/^[a-f0-9]{64}$/.test(token))throw Error('Invalid YAM event connection');
  const id=basename(ctx.sessionManager.getSessionFile()??'','.jsonl');
+ const capture=process.env.YAM_AGENT_CAPTURE_PROTOCOL==='1'&&['UserPromptSubmit','TurnComplete'].includes(kind)?{capture_until_ms:Date.now()+750}:{};
  await new Promise((resolve,reject)=>{
   const socket=connect({host:'127.0.0.1',port:Number(address.split(':')[1])}),chunks=[];
   socket.setTimeout(1000,()=>socket.destroy(Error('YAM event timeout')));
   socket.on('error',reject);socket.on('data',b=>{chunks.push(b);if(Buffer.concat(chunks).length>128)socket.destroy(Error('Invalid YAM acknowledgement'));});
   socket.on('end',()=>{try{if(JSON.parse(Buffer.concat(chunks).toString()).accepted!==true)throw Error('YAM event not accepted');resolve();}catch(e){reject(e);}});
-  socket.on('connect',()=>socket.end(JSON.stringify({version:1,token,run:process.env.YAM_AGENT_RUN,event:{kind,agent_session_id:id,turn_id:turn??null}})));
+  socket.on('connect',()=>socket.end(JSON.stringify({version:1,token,run:process.env.YAM_AGENT_RUN,...capture,event:{kind,agent_session_id:id,turn_id:turn??null}})));
  });
 }
 function protectSession(pi){
@@ -124,7 +125,7 @@ export default async function install(pi,supportedLevels,Text,native,budgetDepen
   if(m?.role!=='assistant'||!Array.isArray(m.content)||!m.content.some(b=>b.type==='text'&&typeof b.text==='string'&&b.text.trim()))return;
   return {entries:[{type:'custom',customType:replyType,data:{messageId:event.messageEntryId,model:clean(m.provider)&&clean(m.model)?`${clean(m.provider)}/${clean(m.model)}`:null,effort:m.provider==='yam-local'?'off':replyEffort(m.thinkingLevel)}}]};
  });
- for(const name of ['yam-small','yam-medium','yam-strong','yam-classifier','yam-classifier-fallbacks','yam-classifier-billing','yam-classifier-effort','yam-execution-fallbacks','yam-gateway','yam-fixed-model','yam-effort','yam-rules','yam-billing','yam-setup-model'])pi.registerFlag(name,{description:`YAM routing ${name.slice(4)}`,type:'string'});
+ for(const name of ['yam-small','yam-medium','yam-strong','yam-classifier','yam-classifier-fallbacks','yam-classifier-billing','yam-classifier-effort','yam-execution-fallbacks','yam-gateway','yam-fixed-model','yam-delegate-connection','yam-effort','yam-rules','yam-billing','yam-setup-model'])pi.registerFlag(name,{description:`YAM routing ${name.slice(4)}`,type:'string'});
  let taskRules=validateRules(defaultRules),preview=null,decision=null,rulesError=false,workflowRunner=null,workflowReceipt=null;
  const restoreRules=ctx=>{const branch=scopedBranch(ctx),index=branch.findLastIndex(e=>e.type==='custom'&&e.customType===rulesType),saved=branch[index];taskRules=validateRules(saved?saved.data:(effectivePolicy()?.rules??(pi.getFlag('yam-rules')?JSON.parse(pi.getFlag('yam-rules')):(config(ctx).medium?defaultTierRules:defaultRules))));
   if(saved&&!branch.slice(index+1).some(e=>e.type==='custom'&&e.customType===rulesSchemaType)){const legacy=structuredClone(defaultRules);legacy.rules.find(r=>r.task==='review').effort='max';if(JSON.stringify(taskRules)===JSON.stringify(legacy)){taskRules=validateRules(defaultRules);pi.appendEntry(rulesType,taskRules);}}
@@ -1098,7 +1099,7 @@ export default async function install(pi,supportedLevels,Text,native,budgetDepen
   if(selectionError||rulesError)throw Error(selectionError?.message??'Invalid task rules');
   const fixed=preferences?.model&&preferences.model!=='auto'?find(ctx,preferences.model):ctx.model?.provider!=='yam'?ctx.model:null;
   const selectedThinking=currentPreferences().effort==='auto'?undefined:currentPreferences().effort;
-  return {fixedModel:fixed,selectedThinking,rules:taskRules,gateway:currentGateway(),profiles:executionProfiles(ctx)};
+  return {fixedModel:fixed?{...fixed,...connection(fixed)}:null,selectedThinking,rules:taskRules,gateway:currentGateway(),profiles:executionProfiles(ctx)};
  };
  native?.observeExecution?.(value=>{execution=value;changed();});
  const workflowCandidate=(ctx,choice)=>{

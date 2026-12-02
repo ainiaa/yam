@@ -41,3 +41,12 @@ export function modelPresentation(key,model,connections,t){
  }
  return {source,modelId,label:[source,supplier,modelId].filter(Boolean).join(' · ')};
 }
+
+// Only explicitly qualified native connections can choose a different terminal.
+export function nativeModelTarget(key){
+ if(typeof key!=='string')return null;
+ const match=/^(agy|codex)\/([A-Za-z0-9][A-Za-z0-9._-]{0,199})$/.exec(key);
+ return match?{adapter:match[1],model:match[2]}:null;
+}
+
+export const isAgyApiModelId=value=>typeof value==='string'&&/^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(value);

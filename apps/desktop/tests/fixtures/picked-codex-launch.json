@@ -1,0 +1,7 @@
+{
+  "adapter": "codex",
+  "mode": "interactive",
+  "extra_args": "--model gpt-example -c 'model_provider=\"openai\"' -c 'forced_login_method=\"chatgpt\"'",
+  "prompt": null,
+  "provider": null
+}

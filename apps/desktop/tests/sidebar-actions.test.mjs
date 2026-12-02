@@ -427,3 +427,72 @@ test('project storage failure preserves retry and cancel while deleting keeps in
  const bindings={projectDeleteBusyRef:{current:true},projectDeleteRef:ref,setProjectDelete(){},projectDeleteDialog:{current:{close:()=>closed++}}};
  actual('closeProjectDeletion',bindings)();assert.equal(ref.current,h.intent);bindings.projectDeleteBusyRef.current=false;actual('closeProjectDeletion',bindings)();assert.equal(ref.current,null);assert.equal(closed,1);
 });
+
+test('sidebar offers a direct action for the state of each local session',()=>{
+ const action=actual('sidebarWorkflowAction',{});
+ const row=(id,phase,status='running')=>({summary:{session_id:id,cwd:'/worktrees/'+id,adapter:'claude'},status,agent:{phase,integration:'connected'}});
+ assert.equal(action(row('a','working'),true),'');
+ assert.equal(action(row('r','needs_attention'),true),'Review task changes');
+ assert.equal(action(row('b','needs_permission'),true),'Review approval');
+ assert.equal(action(row('c','response_finished'),true),'Review round changes');
+ assert.equal(action(row('d','needs_attention','needs_attention'),true),'Open recovery');
+ assert.equal(action(row('a','working'),false),'Reconnect background');
+ assert.equal(action(row('s','idle','succeeded'),true),'Review recorded output');
+});
+test('sidebar actions use the clicked session and abandon superseded lookups',async()=>{
+ const calls=[],detailVersion={current:1},attentionOperation={current:0},ownerConnectionAvailable={current:{available:true,version:5}};
+ let next;
+ const bindings={terminalMounted:{current:true},detailVersion,attentionOperation,ownerConnectionAvailable,
+  invoke:(name,args)=>{calls.push([name,args.sessionId]);return new Promise(resolve=>next=resolve);},
+  openInboxReceipt:(...args)=>calls.push(['open',args[0].summary.session_id,args[1].id,args[3]]),
+  setError:()=>{},closeInbox:()=>{},openSession:(id)=>{calls.push(['inspect',id]);return false;},
+  sidebarWorkflowAction:actual('sidebarWorkflowAction',{}),reconnectBackground:async()=>{},showConversation:()=>{}};
+ const open=actual('openSidebarWorkflow',bindings);
+ const row={summary:{session_id:'s-other',cwd:'/wt',adapter:'codex'},status:'running',agent:{phase:'response_finished',integration:'connected'}};
+ const entry={id:'g:t:done',kind:'response_finished',turn_id:'t',revision:9};
+ const fresh={...row,summary:{...row.summary,launch:{adapter:'codex'}},agent:{...row.agent,generation:'g',turn_id:'t',inbox:[entry]}};
+ const first=open(row,'Review round changes');next(fresh);await first;
+ assert.deepEqual(calls,[['get_session','s-other'],['open','s-other',entry.id,'changes']]);
+ const late=open(row,'Review round changes');detailVersion.current++;next(fresh);await late;
+ assert.equal(calls.filter(c=>c[0]==='open').length,1);
+ const wrong=open(row,'Review round changes');next({...fresh,summary:{...fresh.summary,session_id:'other'}});await wrong;
+ assert.equal(calls.filter(c=>c[0]==='open').length,1);
+});
+test('sidebar approval opens only the same native request after attaching; recovery inspects only the target',async()=>{
+ const receipt={id:'g:t:PermissionRequest:3',revision:3,turn_id:'t',permission_key:'p',kind:'needs_permission'};
+ const fresh={summary:{session_id:'s',launch:{adapter:'claude'}},status:'running',
+  agent:{generation:'g',turn_id:'t',phase:'needs_permission',integration:'connected',permission_keys:['p'],inbox:[receipt]}};
+ const sessionId={current:null},selectedRecord={current:null},owner={current:{version:1,available:true}};
+ let after=fresh;const opened=[],views=[],calls=[];
+ const bindings={terminalMounted:{current:true},detailVersion:{current:1},attentionOperation:{current:0},
+  ownerConnectionAvailable:owner,sessionId,selectedRecord,setError:()=>{},setInboxOpen:()=>{},
+  invoke:async name=>{calls.push(name);return fresh;},hasProcessConversation:()=>true,showConversation:value=>views.push(value),
+  openSession:async(id,_,valid,recorded)=>{if(!valid())return false;opened.push([id,recorded]);sessionId.current=id;selectedRecord.current=after;return true;},
+  reconnectBackground:async()=>{calls.push('reconnect');owner.current={version:2,available:true};}};
+ const open=actual('openSidebarWorkflow',bindings);
+ await open(fresh,'Review approval');
+ assert.deepEqual(views,[true]);assert.deepEqual(calls,['get_session']);
+ after={...fresh,agent:{...fresh.agent,turn_id:'next',permission_keys:[]}};
+ await open(fresh,'Review approval');assert.deepEqual(views,[true]);
+ Object.assign(owner.current,{available:false});await open(fresh,'Reconnect background');
+ assert.deepEqual(opened.at(-1),['s',true]);assert.deepEqual(views,[true,false]);
+});
+
+test('opening the result from a frozen receipt shows live managed messages or the retained terminal output',()=>{
+ for(const [selectedReceipt,sessionStatus,managed,expected] of [
+  ['g:one:TurnComplete','running',true,['close',true]],
+  ['g:one:TurnComplete','running',false,['close',false]],
+  ['g:one:TurnComplete','stopped',true,['close',false]],
+  [undefined,'running',true,['logs']],
+ ]){
+  const actions=[];
+  const open=actual('openChangeOutput',{
+   selectedReceipt,sessionStatus,session:{launch:{}},hasProcessConversation:()=>managed,
+   terminalStatuses:new Set(['stopped']),setLogSearchOpen:()=>actions.push('logs'),
+   closeProjectTools:()=>actions.push('close'),showConversation:value=>actions.push(value),
+  });
+  open();
+  assert.deepEqual(actions,expected);
+ }
+ assert.match(source,/onReviewOutput=\{openChangeOutput\}/);
+});

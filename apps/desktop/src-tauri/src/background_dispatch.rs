@@ -299,6 +299,12 @@ pub(super) fn dispatch(
                     manager,
                     argument(args, "request")?,
                 )?),
+                "receipt_capture_busy" => {
+                    let session: String = argument(args, "session_id")?;
+                    let receipt: String = argument(args, "receipt_id")?;
+                    let history = manager.history(app)?;
+                    serde_json::to_value(crate::run_changes::receipt_capture_busy(&history, &session, &receipt))
+                }
                 "next_attention" => serde_json::to_value(crate::next_attention(
                     app.clone(),
                     manager,
@@ -692,6 +698,13 @@ pub(super) fn dispatch_with<'a>(
         "background_status" => Ok(serde_json::json!({"pid":std::process::id(),
             "runtime_pid":manager.terminal_runtime.lock().map_err(|_|"Terminal runtime lock poisoned")?.as_ref().and_then(|r|r.process_id().ok()),
             "desktop_connected":manager.desktop_connected.load(Ordering::Acquire) && manager.desktop_focus.lock().map_err(|_|"Desktop focus lock poisoned")?.0.elapsed() < Duration::from_secs(3),
+            "agy_launch_v1":true,
+            "model_connections_v1":true,
+            "picked_codex_subscription_v1":true,
+            "bound_terminal_resume_v1":true,
+            "agy_acp_resume_v1":true,
+            "inbox_filters_v1":true,
+            "receipt_capture_busy_v1":true,
             "ssh_launch_v1":true,
             "zsh_command_reporting_v1":true,
             "project_history_deletion_v1":true,

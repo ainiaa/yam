@@ -115,7 +115,7 @@ export function createNativeCodex(pi,{createStream,getTools,getSystemPrompt,norm
     const images=incoming.flatMap(m=>Array.isArray(m.content)?m.content.filter(b=>b.type==='image'):[]);
     if(images.length&&!agent.capabilities.includes('image_input'))throw nativeError('capability-unavailable','Native Codex cannot read these attachments');
     const data=incoming.filter(m=>m.role!=='system').map(handoffMessage);
-    const roles=!readonly&&process.env.YAM_AGENT_ROUTING_CHILD!=='1'&&Array.isArray(route?.roles)&&!route.roles.some(r=>r?.id==='pi-fixed')?route.roles.flatMap(r=>{
+    const roles=!readonly&&!pi.getFlag?.('yam-delegate-connection')&&process.env.YAM_AGENT_ROUTING_CHILD!=='1'&&Array.isArray(route?.roles)&&!route.roles.some(r=>r?.id==='pi-fixed')?route.roles.flatMap(r=>{
      if(!['pi-small','pi-medium','pi-strong'].includes(r?.id)||r.auth!=='subscription'||typeof r.model!=='string')return [];
      const separator=r.model.indexOf('/'),source=r.model.slice(0,separator),id=r.model.slice(separator+1);
      if(!['yam-codex','openai-codex','openai'].includes(source)||!models.has(id)||!['off','minimal','low','medium','high','xhigh','max','ultra'].includes(r.thinking))return [];

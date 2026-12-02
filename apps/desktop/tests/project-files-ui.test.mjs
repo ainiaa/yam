@@ -97,3 +97,23 @@ test('file panel starts with one title, explicit save and closed maintenance/hel
  assert.match(visibleFileText(f.nodes()[0]),/External conflict/);assert.match(visibleFileText(f.nodes()[0]),/Reload from disk/);
  assert.equal(f.button('Save file').props.disabled,true);assert.equal(f.editor().props.value,'keep mine');f.cleanup();
 });
+test('opening a round file binds subsequent reads and saves to the captured worktree',async()=>{
+ const f=fixture();await f.settle();
+ f.props.request={id:1,sessionId:'s-one',path:'a.txt',line:null,expectedRoot:'/physical/worktree'};
+ f.render();await f.settle();await f.settle();
+ f.editor().props.onChange('edited');f.render();f.editor().props.onSave();await f.settle();
+ const io=f.calls.filter(([name])=>name==='read_project_text'||name==='save_project_text');
+ assert.ok(io.some(([name])=>name==='save_project_text'));
+ for(const [,args] of io)assert.equal(args.expected_root,'/physical/worktree');
+ f.cleanup();
+});
+test('a retargeted worktree alias surfaces a location error without opening the other file',async()=>{
+ const f=fixture();await f.settle();
+ const base=f.props.invoke;
+ f.props.invoke=(command,args)=>command==='read_project_text'?Promise.reject('file_outside_root'):base(command,args);
+ f.props.request={id:2,sessionId:'s-one',path:'a.txt',line:null,expectedRoot:'/first'};
+ f.render();await f.settle();
+ assert.equal(f.editor(),undefined);
+ assert.match(f.text(),/outside the selected session project/);
+ f.cleanup();
+});

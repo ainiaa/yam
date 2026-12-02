@@ -588,7 +588,7 @@ mod tests {
                 pending_start_failures: Default::default(),
                 archive_pending: std::sync::atomic::AtomicBool::new(false),
                 root: root.to_owned(),
-                records: Mutex::new(records),
+                records: Mutex::new(records).into(),
                 revision: std::sync::atomic::AtomicU64::new(0),
                 instance: super::super::next_session_id(),
             }))),

@@ -20,6 +20,50 @@ pub(super) fn set_display_locale<R: tauri::Runtime>(
     builder.env("YAM_PI_DISPLAY_LOCALE", locale);
 }
 
+fn option_takes_value(key: &str) -> bool {
+    matches!(
+            key,
+            "--model"
+                | "--thinking"
+                | "--provider"
+                | "--yam-small"
+                | "--yam-medium"
+                | "--yam-strong"
+                | "--yam-classifier"
+                | "--yam-classifier-fallbacks"
+                | "--yam-classifier-billing"
+                | "--yam-execution-fallbacks"
+                | "--yam-gateway"
+                | "--yam-fixed-model"
+                | "--yam-delegate-connection"
+                | "--yam-effort"
+                | "--yam-rules"
+                | "--yam-billing"
+                | "--tools"
+                | "--skill"
+                | "--append-system-prompt"
+                | "--system-prompt"
+                | "--prompt-template"
+                | "--theme"
+    )
+}
+
+pub(super) fn launch_options(args: &[String]) -> impl Iterator<Item = (&str, &[String])> {
+    let mut remaining = args;
+    std::iter::from_fn(move || {
+        let first = remaining.first()?;
+        let key = first.split('=').next().unwrap_or_default();
+        let count = if option_takes_value(key) && !first.contains('=') {
+            remaining.len().min(2)
+        } else {
+            1
+        };
+        let (option, rest) = remaining.split_at(count);
+        remaining = rest;
+        Some((key, option))
+    })
+}
+
 pub(super) fn command(
     exe: &Path,
     launch: &crate::AgentLaunch,
@@ -36,6 +80,7 @@ pub(super) fn command(
     let mut retained = Vec::new();
     let mut routing_off = false;
     let mut routing_options = false;
+    let mut has_delegate_connection = false;
     let (mut native_model, mut native_thinking, mut controlled_effort) = (false, false, false);
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -69,30 +114,7 @@ pub(super) fn command(
             return Err("Pi session identity and YAM extension are managed by YAM; use native commands inside the session".into());
         }
         // Explicit options with values must stay literal, including values beginning with a dash.
-        let takes_value = matches!(
-            key,
-            "--model"
-                | "--thinking"
-                | "--provider"
-                | "--yam-small"
-                | "--yam-medium"
-                | "--yam-strong"
-                | "--yam-classifier"
-                | "--yam-classifier-fallbacks"
-                | "--yam-classifier-billing"
-                | "--yam-execution-fallbacks"
-                | "--yam-gateway"
-                | "--yam-fixed-model"
-                | "--yam-effort"
-                | "--yam-rules"
-                | "--yam-billing"
-                | "--tools"
-                | "--skill"
-                | "--append-system-prompt"
-                | "--system-prompt"
-                | "--prompt-template"
-                | "--theme"
-        );
+        let takes_value = option_takes_value(key);
         if !takes_value
             && !matches!(
                 key,
@@ -109,6 +131,34 @@ pub(super) fn command(
         let option = value
             .map(String::as_str)
             .or_else(|| arg.split_once('=').map(|(_, value)| value));
+        if key == "--yam-delegate-connection" {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Binding {
+                adapter: String,
+                model: String,
+                #[serde(deserialize_with = "crate::required_nullable")]
+                provider: Option<crate::provider_launch::ProviderConfig>,
+            }
+            if has_delegate_connection {
+                return Err("Choose only one Pi delegation connection".into());
+            }
+            has_delegate_connection = true;
+            let binding: Binding = serde_json::from_str(option.unwrap_or_default())
+                .map_err(|_| "Invalid Pi delegation connection")?;
+            if !matches!(binding.adapter.as_str(), "agy" | "codex") {
+                return Err("Invalid Pi delegation executor".into());
+            }
+            if let Some(provider) = binding.provider {
+                if provider.model != binding.model || binding.adapter == "agy" && provider.id != "gemini" {
+                    return Err("Pi delegation connection differs from the selected model or executor".into());
+                }
+                provider.validate(&binding.adapter, "")?;
+            } else if binding.model.len() > 200 || !binding.model.starts_with(|c:char| c.is_ascii_alphanumeric())
+                || !binding.model.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)) {
+                return Err("Invalid native Pi delegation model".into());
+            }
+        }
         routing_options |= key.starts_with("--yam-")
             || key == "--model"
                 && option.is_some_and(|model| model.split(':').next() == Some("yam/auto"));
@@ -130,7 +180,7 @@ pub(super) fn command(
     b.env("YAM_PI_ROUTING_OFF", if routing_off { "1" } else { "0" });
     b.env("PATH", crate::agent_path());
     b.env("YAM_PI_EXECUTABLE", exe);
-    for name in ["codex", "claude", "gemini"] {
+    for name in ["codex", "claude", "agy", "gemini"] {
         if let Some(path) = crate::find_executable(name) {
             b.env(format!("YAM_{}_EXECUTABLE", name.to_uppercase()), path);
         }
@@ -292,6 +342,33 @@ mod tests {
     fn launch() -> AgentLaunch {
         serde_json::from_value(serde_json::json!({"adapter":"pi","mode":"interactive","extra_args":"--yam-small native/small --yam-strong native/strong","prompt":null})).unwrap()
     }
+    #[test]
+    fn pi_rejects_gemini_models_that_the_agy_connection_cannot_launch() {
+        let binding = serde_json::json!({
+            "adapter":"agy","model":"models/gemini-pro",
+            "provider":{"id":"gemini","model":"models/gemini-pro","base_url":"https://example.invalid","api_key_env":"TEST_KEY"}
+        });
+        let launch: crate::AgentLaunch = serde_json::from_value(serde_json::json!({
+            "adapter":"pi","mode":"interactive","extra_args":format!("--yam-delegate-connection '{binding}'"),"prompt":null
+        })).unwrap();
+        assert!(super::command(Path::new("pi"), &launch, false).is_err());
+    }
+
+    #[test]
+    fn pi_delegate_connection_survives_resume_and_rejects_ambiguous_bindings() {
+        let mut value = launch();
+        let binding = r#"{"adapter":"codex","model":"vendor/m","provider":{"id":"custom","model":"vendor/m","base_url":"http://127.0.0.1:3425","api_key_env":null}}"#;
+        value.extra_args = format!("--yam-delegate-connection '{binding}'");
+        for resuming in [false, true] {
+            let cmd = super::command(Path::new("/fake/pi"), &value, resuming).unwrap();
+            assert!(cmd.get_argv().windows(2).any(|args| args[0] == "--yam-delegate-connection" && args[1] == binding));
+        }
+        for invalid in [format!("{0} {0}", value.extra_args), value.extra_args.replace("custom", "gemini"), value.extra_args.replace("api_key_env", "raw_key")] {
+            value.extra_args = invalid;
+            assert!(super::command(Path::new("/fake/pi"), &value, false).is_err());
+        }
+    }
+
     #[test]
     fn plain_pi_does_not_inject_routing_and_keeps_native_options() {
         let mut launch = launch();

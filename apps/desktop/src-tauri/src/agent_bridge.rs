@@ -15,7 +15,33 @@ struct Wire {
     token: String,
     event: AgentEvent,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    capture_until_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     run: Option<String>,
+}
+fn epoch_millis() -> Option<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_millis()
+        .try_into()
+        .ok()
+}
+
+fn hook_capture_until(mode: Option<&str>, kind: &str, capability: Option<&str>) -> Option<u64> {
+    if capability == Some("1") && mode == Some("--yam-agent-hook")
+        && matches!(kind, "UserPromptSubmit" | "Stop") {
+        epoch_millis()?.checked_add(280)
+    } else {
+        None
+    }
+}
+
+fn capture_deadline(until: Option<u64>) -> Option<std::time::Instant> {
+    let remaining = until?.saturating_sub(epoch_millis()?);
+    // Rust hook senders wait 350 ms. Pi's acknowledged lifecycle callbacks wait one second.
+    (remaining <= 1000)
+        .then(|| std::time::Instant::now() + Duration::from_millis(remaining))
 }
 fn read_wire(reader: impl Read) -> Result<Wire, String> {
     let mut bytes = Vec::new();
@@ -436,11 +462,12 @@ impl Bridge {
                                 .get(&wire.token)
                                 .cloned()
                                 .ok_or("Unknown agent credential")?;
-                            if let Err(error) = store.ingest_agent_run(
+                            if let Err(error) = store.ingest_agent_run_before(
                                 &id,
                                 &generation,
                                 &wire.event,
                                 wire.run.as_deref(),
+                                capture_deadline(wire.capture_until_ms),
                             ) {
                                 if wire.event.kind != "ProcessStart" {
                                     let _ = store.agent_failure(&id, &generation, &error);
@@ -654,10 +681,21 @@ pub(super) fn submit_run(
     event: AgentEvent,
     run: Option<String>,
 ) -> Result<(), String> {
+    send_event(address, token, event, run, None)
+}
+
+fn send_event(
+    address: SocketAddr,
+    token: &str,
+    event: AgentEvent,
+    run: Option<String>,
+    capture_until_ms: Option<u64>,
+) -> Result<(), String> {
     let address = local_address(&address.to_string())?;
     let bytes = serde_json::to_vec(&Wire {
         version: 1,
         token: token.into(),
+        capture_until_ms,
         run,
         event,
     })
@@ -779,7 +817,16 @@ pub(crate) fn helper_entry() -> bool {
                 &std::env::var("YAM_AGENT_ADDRESS").map_err(|_| "Missing agent address")?,
             )?;
             let token = std::env::var("YAM_AGENT_TOKEN").map_err(|_| "Missing agent credential")?;
-            submit(address, &token, event.clone())?;
+            let capture_until_ms = hook_capture_until(
+                mode.as_deref(), &event.kind, std::env::var("YAM_AGENT_CAPTURE_PROTOCOL").ok().as_deref(),
+            );
+            send_event(
+                address,
+                &token,
+                event.clone(),
+                std::env::var("YAM_AGENT_RUN").ok(),
+                capture_until_ms,
+            )?;
             #[cfg(target_os = "macos")]
             if mode.as_deref() == Some("--yam-agent-hook") {
                 crate::codex_outcome::start(&value, &event)?;
@@ -1362,7 +1409,14 @@ pub(super) fn validate_resume(
         environment,
     )?;
     // Native CLI owns profile/account selection; app-server does not apply all TUI options.
-    let provider = if launch.provider.is_none() {
+    let picked_subscription = launch.provider.is_none()
+        && crate::codex_context::picked_subscription(&crate::parse_agent_args(&launch.extra_args)?);
+    let provider = if picked_subscription {
+        if provider != "openai" {
+            return Err("Codex subscription provider changed; resume was not started".into());
+        }
+        "openai"
+    } else if launch.provider.is_none() {
         thread["result"]["thread"]["modelProvider"]
             .as_str()
             .filter(|value| !value.is_empty())
@@ -1559,6 +1613,7 @@ impl Prepared {
         builder
             .get_argv_mut()
             .splice(index..index, self.args.iter().map(std::ffi::OsString::from));
+        builder.env("YAM_AGENT_CAPTURE_PROTOCOL", "1");
         builder.env("YAM_AGENT_ADDRESS", address.to_string());
         builder.env("YAM_AGENT_TOKEN", &self.token);
         builder.env(
@@ -2230,6 +2285,17 @@ mod tests {
     }
 
     #[test]
+    fn capture_deadlines_distinguish_expired_missing_and_out_of_range_hook_samples() {
+        assert_eq!(hook_capture_until(Some("--yam-agent-hook"), "UserPromptSubmit", None), None);
+        assert!(hook_capture_until(Some("--yam-agent-hook"), "UserPromptSubmit", Some("1")).is_some());
+        assert_eq!(hook_capture_until(Some("--yam-agent-notify"), "TurnComplete", Some("1")), None);
+        let now = epoch_millis().unwrap();
+        assert!(capture_deadline(None).is_none());
+        assert!(capture_deadline(Some(now.saturating_sub(1))).is_some_and(|end| end <= std::time::Instant::now()));
+        assert!(capture_deadline(Some(now + 5000)).is_none());
+        assert!(capture_deadline(Some(now + 250)).is_some());
+    }
+    #[test]
     fn wire_size_version_and_fields_are_strictly_validated() {
         assert!(read_wire(valid_wire().as_slice()).is_ok());
         for bytes in [
@@ -2372,6 +2438,7 @@ mod tests {
         prepared
             .install(&mut command, local_address("127.0.0.1:12345").unwrap())
             .unwrap();
+        assert!(command.iter_extra_env_as_str().any(|(key, value)| key == "YAM_AGENT_CAPTURE_PROTOCOL" && value == "1"));
         assert_eq!(
             command.get_argv(),
             &[
@@ -2552,6 +2619,7 @@ mod tests {
             version: 1,
             run: None,
             token: token.clone(),
+            capture_until_ms: None,
             event: AgentEvent {
                 kind: "SessionStart".into(),
                 agent_session_id: "main".into(),
@@ -3027,6 +3095,13 @@ read end
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut launch:crate::AgentLaunch=serde_json::from_value(serde_json::json!({"adapter":"codex","mode":"interactive","extra_args":"--profile review","prompt":null})).unwrap();
         assert!(validate_resume(&exe, &root, id, &launch, None).is_ok());
+        launch.extra_args = r#"--model native-model -c 'model_provider="openai"' -c 'forced_login_method="chatgpt"'"#.into();
+        assert!(validate_resume(&exe, &root, id, &launch, None).is_err(),
+            "a model-picker subscription cannot resume a thread on the profile provider");
+        std::fs::write(&exe, std::fs::read_to_string(&exe).unwrap().replace("native-profile-provider", "openai")).unwrap();
+        assert!(validate_resume(&exe, &root, id, &launch, None).is_ok());
+        std::fs::write(&exe, std::fs::read_to_string(&exe).unwrap().replace(r#""modelProvider":"openai""#, r#""modelProvider":"other""#)).unwrap();
+        launch.extra_args = "--profile review".into();
         launch.provider=Some(serde_json::from_value(serde_json::json!({"id":"codex","model":"test","base_url":"http://127.0.0.1:3425","api_key_env":null})).unwrap());
         assert!(
             validate_resume(&exe, &root, id, &launch, None).is_err(),

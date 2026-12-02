@@ -1481,11 +1481,16 @@ fn rust85_owner_history_proxy_propagates_authenticated_failure_without_local_mut
     let observed = requests.clone();
     let root = fixture.root.join("private-owner");
     let _server = Server::start(&root, move |request| {
+        let feature_probe = request.command == "background_status";
         observed
             .lock()
             .unwrap()
             .push((request.command, request.args));
-        Err("owned-proxy-refusal".into())
+        if feature_probe {
+            Ok(serde_json::json!({"inbox_filters_v1":true}))
+        } else {
+            Err("owned-proxy-refusal".into())
+        }
     })
     .unwrap();
     *manager.background_client.lock().unwrap() = Some(std::sync::Arc::new(
@@ -1627,7 +1632,14 @@ fn rust85_owner_history_proxy_propagates_authenticated_failure_without_local_mut
         Some("owned-proxy-refusal")
     );
     let recorded = requests.lock().unwrap();
-    assert_eq!(recorded.len(), 19);
+    assert_eq!(recorded.len(), 20);
+    assert_eq!(
+        recorded.iter().filter(|(command, _)| command == "background_status").count(),
+        1
+    );
+    assert!(recorded
+        .iter()
+        .any(|(command, _)| command == "list_unread_receipts"));
     assert!(recorded.contains(&(
         "read_all_agent_receipts".into(),
         serde_json::json!({"snapshot":"earlier:2"})

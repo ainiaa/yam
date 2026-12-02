@@ -46,6 +46,7 @@ const {randomUUID}=require('node:crypto');
 const {appendFileSync,readFileSync}=require('node:fs');
 const {createInterface}=require('node:readline');
 const args=process.argv.slice(2),env=process.env;
+if(args[0]==='--no-daemon')args.shift();
 const record=data=>appendFileSync(env.ROUTING_TEST_LOG,JSON.stringify(data)+'\n');
 let output=message=>console.log(JSON.stringify(message));
 const send=(id,result)=>output({id,result});

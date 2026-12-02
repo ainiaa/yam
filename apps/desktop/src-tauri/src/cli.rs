@@ -215,7 +215,7 @@ pub(super) fn session_metadata(
         .launch
         .as_ref()
         .map(|launch| launch.adapter.as_str())
-        .filter(|value| ["codex", "claude", "gemini", "opencode", "pi", "custom"].contains(value))
+        .filter(|value| ["codex", "claude", "gemini", "agy", "opencode", "pi", "custom"].contains(value))
         .unwrap_or("unknown");
     let mode = record
         .summary
@@ -255,7 +255,7 @@ pub(super) fn owner_start(
         .get("adapter")
         .and_then(serde_json::Value::as_str)
         .ok_or("cli_invalid_adapter")?;
-    if !["codex", "claude", "gemini", "opencode", "pi"].contains(&adapter) {
+    if !["codex", "claude", "gemini", "agy", "opencode", "pi"].contains(&adapter) {
         return Err("cli_invalid_adapter".into());
     }
     let executable = resolve_agent(adapter)
@@ -420,6 +420,9 @@ pub(super) fn start_on_client(
     prepared: serde_json::Value,
     key: &mut Option<String>,
 ) -> Result<serde_json::Value, ErrorClass> {
+    if prepared["adapter"] == "agy" && !client.features().map_err(|_| ErrorClass::Connection)?.agy {
+        return Err(ErrorClass::Compatibility);
+    }
     let context = client.cli_context()?;
     let nonce = super::agent_bridge::credential().map_err(|_| ErrorClass::Connection)?;
     let bound = bind_start_key(&context, key.as_deref(), &nonce[..32])?;
@@ -825,6 +828,17 @@ mod tests {
         assert_eq!(dto["mode"], "task");
         assert!(!dto.to_string().contains("SECRET"));
     }
+    #[test]
+    fn antigravity_owner_resolves_only_the_selected_cli() {
+        let fixture = Fixture::new();
+        let manager = super::super::SessionManager::default();
+        let task = json!({"cwd":fixture.0,"adapter":"agy","mode":"task","prompt":"fixture"});
+        TEST_EXECUTABLE.with(|flag| flag.set(Some(false)));
+        let result = owner_start(None, &manager, &fixture.0, &task);
+        TEST_EXECUTABLE.with(|flag| flag.set(None));
+        assert_eq!(result.unwrap_err(), "cli_missing_agent");
+    }
+
     #[test]
     fn t16_owner_preflight_cwd_adapter_and_missing_cli_fail_before_allocation() {
         let fixture = Fixture::new();

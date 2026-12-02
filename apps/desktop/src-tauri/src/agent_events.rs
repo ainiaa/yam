@@ -668,6 +668,17 @@ impl super::HistoryStore {
         event: &AgentEvent,
         run: Option<&str>,
     ) -> Result<Option<String>, String> {
+        self.ingest_agent_run_before(id, generation, event, run, None)
+    }
+
+    pub(super) fn ingest_agent_run_before(
+        &self,
+        id: &str,
+        generation: &str,
+        event: &AgentEvent,
+        run: Option<&str>,
+        capture_deadline: Option<std::time::Instant>,
+    ) -> Result<Option<String>, String> {
         // Lifecycle and launch identity are checked inside the same lock as the atomic commit.
         let mut records = self.lock_records()?;
         let mut next = records.clone();
@@ -738,6 +749,18 @@ impl super::HistoryStore {
                     })
             })
         });
+        let new_turn = event.kind == "UserPromptSubmit"
+            && capture_deadline.is_some()
+            && event.source.as_deref() != Some("opencode")
+            && !record
+                .summary
+                .launch
+                .as_ref()
+                .is_some_and(crate::cli_conversation::enabled)
+            && event
+                .turn_id
+                .as_ref()
+                .is_some_and(|turn| !record.agent.turns.contains(turn));
         let mut result = record.agent.apply(event)?;
         if prior_receipt || resume_outcome {
             if let Some(receipt) = result.take() {
@@ -757,9 +780,87 @@ impl super::HistoryStore {
                 .checked_add(1)
                 .ok_or("Inbox revision exhausted")?;
         }
+        use crate::run_changes::Boundary;
+        let evidence = if new_turn && record.agent.phase == "working" {
+            Some(Boundary::Start)
+        } else if event.kind == "Stop"
+            && record.agent.phase == "unknown"
+            && capture_deadline.is_some()
+            && event.source.is_none()
+        {
+            event
+                .turn_id
+                .as_ref()
+                .map(|turn| Boundary::Stop(format!("{generation}:{turn}:TurnComplete")))
+        } else if event.kind == "TurnComplete" {
+            result.clone().map(|id| {
+                if capture_deadline.is_some() {
+                    Boundary::Complete(id)
+                } else {
+                    Boundary::ConfirmStop(id)
+                }
+            })
+        } else {
+            None
+        };
+        let boundary = if !prior_receipt
+            && !resume_outcome
+            && record.summary.ssh.is_none()
+            && record.agent.agent_session_id.as_ref() == Some(&event.agent_session_id)
+            && (record.agent.turn_id == event.turn_id
+                || matches!(evidence, Some(Boundary::ConfirmStop(_))))
+        {
+            evidence.zip(event.turn_id.as_deref()).map(|(kind, turn)| {
+                crate::run_changes::Observation {
+                    cwd: std::path::PathBuf::from(&record.summary.cwd),
+                    identity: format!("{generation}:{}:{turn}", event.agent_session_id),
+                    boundary: kind,
+                    checkpoint: crate::run_changes::starts_checkpoint(),
+                    sender_deadline: capture_deadline,
+                }
+            })
+        } else {
+            None
+        };
+        // Progress or failure can invalidate only this turn's tentative Stop.
+        // Repeated submit/Stop hooks, and the next turn, preserve already frozen samples.
+        let invalidating_event = match event.kind.as_str() {
+            "ToolProgress" | "PermissionRequest" => record.agent.turn_id == event.turn_id,
+            "Interrupt" | "TurnFailed" => result.is_some(),
+            _ => false,
+        };
+        let invalidated = if invalidating_event
+            && record.agent.agent_session_id.as_ref() == Some(&event.agent_session_id)
+        {
+            event
+                .turn_id
+                .as_ref()
+                .map(|turn| format!("{generation}:{}:{turn}", event.agent_session_id))
+        } else {
+            None
+        };
+        let peer_sessions = if boundary.is_some() {
+            next.iter()
+                .filter(|row| {
+                    row.summary.session_id != id
+                        && row.summary.ssh.is_none()
+                        && matches!(row.status.as_str(), "starting" | "running")
+                })
+                .map(|row| row.summary.session_id.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
         if next != *records {
             self.save_locked(&next)?;
             *records = next;
+        }
+        if let Some(identity) = invalidated {
+            crate::run_changes::discard_stopped(&self.instance, id, &identity);
+        }
+        drop(records);
+        if let Some(observed) = boundary {
+            crate::run_changes::observe_boundary(self, id, observed, peer_sessions);
         }
         Ok(result)
     }

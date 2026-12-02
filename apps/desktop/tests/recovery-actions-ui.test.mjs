@@ -18,7 +18,7 @@ test('ended Agent can open a shell independently of validated original conversat
 });
 test('actual new-terminal action only opens a shell in the selected directory and rejects stale selection',()=>{
  const helpers=['selectedRecovery','openSelectedTerminal'].map(name=>find(n=>ts.isFunctionDeclaration(n)&&n.name?.text===name).getText(source)).join('\n');
- const r=record(),calls=[],sessionId={current:'old'};const values={session:r.summary,selectedRecord:{current:r},sessionId,sessionStatus:'stopped',starting:false,ownerConnectionAvailable:{current:{available:true}},terminalViews:{current:{get:()=>({availability:'available'})}},sessionRecovery,newTerminal:(...args)=>calls.push(args)};
+ const r=record(),calls=[],sessionId={current:'old'};const values={adapters:[],session:r.summary,selectedRecord:{current:r},sessionId,sessionStatus:'stopped',starting:false,ownerConnectionAvailable:{current:{available:true}},terminalViews:{current:{get:()=>({availability:'available'})}},sessionRecovery,newTerminal:(...args)=>calls.push(args)};
  const run=new Function(...Object.keys(values),ts.transpileModule(helpers,{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText+';return openSelectedTerminal;')(...Object.values(values));
  run();assert.deepEqual(calls,[['/project',null]]);sessionId.current='other';run();assert.equal(calls.length,1);
 });

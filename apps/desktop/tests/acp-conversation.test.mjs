@@ -6,10 +6,10 @@ import {setImmediate as tick} from 'node:timers/promises';
 const nativeId='34325678-1234-4234-8234-123456789abc';
 const requestId='12345678-1234-4234-8234-123456789def';
 
-test('ACP binds native identity, sends once, streams matching replies and scopes one-time permissions',async()=>{
+for (const adapter of ['opencode', 'agy']) test(`ACP (${adapter}) binds native identity, sends once, streams matching replies and scopes one-time permissions`,async()=>{
  const {createAcpConversation}=await import('../src-tauri/pi/acp-conversation.mjs');
  const writes=[], events=[];
- const bridge=createAcpConversation(frame=>writes.push(frame),(id,kind,turn)=>events.push([id,kind,turn]));
+ const bridge=createAcpConversation(frame=>writes.push(frame),(id,kind,turn)=>events.push([id,kind,turn]),{adapter});
  const reply=(request,result)=>bridge.observe({jsonrpc:'2.0',id:request.id,result});
  const update=(sessionId,update)=>bridge.observe({jsonrpc:'2.0',method:'session/update',params:{sessionId,update}});
  const setup=bridge.open('/fixture');
@@ -338,7 +338,7 @@ test('Gemini preserves text-only input and exposes native shell approval with it
  bridge.observe({jsonrpc:'2.0',id:prompt.id,result:{stopReason:'end_turn'}});
 });
 
-for(const adapter of ['gemini','opencode','dsh']){
+for(const adapter of ['gemini','opencode','dsh','agy']){
  test(adapter+' publishes the selected execution and cancels before any assistant output',async()=>{
   const {createAcpConversation}=await import('../src-tauri/pi/acp-conversation.mjs');
   const writes=[],events=[],bridge=createAcpConversation(frame=>writes.push(frame),(...event)=>events.push(event),{adapter});
@@ -362,3 +362,244 @@ for(const adapter of ['gemini','opencode','dsh']){
   assert.equal(state().ready,true);
  });
 }
+
+test('ACP history pages preserve replay order, report eviction and mark truncated Unicode streams',async()=>{
+ const {createAcpConversation}=await import('../src-tauri/pi/acp-conversation.mjs');
+ const writes=[],bridge=createAcpConversation(frame=>writes.push(frame),()=>{});
+ const reply=result=>bridge.observe({jsonrpc:'2.0',id:writes.at(-1).id,result});
+ const chunk=(text,sessionUpdate='agent_message_chunk')=>bridge.observe({jsonrpc:'2.0',method:'session/update',params:{
+  sessionId:nativeId,update:{sessionUpdate,content:{type:'text',text}}}});
+ const setup=bridge.open('/fixture',nativeId);
+ reply({protocolVersion:1,agentCapabilities:{loadSession:true}});await tick();
+ for(let i=1;i<=510;i++)chunk('row-'+i,i%2?'user_message_chunk':'agent_message_chunk');
+ reply({sessionId:nativeId});await setup;
+ const read=beforeMessageId=>bridge.handle('conversation-state',{nativeId,beforeMessageId});
+ const latest=read();assert.equal(latest.messages.length,16);assert.equal(latest.beforeCursor,latest.messages[0].id);
+ assert.equal(latest.historyLimited,true);
+ const all=[...latest.messages];let page=latest;
+ while(page.beforeCursor){page=read(page.beforeCursor);assert.equal(page.receipt,'none');all.unshift(...page.messages);}
+ assert.deepEqual(all.map(m=>m.text),Array.from({length:500},(_,i)=>'row-'+(11+i)));
+ assert.equal(read('stale-cursor').receipt,'rejected');
+ assert.equal(read('stale-cursor').expiredCursor,'stale-cursor');
+ assert.equal(bridge.handle('conversation-send',{nativeId,requestId,text:'ask'}).receipt,'pending');
+ chunk('a'.repeat(3999)+'🙂');chunk('continues');reply({stopReason:'end_turn'});await tick();
+ const answer=read().messages.at(-1);assert.equal(answer.truncated,true);assert.ok(answer.text.isWellFormed());assert.ok(answer.text.length<=4000);
+});
+
+test('Antigravity startup uses ACP stdio and directs an unsigned-in user to the official CLI',async()=>{
+ const {mkdtemp,writeFile,rm}=await import('node:fs/promises');
+ const {tmpdir}=await import('node:os');
+ const {join}=await import('node:path');
+ const {fileURLToPath}=await import('node:url');
+ const {spawnSync}=await import('node:child_process');
+ const root=await mkdtemp(join(tmpdir(),'yam-agy-login-'));
+ try{
+  const cli=join(root,'fixture.mjs');
+  await writeFile(cli,`import {createInterface} from 'node:readline';
+   if(process.argv[2]!=='acp'||process.env.YAM_AGENT_TOKEN)process.exit(2);
+   for await(const line of createInterface({input:process.stdin})){
+    const {id,method}=JSON.parse(line);
+    const reply=method==='initialize'?{result:{protocolVersion:1}}:
+      method==='session/new'?{error:{code:-32000,message:'sensitive fixture detail'}}:null;
+    if(!reply)process.exit(3);
+    console.log(JSON.stringify({jsonrpc:'2.0',id,...reply}));
+   }`);
+  const bridge=fileURLToPath(new URL('../src-tauri/pi/acp-conversation.mjs',import.meta.url));
+  const run=spawnSync(process.execPath,[bridge,'agy',process.execPath,cli,'acp'],{
+   cwd:root,env:{HOME:root,YAM_CONVERSATION_FILE:join(root,'control'),YAM_AGENT_TOKEN:'owner-only'},encoding:'utf8',timeout:5000});
+  assert.equal(run.status,1);assert.match(run.stderr,/agy acp --login/);
+  assert.doesNotMatch(run.stderr,/sensitive fixture detail|owner-only/);
+ }finally{await rm(root,{recursive:true,force:true});}
+});
+
+test('ACP reports a completed turn only after end_turn',async()=>{
+ const {createAcpConversation}=await import('../src-tauri/pi/acp-conversation.mjs');
+ for(const [stopReason,expected] of [['end_turn','TurnComplete'],['refusal','TurnFailed'],['max_tokens','ResponseReady'],['max_turn_requests','ResponseReady'],['cancelled','Interrupt'],['future_reason: private CLI body','TurnFailed']]){
+  const frames=[],events=[];
+  const bridge=createAcpConversation(frame=>frames.push(frame),(_session,event)=>events.push(event),{adapter:'agy'});
+  const reply=result=>bridge.observe({jsonrpc:'2.0',id:frames.at(-1).id,result});
+  const opened=bridge.open('/fixture');reply({protocolVersion:1});await tick();reply({sessionId:nativeId});await opened;
+  bridge.handle('conversation-send',{nativeId,requestId,text:'Inspect'});
+  bridge.observe({jsonrpc:'2.0',method:'session/update',params:{sessionId:nativeId,update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'partial answer'}}}});
+  reply({stopReason});await tick();
+  assert.equal(events.at(-1),expected,stopReason);
+  const page=bridge.handle('conversation-state',{nativeId});
+  const question=page.messages.find(message=>message.id===requestId);
+  assert.equal(question.stopReason,['max_tokens','max_turn_requests','refusal'].includes(stopReason)?stopReason:undefined,stopReason);
+  assert.equal(page.messages.at(-1).text,'partial answer');
+  assert.doesNotMatch(JSON.stringify(page),/private CLI body/);
+ }
+});
+
+test('Antigravity ACP preserves only the explicitly selected Gemini API credentials', async()=>{
+ const { agyChildEnvironment } = await import('../src-tauri/pi/acp-conversation.mjs');
+ const inherited = { GEMINI_API_KEY:'bound-key', GOOGLE_API_KEY:'unrelated', GOOGLE_GEMINI_BASE_URL:'https://fixture.example', AGY_ADC_AUTH:'unrelated', PATH:'/bin' };
+ assert.deepEqual(agyChildEnvironment(inherited, ['acp']), {PATH:'/bin'});
+ assert.deepEqual(agyChildEnvironment(inherited, ['--settings','{"modelProvider":"gemini"}','--model','gemini-4-neon-high','acp']),
+   {GEMINI_API_KEY:'bound-key',GOOGLE_GEMINI_BASE_URL:'https://fixture.example',PATH:'/bin'});
+});
+
+
+test('Antigravity recovery only opens the saved ACP ID and rejects missing, foreign or unsupported sessions',async()=>{
+ const {createAcpConversation}=await import('../src-tauri/pi/acp-conversation.mjs');
+ for(const scenario of ['load','resume-only','absent','missing','foreign']){
+  const writes=[],events=[],bridge=createAcpConversation(frame=>writes.push(frame),(...event)=>events.push(event),{adapter:'agy'});
+  const opening=bridge.open('/fixture',nativeId);
+  const capabilities=scenario==='absent'?{}:scenario==='resume-only'?{sessionCapabilities:{resume:{}}}:{loadSession:true};
+  const result=opening.then(()=>true,()=>false);
+  bridge.observe({jsonrpc:'2.0',id:writes[0].id,result:{protocolVersion:1,agentCapabilities:capabilities}});
+  await tick();
+  if(scenario!=='absent'){
+   const operation=writes.at(-1);
+   assert.equal(operation.method,scenario==='resume-only'?'session/resume':'session/load');
+   assert.deepEqual(operation.params,{sessionId:nativeId,cwd:'/fixture',mcpServers:[]});
+   bridge.observe({jsonrpc:'2.0',id:operation.id,...scenario==='missing'?{error:{code:-32602,message:'missing'}}:
+    {result:scenario==='foreign'?{sessionId:'other'}:{}}});
+  }
+  const ok=['load','resume-only'].includes(scenario);
+  assert.equal(await result,ok);assert.deepEqual(events,ok?[[nativeId,'SessionStart',null]]:[]);
+  assert.ok(!writes.some(row=>row.method==='session/new'));
+ }
+});
+
+test('Antigravity ACP publishes only a UUID confirmed by its native session',async()=>{
+ const {createAcpConversation}=await import('../src-tauri/pi/acp-conversation.mjs');
+ for(const [resume,reply,expectedMethods] of [
+  [undefined,{sessionId:'opaque-fixture'},['initialize','session/new']],
+  ['opaque-fixture',null,['initialize']],
+  [nativeId,'malformed confirmation',['initialize','session/load']],
+  [nativeId,{sessionId:null},['initialize','session/load']],
+ ]){
+  const writes=[],events=[],bridge=createAcpConversation(frame=>writes.push(frame),(...event)=>events.push(event),{adapter:'agy'});
+  const opening=bridge.open('/fixture',resume).then(()=>true,()=>false);
+  bridge.observe({jsonrpc:'2.0',id:writes[0].id,result:{protocolVersion:1,agentCapabilities:{loadSession:true}}});
+  await tick();
+  assert.deepEqual(writes.map(row=>row.method),expectedMethods);
+  if(reply!==null)bridge.observe({jsonrpc:'2.0',id:writes.at(-1).id,result:reply});
+  assert.equal(await opening,false);assert.deepEqual(events,[]);
+ }
+});
+
+test('AGY ACP authenticates and pins the selected model before opening the composer',async()=>{
+ const {createAcpConversation}=await import('../src-tauri/pi/acp-conversation.mjs');
+ for(const scenario of ['new','resume','unsupported-auth','refused-auth','unavailable-model','refused-model','subscription']){
+  const events=[],frames=[];const selectedModel='gemini-4-neon-high';
+  const bridge=createAcpConversation(frame=>{
+   frames.push(frame);
+   const result=frame.method==='initialize'?{protocolVersion:1,authMethods:scenario==='unsupported-auth'?[]:[{id:'gemini-api-key'}],agentCapabilities:{loadSession:true}}:
+    frame.method==='authenticate'||frame.method==='session/set_model'?{}:{sessionId:nativeId,models:{currentModelId:'default',availableModels:scenario==='unavailable-model'?[]:[{modelId:selectedModel}]}};
+   const denied=scenario==='refused-auth'&&frame.method==='authenticate'||scenario==='refused-model'&&frame.method==='session/set_model';
+   queueMicrotask(()=>bridge.observe({jsonrpc:'2.0',id:frame.id,...denied?{error:{code:-32001}}:{result}}));
+  },(...args)=>events.push(args),{adapter:'agy',geminiApi:scenario!=='subscription',selectedModel});
+  const opening=bridge.open('/fixture',scenario==='resume'?nativeId:undefined);
+  if(['unsupported-auth','refused-auth','unavailable-model','refused-model'].includes(scenario)){
+   await assert.rejects(opening);assert.equal(events.length,0);assert.ok(!frames.some(f=>f.method==='session/prompt'));
+  }else{
+   await opening;
+   assert.deepEqual(frames.map(f=>f.method),['initialize',...scenario==='subscription'?[]:['authenticate'],scenario==='resume'?'session/load':'session/new','session/set_model']);
+   assert.deepEqual(frames.at(-1).params,{sessionId:nativeId,modelId:selectedModel});
+   if(scenario!=='subscription')assert.deepEqual(frames[1].params,{methodId:'gemini-api-key'});
+   assert.equal(events[0][1],'SessionStart');
+  }
+ }
+});
+
+test('AGY startup and resume report the confirmed model from either ACP option format',async()=>{
+ const {createAcpConversation}=await import('../src-tauri/pi/acp-conversation.mjs');
+ const models={currentModelId:'old',availableModels:[{modelId:'old',name:'Old'},{modelId:'chosen',name:'Chosen'}]};
+ const config=value=>[{category:'model',id:'native-model-option',type:'select',currentValue:value,options:[{value:'old',name:'Old'},{value:'chosen',name:'Chosen'}]}];
+ for(const scenario of ['legacy','config-already-selected','config-set','config-notification','config-unconfirmed','config-rejected','config-invalid']){
+  const calls=[],events=[];
+  const bridge=createAcpConversation(frame=>{
+   calls.push(frame);
+   if(frame.method==='session/prompt')return;
+   const result=frame.method==='initialize'?{protocolVersion:1,agentCapabilities:{loadSession:true}}:
+    frame.method==='session/load'?{sessionId:nativeId,...scenario==='legacy'?{models}:{configOptions:config(scenario==='config-already-selected'?'chosen':'old')}}:
+    frame.method==='session/set_config_option'&&scenario==='config-set'?{configOptions:config('chosen')}:null;
+   queueMicrotask(()=>{
+    if(frame.method==='session/set_config_option'&&scenario==='config-notification')bridge.observe({jsonrpc:'2.0',method:'session/update',params:{sessionId:nativeId,update:{sessionUpdate:'config_option_update',configOptions:config('chosen')}}});
+    const reject=frame.method==='session/set_model'&&scenario!=='legacy'||frame.method==='session/set_config_option'&&scenario==='config-rejected';
+    bridge.observe({jsonrpc:'2.0',id:frame.id,...reject?{error:{code:-32601}}:{result:result??{}}});
+   });
+  },(...event)=>events.push(event),{adapter:'agy',selectedModel:scenario==='config-invalid'?'unavailable':'chosen'});
+  const opening=bridge.open('/fixture',nativeId);
+  if(['config-unconfirmed','config-rejected','config-invalid'].includes(scenario)){
+   await assert.rejects(opening,undefined,scenario);
+   assert.deepEqual(events,[]);
+   assert.equal(bridge.handle('conversation-send',{nativeId,requestId,text:'Held'}).ready,false);
+   assert.ok(!calls.some(frame=>frame.method==='session/prompt'));
+  }else{
+   await opening;
+   assert.equal(bridge.handle('conversation-state',{nativeId}).controls.find(row=>row.category==='model').value,'chosen',scenario);
+   const expected=scenario==='legacy'?['session/set_model']:scenario==='config-already-selected'?[]:['session/set_config_option'];
+   assert.deepEqual(calls.slice(2).map(frame=>frame.method),expected,scenario);
+   if(expected[0]==='session/set_config_option')assert.deepEqual(calls[2].params,{sessionId:nativeId,configId:'native-model-option',value:'chosen'});
+   const sent=bridge.handle('conversation-send',{nativeId,requestId,text:'Inspect'});
+   assert.equal(sent.execution.model,'chosen',scenario);
+   bridge.observe({jsonrpc:'2.0',id:calls.at(-1).id,result:{stopReason:'end_turn'}});
+   await tick();
+  }
+ }
+});
+
+test('ACP replay merges opaque message IDs across interleaved chunks and preserves legacy rows',async()=>{
+ const {createAcpConversation}=await import('../src-tauri/pi/acp-conversation.mjs');
+ const writes=[],bridge=createAcpConversation(frame=>writes.push(frame),()=>{},{adapter:'agy'});
+ const reply=result=>bridge.observe({jsonrpc:'2.0',id:writes.at(-1).id,result});
+ const chunk=(text,messageId,sessionUpdate='agent_message_chunk',sessionId=nativeId)=>bridge.observe({jsonrpc:'2.0',method:'session/update',params:{
+  sessionId,update:{sessionUpdate,messageId,content:{type:'text',text}}}});
+ const setup=bridge.open('/fixture',nativeId);
+ reply({protocolVersion:1,agentCapabilities:{loadSession:true}});await tick();
+ chunk('Question','prompt:1','user_message_chunk');
+ chunk('','answer/1');
+ chunk('Part ','answer/1');
+ chunk('Other','answer/2');
+ chunk('foreign','answer/1','agent_message_chunk','different-session');
+ chunk('answer','answer/1');
+ chunk('Legacy one');
+ chunk('Legacy two');
+ chunk('a'.repeat(3999),'large:1');
+ chunk('🙂tail','large:1');
+ reply({sessionId:nativeId});await setup;
+ const {messages}=bridge.handle('conversation-state',{nativeId});
+ assert.deepEqual(messages.slice(0,-1).map(row=>[row.role,row.text]),[
+  ['user','Question'],['assistant','Part answer'],['assistant','Other'],['assistant','Legacy one'],['assistant','Legacy two'],
+ ]);
+ assert.equal(messages.at(-1).truncated,true);
+ assert.equal(messages.at(-1).text,'a'.repeat(3999));
+});
+
+test('AGY keeps the selected and current models when both straddle the catalog limit',async()=>{
+ const {createAcpConversation}=await import('../src-tauri/pi/acp-conversation.mjs');
+ const options=Array.from({length:191},(_,index)=>({value:'model-'+index,name:'Model '+index}));
+ const configuration=currentValue=>[{category:'model',id:'model',type:'select',currentValue,options}];
+ const requests=[];
+ const bridge=createAcpConversation(frame=>{
+  requests.push(frame);
+  const result=frame.method==='initialize'?{protocolVersion:1}:
+   {sessionId:nativeId,configOptions:configuration(frame.method==='session/new'?'model-188':'model-190')};
+  queueMicrotask(()=>bridge.observe({jsonrpc:'2.0',id:frame.id,result}));
+ },()=>{},{adapter:'agy',selectedModel:'model-190'});
+ await bridge.open('/fixture');
+ assert.equal(requests.at(-1).method,'session/set_config_option');
+ assert.equal(bridge.handle('conversation-state',{nativeId}).controls.find(row=>row.category==='model').value,'model-190');
+});
+
+
+test('ACP drops a late replay fragment when the original message was evicted',async()=>{
+ const {createAcpConversation}=await import('../src-tauri/pi/acp-conversation.mjs');
+ const writes=[],bridge=createAcpConversation(frame=>writes.push(frame),()=>{},{adapter:'agy'});
+ const reply=result=>bridge.observe({jsonrpc:'2.0',id:writes.at(-1).id,result});
+ const chunk=(messageId,text)=>bridge.observe({jsonrpc:'2.0',method:'session/update',params:{
+  sessionId:nativeId,update:{sessionUpdate:'agent_message_chunk',messageId,content:{type:'text',text}}}});
+ const setup=bridge.open('/fixture',nativeId);
+ reply({protocolVersion:1,agentCapabilities:{loadSession:true}});await tick();
+ chunk('old','Beginning');
+ for(let number=0;number<500;number++)chunk('row-'+number,'row-'+number);
+ chunk('old',' end');
+ chunk('new','Latest');
+ reply({sessionId:nativeId});await setup;
+ const result=bridge.handle('conversation-state',{nativeId});
+ assert.equal(result.historyLimited,true);
+ assert.deepEqual(result.messages.slice(-2).map(row=>row.text),['row-499','Latest']);
+});

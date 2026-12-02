@@ -4,7 +4,7 @@ export type ProjectFileEntry={name:string;directory:boolean};
 export type ProjectText={text:string;revision:string};
 export type FileDraft=ProjectText&{draft:string;saving:boolean;error:string|null;conflict:boolean;recovered:boolean;recoveryToken:string|null};
 const dirty=(doc:FileDraft)=>doc.recovered||doc.draft!==doc.text;
-export type ProjectFileRequest={id:number;sessionId:string;path:string;line:number|null};
+export type ProjectFileRequest={id:number;sessionId:string;path:string;line:number|null;expectedRoot?:string};
 export type FilesInvoke=(name:string,args:Record<string,unknown>)=>Promise<unknown>;
 const size=(text:string)=>new TextEncoder().encode(text).length;
 const validText=(value:unknown):value is ProjectText=>{

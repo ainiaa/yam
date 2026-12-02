@@ -9,7 +9,7 @@ import type {AgentState} from "./agent-events";
 import {routingModelOptions,routingModelPresentation,type PiConversationCatalog} from "./PiRouting";
 import type {useConversationRoutingPolicy} from "./conversation-routing-policy";
 
-const adapters = new Set(["pi","omp","codex","claude","gemini","opencode","dsh"]);
+const adapters = new Set(["pi","omp","codex","claude","gemini","opencode","dsh","agy"]);
 const draftLimit = 16;
 const showApprovalText=(value:string)=>value.replace(/[\p{Cf}\x00-\x08\x0b-\x1f\x7f-\x9f]/gu,
  char=>"\\u{"+char.codePointAt(0)!.toString(16)+"}");
@@ -168,7 +168,7 @@ export function ConversationComposer({sessionId,visible,native=null,managed=fals
    :native?.state.ready||running?null:native?t("The original editor must be empty and idle to send."):managed?t("Waiting for the native CLI to connect."):t("Use the original terminal to submit this draft.");
  const controls=native?.state.controls??[];
  const automaticReasoning=native?.adapter==="pi"&&controls.some(control=>control.category==="model"&&control.value==="auto")&&!controls.some(control=>control.category==="effort");
- const sendLabel=native?.adapter==="omp"?t("Send to OMP"):native?.adapter==="codex"?t("Send to Codex"):native?.adapter==="claude"?t("Send to Claude"):native?.adapter==="gemini"?t("Send to Gemini"):native?.adapter==="opencode"?t("Send to OpenCode"):native?.adapter==="dsh"?t("Send to DeepSeek Harness"):t("Send to Pi");
+ const sendLabel=native?.adapter==="omp"?t("Send to OMP"):native?.adapter==="codex"?t("Send to Codex"):native?.adapter==="claude"?t("Send to Claude"):native?.adapter==="gemini"?t("Send to Gemini"):native?.adapter==="opencode"?t("Send to OpenCode"):native?.adapter==="agy"?t("Send to Antigravity"):native?.adapter==="dsh"?t("Send to DeepSeek Harness"):t("Send to Pi");
  function renderControl(control:typeof controls[number]){
   const label=t(control.label),piModel=control.category==="model"&&native?.adapter==="pi";
   const selectedChoice=control.choices.find(choice=>choice.value===control.value);

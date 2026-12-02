@@ -550,7 +550,7 @@ class ApprovedInventoryTests(unittest.TestCase):
     def test_current_real_571_manifest_material_binding_includes_closed_cohort(self):
         root = pathlib.Path(__file__).resolve().parents[1]
         trusted = notices.read_json(root/"scripts/third-party-notices/manifest.json")
-        approved = "cfe1148e619d3b894052d83b90405784fbcbfa511f70c8b423d80e36e27ec290"
+        approved = "d00ddd08c6afb66b082e605393b65833efcfc1db1ab6983687398e6f229f67b7"
         self.assertEqual(notices.digest(notices.canonical(trusted)),approved)
         with mock.patch.object(notices,"APPROVED_MANIFEST_SHA256",approved,create=True):
             content, report = notices.render(root,trusted,mode="developer")
@@ -942,7 +942,7 @@ class MaterialBatch01Tests(unittest.TestCase):
       'main': ['a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2',
                'fea1d5bf3dd71605ce5d7d2ff695c1837e914c77195e523a86b5391716477960'],
       'supp': []}]
-    APPROVED = 'cfe1148e619d3b894052d83b90405784fbcbfa511f70c8b423d80e36e27ec290'
+    APPROVED = 'd00ddd08c6afb66b082e605393b65833efcfc1db1ab6983687398e6f229f67b7'
 
     def _current(self):
         root = pathlib.Path(__file__).resolve().parents[1]

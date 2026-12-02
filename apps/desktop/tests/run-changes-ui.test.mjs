@@ -17,7 +17,7 @@ function fixture(){
  const render=(flush=true)=>{at=0;tree=component(props);if(flush){const batch=queue;queue=[];batch.forEach(fn=>fn());}};
  const settle=async()=>{await new Promise(r=>setImmediate(r));render();};
  const button=label=>nodes(tree).find(n=>n.type==='button'&&(n.props['aria-label']===label||n.props.children.filter(v=>typeof v==='string').join('').trim()===label));
- render();return{props,calls,render,settle,button,text:()=>JSON.stringify(tree),cleanup:()=>effects.forEach(e=>e?.cleanup?.())};
+ render();return{props,calls,render,settle,button,patchView:()=>nodes(tree).find(n=>typeof n.type==='function'&&n.props.patch),text:()=>JSON.stringify(tree),cleanup:()=>effects.forEach(e=>e?.cleanup?.())};
 }
 test('recording is explicit and replacing a baseline uses inline confirmation without touching files',async()=>{
  const f=fixture();await f.settle();assert.deepEqual(f.calls.map(([name])=>name),['get_run_baseline_info']);
@@ -127,4 +127,66 @@ test('the task difference scope follows a successful background reconnect withou
  const props=text.match(/<RunChanges[^>]+/s)?.[0];
  assert.match(props,/owner=\{[^}]*ownerConnectionAvailable\.current\.version/);
  assert.match(props,/active=\{[^}]*ownerConnectionAvailable\.current\.available/);
+});
+
+test('notification panel preserves one selected receipt and offers only frozen comparison actions',async()=>{
+ const f=fixture();await f.settle();f.props.receiptId='g:round-one:TurnComplete';
+ const info={id:'base-one',root:'/repo',captured_at:1,files:1,skipped:0};
+ f.props.invoke=async(name,args)=>{f.calls.push([name,args]);assert.equal(name,'get_receipt_changes');return {baseline:info,rows:[{path:'a.txt',kind:'modified'}],skipped:0,patch:args.path?{path:args.path,text:'-old\n+frozen\n'}:null};};
+ f.render();await f.settle();
+ assert.ok(f.button('Compare a.txt'));assert.equal(f.button('Record baseline'),undefined);
+ assert.equal(f.button('Replace baseline'),undefined);assert.equal(f.button('Review this file'),undefined);
+ f.button('Compare a.txt').props.onClick();await f.settle();assert.match(f.text(),/frozen/);
+ assert.equal(f.calls.at(-1)[1].receipt_id,'g:round-one:TurnComplete');
+ f.props.receiptId='g:old:TurnComplete';f.props.invoke=async()=>{throw 'round_receipt_unavailable';};
+ f.render();await f.settle();assert.match(f.text(),/No frozen changes/);assert.equal(f.button('Compare a.txt'),undefined);
+ f.cleanup();
+});
+
+test('frozen file and line feedback carry the exact receipt while opening a current file carries no historic line number',async()=>{
+ const f=fixture(),reviews=[],opens=[];await f.settle();
+ const receipt='g:round-one:TurnComplete',info={id:'base-one',root:'/repo',captured_at:1,files:1,skipped:0};
+ const text='@@ -1 +1 @@\n-before\n+after\n';
+ Object.assign(f.props,{root:'/logical/alias',receiptId:receipt,onReview:target=>reviews.push(target),onOpenFile:target=>opens.push(target),
+  invoke:async(_name,args)=>({baseline:info,rows:[{path:'a.txt',kind:'modified'}],skipped:0,patch:args.path?{path:args.path,text}:null})});
+ f.render();await f.settle();
+ assert.ok(f.button('Review this file'));f.button('Review this file').props.onClick();
+ assert.equal(reviews[0].line,null);assert.equal(reviews[0].reviewPatch.receiptId,receipt);assert.equal(reviews[0].reviewPatch.baselineId,info.id);
+ f.button('Compare a.txt').props.onClick();await f.settle();
+ assert.equal(f.patchView().props.onEditLine,undefined);f.patchView().props.onReviewLine('old',1);
+ assert.deepEqual(reviews[1],{sessionId:'s-one',expectedRoot:info.root,absolutePath:'/logical/alias/a.txt',line:1,side:'old',basis:'round',reviewPatch:{root:'/repo',baselineId:info.id,receiptId:receipt,text}});
+ f.button('Edit current file').props.onClick();assert.equal(opens[0].line,null);assert.equal(opens[0].absolutePath,'/logical/alias/a.txt');assert.equal(opens[0].expectedRoot,info.root);f.cleanup();
+});
+
+test('receipt result stays visible when the diff is missing or contains a new working-tree file',async()=>{
+ const f=fixture(),opened=[],reviews=[];
+ const receiptId='g:old:TurnComplete',info={id:'base-added',root:'/repo',captured_at:1,files:1,skipped:0};
+ Object.assign(f.props,{receiptId,deliveryNotice:'A newer turn is running',onReviewOutput:()=>opened.push('output'),onReview:t=>reviews.push(t),invoke:async()=>{throw 'round_receipt_unavailable';}});
+ f.render();await f.settle();
+ assert.match(f.text(),/This notification records a completed response/);
+ assert.doesNotMatch(f.text(),/A newer turn is running/);
+ assert.match(f.text(),/No frozen changes/);f.button('Review recorded output').props.onClick();assert.deepEqual(opened,['output']);
+ const text='@@ -0,0 +1 @@\n+new file\n';
+ f.props.invoke=async(_name,args)=>({baseline:info,rows:[{path:'new.txt',kind:'added'}],skipped:0,patch:args.path?{path:args.path,text}:null});
+ f.render();await f.settle();f.button('Compare new.txt').props.onClick();await f.settle();
+ f.patchView().props.onReviewLine('new',1);assert.equal(reviews[0].reviewPatch.receiptId,receiptId);assert.equal(reviews[0].line,1);
+ assert.match(f.text(),/working-tree text/i);assert.match(f.text(),/index-only/i);
+ f.cleanup();
+});
+
+test('a frozen notification explains the specific capture failure and retains output access',async()=>{
+ for(const [reason,message] of [
+  ['round_timeout',/snapshot ran out of time/],
+  ['round_capture_capacity',/snapshot capacity/],
+  ['round_shared_worktree',/another session was active/],
+  ['round_context_changed',/directory or session changed/],
+ ]){
+  const f=fixture(), opened=[];
+  Object.assign(f.props,{receiptId:'g:a:TurnComplete',onReviewOutput:()=>opened.push('output'),invoke:async()=>{throw reason;}});
+  f.render();await f.settle();
+  assert.match(f.text(),message,reason);
+  f.button('Review recorded output').props.onClick();
+  assert.deepEqual(opened,['output']);
+  f.cleanup();
+ }
 });

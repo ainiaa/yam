@@ -111,7 +111,7 @@ test('native resume is an explicit action passing only the YAM history identity'
  const js=ts.transpileModule(functions.join('\n'),{compilerOptions:{target:ts.ScriptTarget.ESNext}}).outputText;
  const calls=[];
  const record={summary:{session_id:'source',command:null,launch:{adapter:'codex',mode:'interactive',extra_args:''}},status:'stopped',agent:{generation:'trusted-generation',agent_session_id:'01a0f6ec-5463-78c3-a404-5a7ad3b933fa'}};
- const bindings={ownerConnectionAvailable:{current:{available:true,version:0}},session:{session_id:'source',cwd:'/repo',command:'must not run'},selectedRecord:{current:record},sessionId:{current:'source'},sessionStatus:'stopped',starting:false,terminalViews:{current:{get:()=>undefined}},sessionRecovery,startSession:args=>calls.push(args)};
+ const bindings={adapters:[{bound_terminal_resume:true}],ownerConnectionAvailable:{current:{available:true,version:0}},session:{session_id:'source',cwd:'/repo',command:'must not run'},selectedRecord:{current:record},sessionId:{current:'source'},sessionStatus:'stopped',starting:false,terminalViews:{current:{get:()=>undefined}},sessionRecovery,startSession:args=>calls.push(args)};
  const handler=new Function(...Object.keys(bindings),js+';return resumeSelectedSession')(...Object.values(bindings));handler();assert.deepEqual(calls,[{resumeFrom:'source'}]);
  new Function(...Object.keys(bindings),js+';return resumeSelectedSession')(...Object.values({...bindings,session:null,startSession:()=>assert.fail('no selection')}))();
 });

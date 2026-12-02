@@ -152,17 +152,57 @@ fn validate_candidate(candidate: &Path, version: &str) -> Result<(), &'static st
         "/usr/bin/codesign",
         &["--verify", "--deep", "--strict", path],
     )?;
-    let plist = candidate.join("Contents/Info.plist");
-    let plist = plist.to_str().ok_or("operation_failed")?;
-    for (field, expected) in [
-        ("CFBundleIdentifier", "com.yam.desktop"),
-        ("CFBundleShortVersionString", version),
+    use std::os::unix::fs::PermissionsExt;
+    let candidate = candidate.canonicalize().map_err(|_| "operation_failed")?;
+    for (bundle, identifier, executable) in [
+        (candidate.clone(), "com.yam.desktop", "yam-desktop"),
+        (
+            candidate.join("Contents/Helpers/YAM Background.app"),
+            "com.yam.desktop.background",
+            "yam-background",
+        ),
     ] {
+        let contents = bundle.join("Contents");
+        let binary = contents.join("MacOS").join(executable);
+        let plist = contents.join("Info.plist");
+        let parser = contents.join("Resources/target/terminal-runtime/yam-terminal.cjs");
+        for file in [&binary, &plist, &parser] {
+            if !file.is_file() || file.canonicalize().map_err(|_| "operation_failed")? != *file {
+                return Err("operation_failed");
+            }
+        }
+        if binary
+            .metadata()
+            .map_err(|_| "operation_failed")?
+            .permissions()
+            .mode()
+            & 0o111
+            == 0
+        {
+            return Err("operation_failed");
+        }
         let output = command(
             "/usr/bin/plutil",
-            &["-extract", field, "raw", "-o", "-", plist],
+            &[
+                "-convert",
+                "json",
+                "-o",
+                "-",
+                plist.to_str().ok_or("operation_failed")?,
+            ],
         )?;
-        if String::from_utf8_lossy(&output.stdout).trim() != expected {
+        let info: serde_json::Value =
+            serde_json::from_slice(&output.stdout).map_err(|_| "operation_failed")?;
+        if info["CFBundleIdentifier"] != identifier
+            || info["CFBundleExecutable"] != executable
+            || info["CFBundleShortVersionString"] != version
+            || info["CFBundleVersion"] != version
+        {
+            return Err("operation_failed");
+        }
+        if executable == "yam-background"
+            && (info["LSUIElement"] != true || info.get("CFBundleURLTypes").is_some())
+        {
             return Err("operation_failed");
         }
     }
@@ -213,27 +253,48 @@ mod tests {
         Ok(())
     }
 
-    fn signed_fixture_archive(root: &Path) -> Vec<u8> {
+    fn signed_fixture_archive(root: &Path, helper: bool) -> Vec<u8> {
         let source = root.join("signed-fixture").join("YAM.app");
-        let macos = source.join("Contents/MacOS");
-        fs::create_dir_all(&macos).unwrap();
-        fs::copy("/usr/bin/true", macos.join("Fixture")).unwrap();
-        fs::write(
-            source.join("Contents/Info.plist"),
-            r#"<?xml version="1.0" encoding="UTF-8"?>
+        let mut bundles = Vec::new();
+        if helper {
+            bundles.push((
+                source.join("Contents/Helpers/YAM Background.app"),
+                "com.yam.desktop.background",
+                "yam-background",
+            ));
+        }
+        bundles.push((source.clone(), "com.yam.desktop", "yam-desktop"));
+        for (bundle, identifier, executable) in bundles {
+            let contents = bundle.join("Contents");
+            fs::create_dir_all(contents.join("MacOS")).unwrap();
+            fs::copy("/usr/bin/true", contents.join("MacOS").join(executable)).unwrap();
+            fs::create_dir_all(contents.join("Resources/target/terminal-runtime")).unwrap();
+            fs::write(
+                contents.join("Resources/target/terminal-runtime/yam-terminal.cjs"),
+                "// fixture",
+            )
+            .unwrap();
+            fs::write(
+                contents.join("Info.plist"),
+                format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
-<key>CFBundleExecutable</key><string>Fixture</string>
-<key>CFBundleIdentifier</key><string>com.yam.desktop</string>
+<key>CFBundleExecutable</key><string>{executable}</string>
+<key>CFBundleIdentifier</key><string>{identifier}</string>
 <key>CFBundlePackageType</key><string>APPL</string>
+<key>LSUIElement</key><true/>
 <key>CFBundleShortVersionString</key><string>0.1.99</string>
-</dict></plist>"#,
-        )
-        .unwrap();
-        command(
-            "/usr/bin/codesign",
-            &["--force", "--sign", "-", source.to_str().unwrap()],
-        )
-        .unwrap();
+<key>CFBundleVersion</key><string>0.1.99</string>
+</dict></plist>"#
+                ),
+            )
+            .unwrap();
+            command(
+                "/usr/bin/codesign",
+                &["--force", "--sign", "-", bundle.to_str().unwrap()],
+            )
+            .unwrap();
+        }
         let gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         let mut tar = tar::Builder::new(gzip);
         tar.append_dir_all("YAM.app", &source).unwrap();
@@ -295,6 +356,22 @@ mod tests {
     }
 
     #[test]
+    fn integration_repair_signed_update_missing_helper_preserves_installation() {
+        let bundle = installed_fixture();
+        let bytes = signed_fixture_archive(bundle.parent().unwrap(), false);
+        let result = transaction(
+            &bundle,
+            |stage| unpack_candidate(&bytes, stage),
+            |staged| validate_candidate(staged, "0.1.99"),
+            exchange,
+        );
+        let old = fs::read(bundle.join("version"));
+        fs::remove_dir_all(bundle.parent().unwrap()).unwrap();
+        assert_eq!(result, Err("operation_failed"));
+        assert_eq!(old.unwrap(), b"old");
+    }
+
+    #[test]
     fn process_interruption_fixture() {
         let Some(bundle) = std::env::var_os("YAM_UPDATE_TEST_FIXTURE_BUNDLE") else {
             return;
@@ -321,7 +398,7 @@ mod tests {
     fn process_exit_on_either_side_of_atomic_swap_keeps_a_complete_live_app() {
         for (phase, code) in [("before", 71), ("after", 72)] {
             let bundle = installed_fixture();
-            let bytes = signed_fixture_archive(bundle.parent().unwrap());
+            let bytes = signed_fixture_archive(bundle.parent().unwrap(), true);
             fs::write(bundle.with_extension("tar.gz"), bytes).unwrap();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([

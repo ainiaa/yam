@@ -22,9 +22,9 @@ test('sidebar labels CLI identity independently of the task title, phase and unr
  const source=read('SessionCliIcon.tsx').replace(/^import .*\n/gm,'').replace(/^export /gm,'');
  const code=ts.transpileModule(source,{compilerOptions:{jsx:ts.JsxEmit.React,target:ts.ScriptTarget.ESNext}}).outputText;
  const React={createElement:(tag,props,...children)=>({tag,props,children})};
- const names=['Terminal','claude','codexDark','codexLight','gemini','openCodeDark','openCodeLight','pi','omp','dsh'];
+ const names=['Terminal','antigravity','claude','codexDark','codexLight','gemini','openCodeDark','openCodeLight','pi','omp','dsh'];
  const {SessionCliIcon:icon,sessionCliName}=new Function('React','t',...names,`${code}; return {SessionCliIcon,sessionCliName};`)(React,key=>key,...names);
- const labels={codex:'Codex',claude:'Claude Code',gemini:'Gemini CLI',opencode:'OpenCode',pi:'Pi',omp:'OMP',dsh:'DeepSeek Harness (dsh)'};
+ const labels={agy:'Google Antigravity',codex:'Codex',claude:'Claude Code',gemini:'Gemini CLI',opencode:'OpenCode',pi:'Pi',omp:'OMP',dsh:'DeepSeek Harness (dsh)'};
  for(const [adapter,label] of Object.entries(labels)){
   const rendered=icon({adapter});
   assert.equal(sessionCliName(adapter),label);
@@ -32,6 +32,7 @@ test('sidebar labels CLI identity independently of the task title, phase and unr
   assert.equal(rendered.props.title,label);
   assert.match(JSON.stringify(rendered),/"tag":"img"/);
   assert.match(JSON.stringify(icon({adapter,decorative:true})),/"tag":"img"/);
+  if(adapter==='agy')assert.match(JSON.stringify(rendered),/"src":"antigravity"/);
   if(adapter==='omp')assert.match(JSON.stringify(rendered),/cli-mark-on-dark/);
  }
  for(const adapter of [null,'shell','custom','constructor','unknown'])assert.equal(icon({adapter}).props['aria-label'],'Terminal');

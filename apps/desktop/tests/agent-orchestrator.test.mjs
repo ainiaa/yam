@@ -146,16 +146,54 @@ test('Pi runtime stages the new modules and only its YAM entry enables agent orc
  const entry=readFileSync(new URL('../src-tauri/pi/entry.ts',import.meta.url),'utf8'),native=readFileSync(new URL('../src-tauri/src/pi_router.rs',import.meta.url),'utf8');
  assert.ok(entry.includes('installAgents'));for(const file of ['agent-plan.mjs','agent-executor.mjs','agent-orchestrator.mjs','native-codex.mjs','handoff-context.mjs'])assert.ok(native.includes(`include_str!("../pi/${file}")`),file);
 });
-function hostFixture({failure=false,restricted=false}={}){
+function hostFixture({failure=false,restricted=false,kind="codex",auth,binding,discover,confirm}={}){
  const handlers={},entries=[],tools={},dispatched=[],commands={},notices=[];
- const native={id:'codex',kind:'codex',executable:'/native/codex',auth:'subscription',capabilities:['text','files','image_generation']};
- const pi={getFlag:()=>false,getActiveTools:()=>restricted?['read']:['read','bash','edit','write'],on:(name,fn)=>handlers[name]=fn,appendEntry:(customType,data)=>entries.push({type:'custom',customType,data}),registerCommand:(n,c)=>commands[n]=c,registerTool:t=>tools[t.name]=t};
- const ctx={cwd:'/repo',isIdle:()=>false,ui:{notify:v=>notices.push(v),setStatus(){}},sessionManager:{getBranch:()=>entries,getSessionFile:()=>'/owned/parent.jsonl'},modelRegistry:{streamSimple:()=>{throw Error('Extra planner inference is forbidden');}}};
+ const native={id:kind,kind,executable:'/native/'+kind,auth:auth??(kind==='agy'?'native-login':'subscription'),capabilities:['text','files','image_generation']};
+ const pi={getFlag:name=>name==='yam-delegate-connection'?binding?.():false,getActiveTools:()=>restricted?['read']:['read','bash','edit','write'],on:(name,fn)=>handlers[name]=fn,appendEntry:(customType,data)=>entries.push({type:'custom',customType,data}),registerCommand:(n,c)=>commands[n]=c,registerTool:t=>tools[t.name]=t};
+ const ctx={cwd:'/repo',isIdle:()=>false,ui:{notify:v=>notices.push(v),setStatus(){},confirm},sessionManager:{getBranch:()=>entries,getSessionFile:()=>'/owned/parent.jsonl'},modelRegistry:{streamSimple:()=>{throw Error('Extra planner inference is forbidden');}}};
  const routing={agentRoutingContext:()=>({fixedModel:null,profiles:[]})};
- api.installAgents(pi,routing,{discover:async()=>[native],execute:async(agent,options)=>{dispatched.push({agent,options});if(failure)throw Error('Native child failed');return {text:'Native result',sessionId:uuid,usage:{input_tokens:4}};}});
+ api.installAgents(pi,routing,{discover:discover??(async()=>[native]),execute:async(agent,options)=>{dispatched.push({agent,options});if(failure)throw Error('Native child failed');return {text:'Native result',sessionId:uuid,usage:{input_tokens:4}};}});
  handlers.before_agent_start?.({messageType:'user',prompt:'Original user authorized native task',images:[]},ctx);
  return {handlers,entries,tools,ctx,dispatched,routing,commands,notices};
 }
+test('a legacy Pi Gemini task resumes only with its original CLI, model and credentials',async t=>{
+ const {discoverAgents}=await import('../src-tauri/pi/agent-executor.mjs');
+ const env={YAM_GEMINI_EXECUTABLE:'/native/gemini',YAM_AGY_EXECUTABLE:'/native/agy',GEMINI_API_KEY:'fixture-key'};
+ const saved=Object.fromEntries(Object.keys(env).map(k=>[k,process.env[k]]));
+ Object.assign(process.env,env);
+ t.after(()=>{for(const [key,value] of Object.entries(saved))if(value===undefined)delete process.env[key];else process.env[key]=value;});
+ const identity={id:'gemini',kind:'gemini',auth:'api',capabilities:['text','files'],model:'old-model',executable:env.YAM_GEMINI_EXECUTABLE};
+ let allow=false,approvals=0,changeCredential=false;
+ const f=hostFixture({discover:executables=>discoverAgents(executables,async()=>({code:0,stdout:'1.5.20',stderr:''})),confirm:async(_title,message)=>{
+  approvals++;assert.match(message,/原凭据/);assert.doesNotMatch(message,/fixture-key/);
+  if(changeCredential)process.env.GEMINI_API_KEY='another-key';
+  return allow;
+ }});
+ f.entries.push({type:'custom',customType:'yam.agent-task.v1',data:{planId:'old-plan',taskId:'old-task',executor:'gemini',status:'completed',sessionId:uuid,cwd:'/repo',identity:JSON.stringify(identity)}});
+ f.handlers.session_start({},f.ctx);
+ const run=params=>f.tools.yam_delegate.execute('call',{goal:'Continue',requires:['text'],...params},undefined,undefined,f.ctx);
+ assert.ok(f.tools.yam_delegate.parameters.properties.executor.enum.includes('gemini'));
+ assert.match((await run({resume:'old-task'})).details.error,/confirm/i);
+ assert.equal(f.dispatched.length,0);assert.equal(approvals,1);
+ await f.handlers.before_agent_start({messageType:'user',prompt:'Continue'},f.ctx);
+ allow=true;changeCredential=true;
+ assert.match((await run({resume:'old-task'})).details.error,/changed/i);
+ assert.equal(f.dispatched.length,0);assert.equal(approvals,2);
+ await f.handlers.before_agent_start({messageType:'user',prompt:'Continue'},f.ctx);
+ changeCredential=false;
+ assert.equal((await run({resume:'old-task'})).details.error,null);
+ assert.equal(approvals,3);
+ assert.deepEqual(f.dispatched[0].agent,identity);
+ assert.equal(f.dispatched[0].options.resume,uuid);
+ await f.handlers.before_agent_start({messageType:'user',prompt:'Continue'},f.ctx);
+ assert.match((await run({executor:'agy',resume:'old-task'})).details.error,/original|conflict/i);
+ await f.handlers.before_agent_start({messageType:'user',prompt:'Continue'},f.ctx);
+ delete process.env.GEMINI_API_KEY;
+ assert.match((await run({executor:'gemini',resume:'old-task'})).details.error,/credential|unavailable/i);
+ await f.handlers.before_agent_start({messageType:'user',prompt:'Continue'},f.ctx);
+ assert.match((await run({executor:'gemini'})).details.error,/legacy|resume/i);
+ assert.equal(f.dispatched.length,1);
+});
 test('installing native delegation leaves ordinary Pi execution intact and adds verified capability context',async()=>{
  const f=hostFixture();f.handlers.session_start({},f.ctx);
  const context=await f.handlers.before_agent_start({messageType:'user',prompt:'ordinary work',systemPrompt:'Original system rules'},f.ctx);assert.ok(context.systemPrompt.startsWith('Original system rules'));assert.ok(context.systemPrompt.includes('image_generation'));assert.ok(context.systemPrompt.includes('subscription'));assert.ok(!context.systemPrompt.includes('Only summarize'));assert.equal(f.handlers.tool_call,undefined);
@@ -310,4 +348,112 @@ test('orchestrator mode guard exposes unfinished child receipts without clearing
  handlers.session_start({}, {sessionManager:{getBranch:()=>entries}});
  assert.equal(guard(),true);
  assert.equal(data.status,'running');
+});
+
+test('a source-qualified subscription model chooses its delegate; gateway models never cross into a native subscription',async()=>{
+ const f=hostFixture();f.handlers.session_start({},f.ctx);
+ const delegate=(params)=>f.tools.yam_delegate.execute('call',{goal:'Inspect the fixture',requires:['text'],...params},undefined,undefined,f.ctx);
+ const ok=await delegate({model:'codex/gpt-example'});
+ assert.equal(ok.details.error,null);
+ assert.equal(f.dispatched[0].agent.kind,'codex');assert.equal(f.dispatched[0].agent.model,'gpt-example');
+ const g=hostFixture();g.handlers.session_start({},g.ctx);
+ g.routing.agentRoutingContext=()=>({fixedModel:{provider:'yam-gateway',id:'gemini-example'},profiles:[]});
+ const refused=await g.tools.yam_delegate.execute('call',{executor:'codex',goal:'Inspect',requires:['text']},undefined,undefined,g.ctx);
+ assert.ok(refused.details.error);assert.equal(g.dispatched.length,0);
+});
+
+test('even a matching model name and Claude binary cannot replace a fixed Anthropic API connection',async()=>{
+ const f=hostFixture({kind:'claude'});f.handlers.session_start({},f.ctx);
+ f.routing.agentRoutingContext=()=>({fixedModel:{provider:'anthropic',id:'sonnet',billing:'api'}});
+ const r=await f.tools.yam_delegate.execute('call',{executor:'claude',goal:'Inspect',requires:['text']},undefined,undefined,f.ctx);
+ assert.ok(r.details.error);assert.equal(f.dispatched.length,0);
+});
+
+test('Pi selects agy for a Google subscription task and never claims a verified billing plan from an installed executable',async()=>{
+ const f=hostFixture({kind:'agy'});f.handlers.session_start({},f.ctx);
+ const call=()=>f.tools.yam_delegate.execute('id',{model:'agy/gemini-fixture',goal:'Inspect',requires:['text']},undefined,undefined,f.ctx);
+ const result=await call();assert.equal(result.details.error,null);
+ assert.equal(f.dispatched[0].agent.kind,'agy');assert.equal(f.dispatched[0].agent.model,'gemini-fixture');
+ f.routing.billingPolicy=()=>'subscription';
+ const blocked=await call();assert.match(blocked.details.error,/billing is unverified/);assert.equal(f.dispatched.length,1);
+});
+
+test('a fixed Anthropic subscription delegates only to a subscription Claude CLI',async()=>{
+ for(const auth of ['subscription','api']){
+  const f=hostFixture({kind:'claude',auth});f.handlers.session_start({},f.ctx);
+  f.routing.agentRoutingContext=()=>({fixedModel:{provider:'anthropic',id:'claude-sonnet',billing:'subscription',source:'pi-native'}});
+  const result=await f.tools.yam_delegate.execute('call',{executor:'claude',goal:'Inspect',requires:['text']},undefined,undefined,f.ctx);
+  assert.equal(f.dispatched.length,auth==='subscription'?1:0);
+  if(auth==='subscription')assert.equal(f.dispatched[0].agent.model,'claude-sonnet');
+  else assert.ok(result.details.error);
+ }
+});
+
+test('explicit Pi delegation keeps the API endpoint, reference and exact actor across dispatch and resume',async t=>{
+ const {invocation}=await import('../src-tauri/pi/agent-executor.mjs');
+ const previous={};
+ for(const [key,value] of Object.entries({YAM_CODEX_EXECUTABLE:'/native/codex',YAM_AGY_EXECUTABLE:'/native/agy',PI_BOUND_TEST_KEY:'private-example'})){
+  previous[key]=process.env[key];process.env[key]=value;
+ }
+ t.after(()=>{for(const [key,value] of Object.entries(previous))if(value===undefined)delete process.env[key];else process.env[key]=value;});
+ for(const [adapter,id,model] of [['codex','custom','vendor/gemini'],['agy','gemini','gemini']]){
+  const provider={id,model,base_url:'http://127.0.0.1:9376/v1',api_key_env:'PI_BOUND_TEST_KEY'};
+  const bind=()=>JSON.stringify({adapter,model,provider});
+  const f=hostFixture({kind:adapter,binding:bind});
+  f.handlers.session_start({},f.ctx);
+  const run=params=>f.tools.yam_delegate.execute('call',{goal:'Inspect',requires:['text'],...params},undefined,undefined,f.ctx);
+  const first=await run({});
+  assert.equal(first.details.error,null);
+  assert.equal(f.dispatched.length,1);
+  const job=invocation(f.dispatched[0].agent,{prompt:'Inspect',sessionDirectory:'/fixture/session'});
+  assert.equal(job.file,'/native/'+adapter);
+  assert.equal(job.env[adapter==='agy'?'GEMINI_API_KEY':'YAM_PROVIDER_API_KEY'],'private-example');
+  if(adapter==='agy'){
+   assert.equal(job.env.GOOGLE_GEMINI_BASE_URL,provider.base_url);
+   assert.ok(job.args.includes('{"modelProvider":"gemini"}'));
+  }else{
+   assert.ok(job.args.includes('model_provider="yam_api"'));assert.ok(job.args.some(arg=>arg.includes(provider.base_url)));
+   assert.ok(job.args.includes('forced_login_method="api"'));
+  }
+  assert.doesNotMatch(JSON.stringify([job.args,first.details,f.entries]),/private-example/);
+  provider.base_url='http://127.0.0.1:9377/v1';
+  const resume=await run({resume:first.details.tasks[0].taskId});assert.match(resume.details.error,/identity/i);assert.equal(f.dispatched.length,1);
+  await f.handlers.before_agent_start({messageType:'user',prompt:'Inspect'},f.ctx);
+  const conflict=await run({executor:adapter==='agy'?'codex':'agy'});assert.ok(conflict.details.error);assert.equal(f.dispatched.length,1);
+  await f.handlers.before_agent_start({messageType:'user',prompt:'Inspect'},f.ctx);
+  f.routing.billingPolicy=()=>'subscription';assert.ok((await run({})).details.error);assert.equal(f.dispatched.length,1);
+  await f.handlers.before_agent_start({messageType:'user',prompt:'Inspect'},f.ctx);
+  f.routing.billingPolicy=()=>'configured';provider.api_key_env='PI_BOUND_MISSING_KEY';
+  assert.match((await run({})).details.error,/credential/i);assert.equal(f.dispatched.length,1);
+ }
+});
+test('Pi fixed Google OAuth and same-name API and gateway never imply the official AGY account',async()=>{
+ for(const [provider,billing] of [['google','subscription'],['google','api'],['magpie','api'],['yam-gateway','gateway']]){
+  const f=hostFixture({kind:'agy'});f.handlers.session_start({},f.ctx);
+  f.routing.agentRoutingContext=()=>({fixedModel:{provider,id:'gemini',source:'pi-native',billing}});
+  const reply=await f.tools.yam_delegate.execute('call',{executor:'agy',goal:'Inspect',requires:['text']},undefined,undefined,f.ctx);
+  assert.match(reply.details.error,/selected.*connection|fixed.*connection/i);
+  assert.equal(f.dispatched.length,0);
+ }
+});
+
+test('delegated API runtimes isolate native history by the selected source', async()=>{
+ const {invocation}=await import('../src-tauri/pi/agent-executor.mjs');
+ const sessionDirectory='/fixture/agent-children';
+ for(const [kind,id,homeKey] of [['codex','custom','CODEX_HOME'],['agy','gemini','HOME']]){
+  const profile={kind,executable:'/fixture/'+kind,auth:'api',model:'gemini',provider:{id,model:'gemini',base_url:'http://127.0.0.1:9901',api_key_env:null}};
+  const job=()=>invocation(profile,{sessionDirectory,prompt:'Hello'});
+  const home=job().env[homeKey];assert.ok(home?.startsWith(sessionDirectory+'/'));
+  assert.equal(job().env[homeKey],home);
+  profile.provider.base_url='http://127.0.0.1:9902';assert.notEqual(job().env[homeKey],home);
+  assert.throws(()=>invocation(profile,{prompt:'Hello'}),/session directory/i);
+ }
+});
+
+test('source-bound Pi delegation refuses a separate collaboration role plan before resolving a role',()=>{
+ let runner;
+ const binding=JSON.stringify({adapter:'agy',model:'gemini',provider:null});
+ const pi={getFlag:name=>name==='yam-delegate-connection'?binding:false,registerProvider(){},on(){},registerTool(){},registerCommand(){}};
+ api.installAgents(pi,{installWorkflow:value=>runner=value},{createStream:()=>{}});
+ assert.throws(()=>runner.prepare({}),/selected delegation connection/i);
 });

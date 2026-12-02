@@ -1303,6 +1303,9 @@ input::placeholder {
 .confirmation-dialog .dialog-actions button:last-child { background:var(--error); color:var(--surface); border-color:var(--error); }
 .session-item {position:relative;}
 .session-item .session-row {padding-right:38px;}
+.session-item:has(.session-workflow-action) .session-row {padding-right:68px;}
+.session-workflow-action {position:absolute;right:36px;top:3px;width:28px;height:28px;color:var(--muted);}
+.session-workflow-action svg {width:15px;height:15px;}
 .session-context-menu {position:absolute;right:4px;top:3px;}
 .session-menu-trigger {display:flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:var(--ui-radius-control);color:var(--muted);cursor:pointer;opacity:0;}
 .session-menu-trigger svg {width:16px;height:16px;}

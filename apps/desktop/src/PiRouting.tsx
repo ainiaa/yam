@@ -349,11 +349,12 @@ export function LaunchConfigurationSummary({launch,label,routingName,routingConf
     parts.push(t('Routing channels: {{channels}}',{channels:channels.join(' + ')||t('Configured channels')}));
    }else parts.push(t(piSubscriptionOnly(launch.extra_args)?'Subscription only':'Configured channels'));
   }else if(launch.adapter!=='shell'&&launch.adapter!=='custom'){
-   const selection=launch.adapter==='codex'||launch.adapter==='pi'||launch.adapter==='omp'?parseNativeModelDefaults(launch.adapter,launch.extra_args):null;
-   const model=isProviderConfig(launch.provider)?launch.provider.model:selection?.model;
-   if(model)parts.push(t('Fixed model: {{model}} · {{effort}}',{model,effort:selection?.effort||t('Use CLI defaults')}));
-   else if(selection)parts.push(selection.effort?t('Default reasoning: {{effort}}',{effort:selection.effort}):t('Use CLI defaults'));
+   const selection=launch.adapter==='codex'||launch.adapter==='pi'||launch.adapter==='omp'||launch.adapter==='agy'?parseNativeModelDefaults(launch.adapter,launch.extra_args):null;
    const connection=connectionDetails(launch);
+   const model=isProviderConfig(launch.provider)?connection.model:selection?.model;
+   if(model==='Model selected by CLI configuration')parts.push(t(model));
+   else if(model)parts.push(t('Fixed model: {{model}} · {{effort}}',{model,effort:selection?.effort||t('Use CLI defaults')}));
+   else if(selection)parts.push(selection.effort?t('Default reasoning: {{effort}}',{effort:selection.effort}):t('Use CLI defaults'));
    parts.push(t(isProviderConfig(launch.provider)&&['localhost','127.0.0.1','[::1]'].includes(new URL(launch.provider.base_url).hostname)?'Local gateway':connection.source));
   }
  }catch{parts.splice(1,parts.length,t('Launch configuration needs attention'));}
@@ -372,7 +373,7 @@ export function NativeModelDefaults({adapter,args,cwd,invoke,onChange,modelLocke
  },[adapter,cwd,invoke]);
  const key=adapter==='codex'&&selection.model?`yam-codex/${selection.model}`:selection.model;
  const choices=models.filter(model=>!model.legacy_alias);
- function change(fields:Partial<typeof selection>){try{onChange(buildNativeModelArgs(adapter,args,{...selection,...fields}));setError('');}catch(error){setError(String(error));}}
+ function change(fields:Partial<typeof selection>){try{onChange(buildNativeModelArgs(adapter,args,{...selection,...fields},modelLocked));setError('');}catch(error){setError(String(error));}}
  return <div role="group" aria-label={t('Model and reasoning')} className="launch-model-defaults">
   {!modelLocked&&<label><span>{t('Default model')}</span>
    {adapter==='omp'?<input value={selection.model} maxLength={512} placeholder="yam-chatgpt/gpt-6-luna" spellCheck={false} disabled={!!issue} onChange={event=>change({model:event.currentTarget.value.trim()})}/>
