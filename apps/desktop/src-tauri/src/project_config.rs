@@ -164,7 +164,8 @@ fn validate_settings(value: &Value, template: bool) -> Result<(), String> {
             }
             if key == "adapter"
                 && ![
-                    "shell", "custom", "codex", "claude", "gemini", "opencode", "pi", "omp",
+                    "shell", "custom", "codex", "claude", "gemini", "opencode", "pi", "omp", "dsh",
+                    "agy",
                 ]
                 .contains(&text)
             {
@@ -482,6 +483,19 @@ pub(crate) fn set_global(private: &Path, global: &LaunchSettings) -> Result<(), 
         &serde_json::to_value(global).map_err(|_| code("project_config_invalid"))?,
         false,
     )?;
+    if global
+        .0
+        .get("adapter")
+        .is_some_and(|value| value == "codex")
+        && global.0.get("provider").is_none_or(Value::is_null)
+    {
+        if let Some(args) = global.0.get("extra_args").and_then(Value::as_str) {
+            let args = crate::parse_agent_args(args)?;
+            if let Some(options) = crate::codex_context::picked_subscription_options(&args) {
+                crate::codex_context::validate_picked_subscription_options(options)?;
+            }
+        }
+    }
     let mut store = read_store(private)?;
     store.global = global.clone();
     write_store(private, &store)
@@ -672,6 +686,23 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     static FIXTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn codex_subscription_defaults_reject_overrides_before_saving() {
+        let fixture = Fixture::new();
+        let base: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/picked-codex-launch.json"
+        ))
+        .unwrap();
+        let args = base["extra_args"].as_str().unwrap();
+        for (suffix, allowed) in [(" --no-alt-screen", true), (" --profile other", false)] {
+            let global = serde_json::from_value(
+                json!({"adapter":"codex","extra_args":format!("{args}{suffix}")}),
+            )
+            .unwrap();
+            assert_eq!(set_global(&fixture.private, &global).is_ok(), allowed);
+        }
+    }
     struct Fixture {
         base: PathBuf,
         project: PathBuf,

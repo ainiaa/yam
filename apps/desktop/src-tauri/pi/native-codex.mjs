@@ -8,6 +8,7 @@ import {handoffContext,handoffMessage} from './handoff-context.mjs';
 import {nativeError,withFailure,failureOf,projectFailure} from './failure.mjs';
 const provider='yam-codex',api='yam-native-codex',receiptType='yam.native-codex.v1',resetType='yam.native-codex-reset.v1';
 const zero={input:0,output:0,cacheRead:0,cacheWrite:0,total:0};
+const toolOnlySections=new Set(['tools','skills','mcp_servers']);
 export const isChatGPT=(ctx,m)=>m?.provider===provider||m?.provider==='openai-codex'||['openai','openai-codex'].includes(m?.provider)&&ctx.modelRegistry.isUsingOAuth?.(m)===true;
 export async function readNativeModels(path=join(process.env.CODEX_HOME??join(homedir(),'.codex'),'models_cache.json')){
  try{
@@ -78,7 +79,8 @@ export function createNativeCodex(pi,{createStream,getTools,getSystemPrompt,norm
     if(epoch!==executionEpoch)throw Error('Native turn changed; task was not started');
     transcript=normalizeContext?.(transcript)??transcript;
     readonly=route?.mode==='readonly'||model.yamNativeMode==='readonly'||options.toolChoice==='none'||!(getTools(transcript)?.length);
-    ownsDiagnostics=!readonly&&!attempted;
+    const compactContext=readonly&&route?.compactContext===true&&options.toolChoice!=='none';
+    ownsDiagnostics=(!readonly||compactContext)&&!attempted;
     if(ownsDiagnostics){execution=null;progress({stage:'preparing',discoveryMs:null,startupMs:null,firstResponseMs:null,executionMs:null});}
     if(process.platform==='win32')throw nativeError('platform-unsupported','YAM Pi native Codex execution on Windows is not supported yet; no task started or backend fallback');
     if(!ctx)throw Error('Native Codex session is not initialized');
@@ -104,12 +106,16 @@ export function createNativeCodex(pi,{createStream,getTools,getSystemPrompt,norm
     if(required.some(c=>!agent.capabilities.includes(c)))throw nativeError('capability-unavailable','Native Codex lacks a required capability');
     const messages=transcript.messages??[],latest=readonly?null:records().at(-1),identity=JSON.stringify({model:model.id,thinking:options.reasoning??'off',cwd:ctx.cwd,executable:agent.executable??executable});
     const resume=latest?.status==='completed'&&latest.identity===identity&&route?.intent!=='new'?latest.sessionId:null;
-    const systemPrompt=getSystemPrompt(transcript)??'',handoff=handoffContext(messages,resume?latest.contextCheckpoint:null,systemPrompt);
+    // The read-only runner has no tools. Retain user and project instructions, including unknown sections.
+    const promptContext=compactContext?{...transcript,messages:messages.map(message=>message.role==='system'&&message.sections?
+     {...message,sections:Object.fromEntries(Object.entries(message.sections).filter(([name])=>!toolOnlySections.has(name)))}:message)}:transcript;
+    const systemPrompt=getSystemPrompt(promptContext)??'';
+    const handoff=handoffContext(messages,resume?latest.contextCheckpoint:null,systemPrompt);
     const incoming=handoff.messages;
     const images=incoming.flatMap(m=>Array.isArray(m.content)?m.content.filter(b=>b.type==='image'):[]);
     if(images.length&&!agent.capabilities.includes('image_input'))throw nativeError('capability-unavailable','Native Codex cannot read these attachments');
     const data=incoming.filter(m=>m.role!=='system').map(handoffMessage);
-    const roles=!readonly&&process.env.YAM_AGENT_ROUTING_CHILD!=='1'&&Array.isArray(route?.roles)&&!route.roles.some(r=>r?.id==='pi-fixed')?route.roles.flatMap(r=>{
+    const roles=!readonly&&!pi.getFlag?.('yam-delegate-connection')&&process.env.YAM_AGENT_ROUTING_CHILD!=='1'&&Array.isArray(route?.roles)&&!route.roles.some(r=>r?.id==='pi-fixed')?route.roles.flatMap(r=>{
      if(!['pi-small','pi-medium','pi-strong'].includes(r?.id)||r.auth!=='subscription'||typeof r.model!=='string')return [];
      const separator=r.model.indexOf('/'),source=r.model.slice(0,separator),id=r.model.slice(separator+1);
      if(!['yam-codex','openai-codex','openai'].includes(source)||!models.has(id)||!['off','minimal','low','medium','high','xhigh','max','ultra'].includes(r.thinking))return [];
@@ -136,13 +142,13 @@ export function createNativeCodex(pi,{createStream,getTools,getSystemPrompt,norm
     const result=await execute({...agent,model:model.id,thinking:model.thinkingLevelMap?.[options.reasoning??'off']??options.reasoning??'off'},{prompt,cwd:ctx.cwd,mode:readonly?'readonly':'task',allowCollaboration,resume:resume??null,sessionDirectory:file?join(dirname(file),'native-codex'):undefined,images,requires:required,signal:options.signal,validateImage,onLine:line=>{
      if(finished||epoch!==executionEpoch)return;
      const event=JSON.parse(line);
-     if(!readonly){
+     if(ownsDiagnostics){
       if(event.type==='thread.started')progress({stage:'executing',startupMs:execution?.startupMs??elapsed(executionStarted)});
       if(event.type==='item.completed'&&event.item?.type==='agent_message'&&event.item.text?.trim()&&execution?.firstResponseMs===null)progress({firstResponseMs:elapsed(executionStarted)});
      }
      if(event.type==='thread.started'&&receipt){dispatched=true;receipt.sessionId=sessionIdFromEvent('codex',event);record();}
      if(readonly&&['item.started','item.completed'].includes(event.type)&&event.item&&!['agent_message','reasoning','todo_list','error'].includes(event.item.type))throw Error('Read-only native inference attempted a tool; task stopped');
-     if(event.type==='item.started'&&ownsDiagnostics)ctx.ui.setStatus('yam-native','Codex CLI · 原生工具执行中');
+     if(event.type==='item.started'&&ownsDiagnostics&&!process.env.YAM_PI_CONTROL_FILE)ctx.ui.setStatus('yam-native','Codex CLI · 原生工具执行中');
     }});
     dispatched=true;
     if(epoch!==executionEpoch)throw Error('Native turn changed; inspect the unfinished native task before retrying');

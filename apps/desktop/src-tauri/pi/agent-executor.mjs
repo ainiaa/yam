@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os';
 import {mkdir,lstat,stat,writeFile,readFile,realpath,mkdtemp,rm} from 'node:fs/promises';
 import {isAbsolute,join,resolve,relative,sep,dirname} from 'node:path';
 import {nativeError,withFailure,failureOf,projectFailure} from './failure.mjs';
+import {isAgyApiModelId} from './model-label.mjs';
 export const isNativeSessionId=value=>typeof value==='string'&&value.length===36&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(value);
 const owned=new Map(),CLEANUP_GRACE_MS=250,CLEANUP_ATTEMPTS=2;
 const WINDOWS_UNSUPPORTED='YAM Pi native execution on Windows is not supported until process-tree cleanup is available; no task started or backend fallback';
@@ -95,6 +96,34 @@ export function validateAgentPrompt(prompt){
  if(typeof prompt!=='string'||!prompt.trim()||prompt.includes('\0'))throw nativeError('protocol-invalid','Invalid agent prompt');
  if(prompt.length>maxAgentPromptCharacters)throw nativeError('context-budget','Native handoff context exceeds the 128000 character budget; compact or split the task explicitly');
 }
+// The launch snapshot stores only an environment-variable reference, including in resumed identities.
+export function delegateConnection(raw){
+ if(raw===undefined||raw===null||raw===false)return null;
+ let binding;
+ try{binding=JSON.parse(raw);}catch{throw Error('Invalid Pi delegation connection');}
+ const exact=(obj,keys)=>obj&&typeof obj==='object'&&!Array.isArray(obj)&&Object.keys(obj).length===keys.length&&keys.every(k=>Object.hasOwn(obj,k));
+ if(!exact(binding,['adapter','model','provider'])||!['agy','codex'].includes(binding.adapter)||typeof binding.model!=='string')throw Error('Invalid Pi delegation connection');
+ const {adapter,model,provider}=binding;
+ if(provider===null){
+  if(!/^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/.test(model))throw Error('Invalid native delegation model');
+  return {adapter,model,provider:null};
+ }
+ if(!exact(provider,['id','model','base_url','api_key_env'])||provider.model!==model||!model||model.length>256||/[\s\p{Cc}]/u.test(model)||
+  !(adapter==='agy'?provider.id==='gemini'&&isAgyApiModelId(model):['codex','custom','deepseek'].includes(provider.id)))throw Error('Invalid API delegation connection');
+ const {id,base_url,api_key_env}=provider;
+ let url;try{url=new URL(base_url);}catch{throw Error('Invalid API delegation endpoint');}
+ const local=['localhost','127.0.0.1','[::1]'].includes(url.hostname);
+ if(typeof base_url!=='string'||base_url.length>2048||/[\s\p{Cc}]/u.test(base_url)||url.username||url.password||url.hash||url.search||
+  !(url.protocol==='https:'||local&&url.protocol==='http:')||
+  !(api_key_env===null?local:typeof api_key_env==='string'&&/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(api_key_env)&&!/^YAM_/i.test(api_key_env)))
+  throw Error('Invalid API delegation endpoint or credential reference');
+ return {adapter,model,provider:{id,model,base_url,api_key_env}};
+}
+export function delegateCredential(provider){
+ const key=provider.api_key_env===null?'yam-local-gateway':process.env[provider.api_key_env];
+ if(!key||/^\p{White_Space}*$/u.test(key)||/\p{Cc}/u.test(key)||Buffer.byteLength(key)>16384)throw Error('Selected API credential is unavailable; check its environment variable');
+ return key;
+}
 export function invocation(profile,{prompt,resume=null,sessionDirectory,imagePaths=[],imageSchema,outputSchema,images=[],mode='task',allowCollaboration=false,workflowWriter=false}={}){
  validateAgentPrompt(prompt);
  if(!isAbsolute(profile.executable??''))throw Error('Agent executable must be an absolute installed path');
@@ -102,11 +131,34 @@ export function invocation(profile,{prompt,resume=null,sessionDirectory,imagePat
  const env={...process.env};
  for(const name of Object.keys(env))if(name.startsWith('YAM_'))delete env[name];
  env.YAM_AGENT_ROUTING_CHILD='1';
+ if(profile.provider){
+  if(!isAbsolute(sessionDirectory??''))throw Error('API delegation requires its owned session directory');
+  const binding=delegateConnection(JSON.stringify({adapter:profile.kind,model:profile.model,provider:profile.provider}));
+  const fingerprint=createHash('sha256').update(JSON.stringify(binding)).digest('hex');
+  const home=join(sessionDirectory,'provider-'+fingerprint);
+  env[profile.kind==='codex'?'CODEX_HOME':'HOME']=home;
+ }
  let args=[],id=resume;
  if(profile.kind==='codex'){
-  if(profile.auth!=='subscription')throw nativeError('subscription-required','Codex delegation requires a verified ChatGPT subscription login');
+  if(profile.provider?profile.auth!=='api':profile.auth!=='subscription')throw nativeError('subscription-required','Codex delegation requires a verified ChatGPT subscription login');
   for(const name of ['OPENAI_API_KEY','CODEX_API_KEY','OPENAI_BASE_URL'])delete env[name];
-  args=['exec','--json','--skip-git-repo-check','--sandbox',mode==='readonly'?'read-only':'workspace-write','-c','approval_policy="never"','-c','forced_login_method="chatgpt"','-c','model_provider="openai"'];
+  args=['exec','--json','--skip-git-repo-check','--sandbox',mode==='readonly'?'read-only':'workspace-write','-c','approval_policy="never"'];
+  if(profile.provider){
+   const {provider}=delegateConnection(JSON.stringify({adapter:'codex',model:profile.model,provider:profile.provider}));
+   const credential=delegateCredential(provider);
+   if(provider.api_key_env)delete env[provider.api_key_env];
+   env.YAM_PROVIDER_API_KEY=credential;
+   args.unshift('--no-daemon');
+   args.push('-c','forced_login_method="api"','-c','model_provider="yam_api"','-c','model_providers.yam_api.name="YAM explicit API"',
+    '-c','model_providers.yam_api.base_url='+JSON.stringify(provider.base_url),'-c','model_providers.yam_api.wire_api="responses"',
+    '-c','model_providers.yam_api.env_key="YAM_PROVIDER_API_KEY"','-c','model_providers.yam_api.requires_openai_auth=false',
+    '-c','model_providers.yam_api.supports_websockets=false','-c','shell_environment_policy.exclude=["YAM_PROVIDER_API_KEY"]');
+  }else{
+   args.unshift('--no-daemon');
+   args.push('-c','forced_login_method="chatgpt"','-c','model_provider="openai"',
+    '-c','openai_base_url="https://chatgpt.com/backend-api/codex"','-c','chatgpt_base_url="https://chatgpt.com/backend-api"');
+   for(const key of ['CODEX_AUTH_TOKEN','CODEX_ACCESS_TOKEN','CODEX_AUTH_URL','CODEX_LOGIN_URL','OPENAI_ACCESS_TOKEN'])delete env[key];
+  }
   if((mode==='readonly'||allowCollaboration===true)&&typeof profile.runtimeFeatures?.respect_system_proxy==='boolean')args.push('-c',`features.respect_system_proxy=${profile.runtimeFeatures.respect_system_proxy}`);
   if(mode!=='readonly'&&allowCollaboration===true){
    // Ignore role/provider overrides while retaining native authentication and default Skill discovery.
@@ -140,6 +192,23 @@ export function invocation(profile,{prompt,resume=null,sessionDirectory,imagePat
   if(profile.thinking)args.push('--effort',profile.thinking);
   if(resume)args.push('--resume',resume);
   if(images.length){args.push('--input-format','stream-json');prompt=JSON.stringify({type:'user',message:{role:'user',content:[{type:'text',text:prompt},...images.map(i=>({type:'image',source:{type:'base64',media_type:i.mimeType,data:i.data}}))]}})+'\n';}
+ }else if(profile.kind==='agy'){
+  if((profile.provider?profile.auth!=='api':profile.auth!=='native-login')||images.length)throw Error('Antigravity requires native login and a text goal');
+  for(const name of ['GEMINI_API_KEY','GOOGLE_API_KEY','GOOGLE_GEMINI_BASE_URL','AGY_ADC_AUTH'])delete env[name];
+  if(profile.provider){
+   const {provider}=delegateConnection(JSON.stringify({adapter:'agy',model:profile.model,provider:profile.provider}));
+   if(provider.api_key_env)delete env[provider.api_key_env];
+   env.GEMINI_API_KEY=delegateCredential(provider);
+   env.GOOGLE_GEMINI_BASE_URL=provider.base_url;
+  }
+  args=['--input-format','stream-json','--output-format','stream-json','--sandbox','--disable-slash-commands','--settings',JSON.stringify({modelProvider:profile.provider?'gemini':''})];
+  if(profile.model)args.push('--model',profile.model);
+  if(profile.thinking){
+   if(!['low','medium','high','xhigh','max'].includes(profile.thinking))throw Error('Unsupported Antigravity reasoning effort');
+   args.push('--effort',profile.thinking);
+  }
+  if(resume)args.push('--conversation',resume);
+  prompt=JSON.stringify({event:'user',message:{content:prompt}})+'\n';
  }else if(profile.kind==='gemini'){
   args=['--prompt','Execute the task supplied on stdin.','--output-format','stream-json','--approval-mode','default'];
   if(profile.thinking)throw Error('Fixed reasoning is not verified for the Gemini adapter');
@@ -162,7 +231,7 @@ export function invocation(profile,{prompt,resume=null,sessionDirectory,imagePat
  return {file:profile.executable,args,env,input:prompt,sessionId:id};
 }
 export function sessionIdFromEvent(kind,event){
- const value=kind==='codex'?(event.type==='thread.started'?event.thread_id:null):kind==='claude'?event.session_id:kind==='gemini'?(event.type==='init'?event.session_id:null):kind==='pi'?(event.type==='session'?event.id:null):null;
+ const value=kind==='agy'?(event.event==='result'?event.result?.conversation_id:null):kind==='codex'?(event.type==='thread.started'?event.thread_id:null):kind==='claude'?event.session_id:kind==='gemini'?(event.type==='init'?event.session_id:null):kind==='pi'?(event.type==='session'?event.id:null):null;
  if(value!==undefined&&value!==null&&!isNativeSessionId(value))throw nativeError('protocol-invalid','Invalid native session ID',{stage:'verification',dispatch:'started'});
  return value??null;
 }
@@ -177,6 +246,11 @@ export function parseEvents(kind,stdout){
    if(event.type==='turn.failed'||event.type==='error')failed=true;
   }else if(kind==='claude'){
    if(event.type==='result'){terminal=true;failed||=event.is_error===true;usage=event.usage??null;text=event.result??'';}
+  }else if(kind==='agy'){
+   if(event.event==='result'){
+    if(terminal||!isNativeSessionId(session))throw nativeError('protocol-invalid','Invalid Antigravity task receipt');
+    terminal=true;failed=event.result.status!=='SUCCESS';text=typeof event.result.response==='string'?event.result.response:'';usage=event.result.usage??null;
+   }
   }else if(kind==='gemini'){
    if(event.type==='message'&&event.role==='assistant')text+=event.content??'';
    if(event.type==='error')failed=true;
@@ -215,8 +289,15 @@ export async function discoverAgents(executables,probe=runProcess,{onFailure}={}
    if(auth.code===0&&data.loggedIn===true&&billing)agents.push({id:'claude',kind:'claude',executable:executables.claude,auth:billing,capabilities:['text','files','image_input']});
   }catch{}
  }
- // Gemini exposes no verified status probe here; only an explicitly configured API-key channel is advertised.
- if(executables.gemini&&process.env.GEMINI_API_KEY)agents.push({id:'gemini',kind:'gemini',executable:executables.gemini,auth:'api',capabilities:['text','files']});
+ if(executables.agy){
+  try{
+   const version=await probe(executables.agy,['--version'],{timeoutMs:3000,maxBytes:4096});
+   if(version.code===0&&/^\d+\.\d+\.\d+$/.test(version.stdout.trim()))
+    agents.push({id:'agy',kind:'agy',executable:executables.agy,auth:'native-login',capabilities:['text','files']});
+  }catch{}
+ }
+ if(isAbsolute(executables.gemini??'')&&process.env.GEMINI_API_KEY?.trim())
+  agents.push({id:'gemini',kind:'gemini',executable:executables.gemini,auth:'api',capabilities:['text','files']});
  return agents;
 }
 // Catalog snapshots may be stale for one minute; execution always checks the current login.
@@ -276,6 +357,15 @@ export async function executeAgent(profile,options,runner=runProcess){
   }
  }
  const job=invocation(profile,{...options,...extra,prompt:options.prompt+(extra.imageSchema?'\nUse the native image generation tool. Save freshly generated images in the image artifact directory. Return JSON with summary and artifacts listing canonical image paths without parent traversal. Do not replace image generation with SVG, placeholder files or API calls.\nImage artifact directory: '+JSON.stringify(artifactDirectory):'')});
+ if(profile.provider){
+  const home=job.env[profile.kind==='codex'?'CODEX_HOME':'HOME'];
+  await mkdir(options.sessionDirectory,{recursive:true,mode:0o700});
+  for(const path of [options.sessionDirectory,home]){
+   if(path===home)await mkdir(path,{mode:0o700}).catch(error=>{if(error.code!=='EEXIST')throw error;});
+   const meta=await lstat(path);
+   if(!meta.isDirectory()||meta.isSymbolicLink()||(meta.mode&0o077)!==0)throw Error('Private API session directory is unavailable');
+  }
+ }
  if(profile.kind==='pi'){
   await mkdir(options.sessionDirectory,{recursive:true,mode:0o700});
   if(options.resume){const meta=await lstat(join(options.sessionDirectory,options.resume+'.jsonl')).catch(()=>null);if(!meta?.isFile()||meta.isSymbolicLink())throw Error('Pi child session is missing; refusing to create a replacement');}
@@ -290,6 +380,7 @@ export async function executeAgent(profile,options,runner=runProcess){
  if(result.code!==0)throw nativeError('process-exit',`Agent exit ${result.code??result.signal}; inspect its native session before retrying`,{stage:'execution',dispatch:'started'});
  const parsed=parseEvents(profile.kind,result.stdout);
  if(profile.kind==='codex'&&options.mode!=='readonly'&&!isNativeSessionId(parsed.sessionId))throw nativeError('native-session-missing','Native Codex returned no verified session identity; inspect its results before retrying',{stage:'verification',dispatch:'started'});
+ if(profile.kind==='gemini'&&options.resume&&!parsed.sessionId)throw nativeError('native-session-missing','Gemini returned no verified session identity; inspect its results before retrying',{stage:'verification',dispatch:'started'});
  if(options.resume&&parsed.sessionId&&parsed.sessionId!==options.resume)throw nativeError('native-session-mismatch','Native agent resumed a different session',{stage:'verification',dispatch:'started'});
  if(extra.imageSchema)Object.assign(parsed,await verifyImageArtifacts(parsed.finalText,{...options,artifactDirectory,allocatedDirectories}));
  return {...parsed,sessionId:parsed.sessionId??job.sessionId};

@@ -214,7 +214,7 @@ Author: Jeff.Liu. `events --json --cursor-file <path>` projects bounded owner li
 
 ## GUI updater source boundary
 
-The normal window now exposes **Updates**, finite status/check/download/cancel controls and a boolean startup-check preference, using the locked Rust SDK2.13.1. The current updater configuration is absent, so the GUI remains unconfigured with zero SDK registration/lookup/network. Installation always refuses. Supplied deployment configuration, real SDK network/signature behavior and native install/compatibility/backup acceptance remain pending. See [updater boundary](../../docs/yam-updater.md) and [source evidence](../../docs/evidence/yam-updater-t20/README.md); the earlier SDK-only evidence remains historical.
+**Updates** uses the configured signed release feed and offers status, check, download, cancel and manual installation controls. Installation requires an idle compatible owner, validates the staged macOS bundle on the same volume, then exchanges it atomically with the installed app. The UI directs users to a manual update when the volume or installation location cannot support this. See the [current updater behavior](../../docs/yam-updater.md) and [historical T20 source evidence](../../docs/evidence/yam-updater-t20/README.md).
 
 ## Release configuration hardening only
 

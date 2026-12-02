@@ -60,7 +60,7 @@ export function magpieModels(data,endpoint,buildModel){
  return result;
 }
 
-export function installRouting(pi,policy,{models,createStream,run,delegate}){
+export function installRouting(pi,policy,{models,createStream,run,delegate,onSelection}){
  for(const name of ['registerProvider','appendEntry','on','registerCommand'])if(typeof pi[name]!=='function')throw Error('OMP routing requires '+name);
  const lookup=k=>models.find(m=>identity(m)===k);
  const keys=tier=>[policy[tier],...(policy.executionFallbacks[tier]??[])].filter(Boolean);
@@ -123,6 +123,7 @@ export function installRouting(pi,policy,{models,createStream,run,delegate}){
     }
     chosen=lookup(receipt.model);if(!chosen||images&&!chosen.input?.includes('image')||receipt.effort!=='off'&&!chosen.thinking?.efforts.includes(receipt.effort))throw Error('Saved execution model or reasoning is unavailable');
     check();status(`${billing(chosen)==='subscription'?'ChatGPT 订阅':'Magpie'} · ${chosen.id} · ${receipt.effort}`);
+    onSelection?.(chosen,receipt.effort);
     let terminal=false;
     const inner=delegate(chosen,ctx,{...options,reasoning:receipt.effort,maxTokens:Math.min(options.maxTokens??chosen.maxTokens,chosen.maxTokens)});
     for await(const event of inner){

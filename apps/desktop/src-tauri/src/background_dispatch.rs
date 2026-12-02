@@ -164,6 +164,17 @@ pub(super) fn dispatch(
                         argument(args, "request")?,
                     ),
                 )?),
+                "managed_conversation_control" => {
+                    let history = manager.history(app)?;
+                    let record = history.get(&argument::<String>(args, "session_id")?)?;
+                    let generation = argument::<String>(args, "generation")?;
+                    return crate::pi_router::conversation_request(
+                        &history.root,
+                        &record,
+                        &generation,
+                        argument(args, "request")?,
+                    );
+                }
                 "pi_routing_catalog" => serde_json::to_value(tauri::async_runtime::block_on(
                     crate::pi_routing_catalog(
                         app.clone(),
@@ -192,6 +203,14 @@ pub(super) fn dispatch(
                 )?),
                 "preview_archive_deletion" => {
                     serde_json::to_value(crate::preview_archive_deletion(
+                        app.clone(),
+                        manager,
+                        argument(args, "session_ids")?,
+                        argument(args, "validate_only")?,
+                    )?)
+                }
+                "preview_project_deletion" => {
+                    serde_json::to_value(crate::preview_project_deletion(
                         app.clone(),
                         manager,
                         argument(args, "session_ids")?,
@@ -285,6 +304,14 @@ pub(super) fn dispatch(
                     manager,
                     argument(args, "request")?,
                 )?),
+                "receipt_capture_busy" => {
+                    let session: String = argument(args, "session_id")?;
+                    let receipt: String = argument(args, "receipt_id")?;
+                    let history = manager.history(app)?;
+                    serde_json::to_value(crate::run_changes::receipt_capture_busy(
+                        &history, &session, &receipt,
+                    ))
+                }
                 "next_attention" => serde_json::to_value(crate::next_attention(
                     app.clone(),
                     manager,
@@ -356,6 +383,11 @@ pub(super) fn dispatch(
                         argument(args, "pause_revision")?,
                     )?)
                 }
+                "read_all_agent_receipts" => serde_json::to_value(crate::read_all_agent_receipts(
+                    app.clone(),
+                    manager,
+                    argument(args, "snapshot")?,
+                )?),
                 "read_agent_receipt" => serde_json::to_value(crate::read_agent_receipt(
                     app.clone(),
                     manager,
@@ -497,7 +529,10 @@ pub(super) fn dispatch_with<'a>(
             .map_err(|_| "Input ownership lock poisoned")?
             .claim(&id, &request.client, now)?;
     }
-    if request.command == "pi_routing_control" {
+    if matches!(
+        request.command.as_str(),
+        "pi_routing_control" | "managed_conversation_control"
+    ) {
         let id: String = argument(args, "session_id")?;
         if !manager
             .input_leases
@@ -558,8 +593,9 @@ pub(super) fn dispatch_with<'a>(
     }
     let result = match request.command.as_str() {
         "diagnostics_report" => serde_json::to_value(crate::diagnostics::collect_owner(&manager)),
-        "get_git_context" => serde_json::to_value(crate::git_context::query(
+        "get_git_context" => serde_json::to_value(crate::git_context::query_with_worktrees(
             std::path::Path::new(&argument::<String>(args, "path")?),
+            args["include_worktrees"] == true,
         )?),
         "cancel_history_capacity" => serde_json::to_value(crate::cancel_history_capacity(manager)?),
         "open_terminal_stream" => {
@@ -672,8 +708,16 @@ pub(super) fn dispatch_with<'a>(
         "background_status" => Ok(serde_json::json!({"pid":std::process::id(),
             "runtime_pid":manager.terminal_runtime.lock().map_err(|_|"Terminal runtime lock poisoned")?.as_ref().and_then(|r|r.process_id().ok()),
             "desktop_connected":manager.desktop_connected.load(Ordering::Acquire) && manager.desktop_focus.lock().map_err(|_|"Desktop focus lock poisoned")?.0.elapsed() < Duration::from_secs(3),
+            "agy_launch_v1":true,
+            "model_connections_v1":true,
+            "picked_codex_subscription_v1":true,
+            "bound_terminal_resume_v1":true,
+            "agy_acp_resume_v1":true,
+            "inbox_filters_v1":true,
+            "receipt_capture_busy_v1":true,
             "ssh_launch_v1":true,
             "zsh_command_reporting_v1":true,
+            "project_history_deletion_v1":true,
             "updater_idle_install_v1":true,
             "updater_idle_install_v2":true,
             "active_sessions":manager.sessions.lock().map_err(|_|"Session manager lock poisoned")?.len()})),

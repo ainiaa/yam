@@ -117,6 +117,11 @@ export async function createNativeRelay({socketPath,backendPath,onRequest=async 
   const upstream=write(peer,client,maxRequestQueue),downstream=write(client,peer,maxResponseQueue);
   let eventsPending=Promise.resolve(),queued=0,eventBytes=0;
   const respond=message=>downstream(encode(JSON.stringify(message),false));
+  const respondBackend=message=>{
+   controller.signal.throwIfAborted();
+   if(peer.destroyed)throw Error('Codex App Server is unavailable');
+   upstream(encode(JSON.stringify(message),true));
+  };
   const internalPrefix='yam-relay-'+randomBytes(16).toString('hex')+'-',internal=new Map();let sequence=0;
   const requestBackend=(method,params,{signal}={})=>{
    const requestSignal=AbortSignal.any([controller.signal,AbortSignal.timeout(15000),...signal?[signal]:[]]);
@@ -126,7 +131,7 @@ export async function createNativeRelay({socketPath,backendPath,onRequest=async 
     const finish=(callback,value)=>{internal.delete(id);requestSignal.removeEventListener('abort',cancel);callback(value);};
     const cancel=()=>finish(reject,requestSignal.reason);
     requestSignal.addEventListener('abort',cancel,{once:true});
-    internal.set(id,message=>message.error?finish(reject,Error('Codex App Server rejected '+method)):finish(resolve,message.result));
+    internal.set(id,message=>message.error?finish(reject,Object.assign(Error('Codex App Server rejected '+method),{code:'native-request-rejected'})):finish(resolve,message.result));
     try{upstream(encode(JSON.stringify({id,method,params}),true));}catch(error){finish(reject,error);}
    });
   };
@@ -135,7 +140,7 @@ export async function createNativeRelay({socketPath,backendPath,onRequest=async 
    if(queued>maxRequestQueue)throw new RelayProtocolError('Codex relay request queue exceeded');
    void (async()=>{
     if(controller.signal.aborted)return;
-    const next=await onRequest(message,{signal:controller.signal,respond,requestBackend});
+    const next=await onRequest(message,{signal:controller.signal,respond,respondBackend,requestBackend});
     if(controller.signal.aborted)return;
     if(next===null)return;
     upstream(next===message?wire:encode(JSON.stringify(next),true));
@@ -150,7 +155,7 @@ export async function createNativeRelay({socketPath,backendPath,onRequest=async 
    if(!filterEvent(message))return;
    eventBytes+=wire.length;
    if(eventBytes>maxResponseQueue)throw new RelayProtocolError('Codex relay event queue exceeded');
-   eventsPending=eventsPending.then(async()=>{if(controller.signal.aborted)return;await onEvent(message);downstream(wire);}).finally(()=>{eventBytes-=wire.length;}).catch(error=>fail('App Server event',error));
+   eventsPending=eventsPending.then(async()=>{if(controller.signal.aborted)return;await onEvent(message,controller.signal);downstream(wire);}).finally(()=>{eventBytes-=wire.length;}).catch(error=>fail('App Server event',error));
   });
   client.on('data',chunk=>{try{requests(chunk);}catch(error){fail('client message',error);}});
   peer.on('data',chunk=>{try{events(chunk);}catch(error){fail('App Server message',error);}});

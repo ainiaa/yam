@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 pub struct AgentReceipt {
     pub id: String,
     pub revision: u64,
+    #[serde(default, skip_serializing_if = "zero_arrival_revision")]
+    pub(crate) arrival_revision: u64,
     pub turn_id: String,
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -12,6 +14,20 @@ pub struct AgentReceipt {
     pub read: bool,
     pub error: Option<String>,
 }
+fn zero_arrival_revision(revision: &u64) -> bool {
+    *revision == 0
+}
+
+impl AgentReceipt {
+    pub(crate) fn mark_read(&mut self) {
+        self.read = true;
+        if ["pending", "failed"].contains(&self.delivery.as_str()) {
+            self.delivery = "suppressed".into();
+            self.error = None;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentState {
     pub generation: String,
@@ -31,6 +47,8 @@ pub struct AgentState {
     pub revision: u64,
     #[serde(default)]
     pub last_state_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_started_at: Option<u64>,
     #[serde(default)]
     pub route_pending: bool,
     pub turns: Vec<String>,
@@ -138,6 +156,7 @@ impl Default for AgentState {
             integration: "unavailable".into(),
             revision: 0,
             last_state_at: None,
+            turn_started_at: None,
             route_pending: false,
             turns: vec![],
             seen: vec![],
@@ -177,6 +196,15 @@ impl AgentState {
             || self.permission_keys != next.permission_keys;
         if current && changed && next.revision != self.revision {
             next.last_state_at = (now > 0).then_some(now);
+            if next.turn_id.is_none() {
+                next.turn_started_at = None;
+            } else if self.turn_id != next.turn_id
+                || (event.kind == "UserPromptSubmit"
+                    && self.phase != "working"
+                    && next.phase == "working")
+            {
+                next.turn_started_at = next.last_state_at;
+            }
         }
         *self = next;
         Ok(result)
@@ -437,8 +465,25 @@ impl AgentState {
                 return Err("Agent event capacity reached; continue in a new YAM session".into());
             }
             if self.inbox.len() >= 512 {
+                // Read approvals still need a row until the tool answers or the turn ends.
+                let mut pending = std::collections::HashSet::new();
+                if let Some(turn) = self.turn_id.as_deref() {
+                    let prefix = format!("{}:{turn}:", self.generation);
+                    for key in &self.permission_keys {
+                        if let Some(entry) = self.inbox.iter().rev().find(|entry| {
+                            entry.kind == "needs_permission"
+                                && entry.turn_id == turn
+                                && entry.id.starts_with(&prefix)
+                                && entry.permission_key.as_ref() == Some(key)
+                        }) {
+                            pending.insert(entry.id.clone());
+                        }
+                    }
+                }
                 self.inbox.retain(|entry| {
-                    !entry.read || !["accepted", "suppressed"].contains(&entry.delivery.as_str())
+                    !entry.read
+                        || !["accepted", "suppressed"].contains(&entry.delivery.as_str())
+                        || pending.contains(&entry.id)
                 });
                 if self.inbox.len() >= 512 {
                     return Err(
@@ -466,6 +511,7 @@ impl AgentState {
             }
             self.seen.push(identity.clone());
             self.inbox.push(AgentReceipt {
+                arrival_revision: 0,
                 id: identity.clone(),
                 revision: self.revision,
                 turn_id: turn.into(),
@@ -498,11 +544,7 @@ impl AgentState {
         if entry.revision != revision {
             return Err("Stale agent receipt revision".into());
         }
-        entry.read = true;
-        if ["pending", "failed"].contains(&entry.delivery.as_str()) {
-            entry.delivery = "suppressed".into();
-            entry.error = None;
-        }
+        entry.mark_read();
         Ok(())
     }
 }
@@ -628,6 +670,17 @@ impl super::HistoryStore {
         event: &AgentEvent,
         run: Option<&str>,
     ) -> Result<Option<String>, String> {
+        self.ingest_agent_run_before(id, generation, event, run, None)
+    }
+
+    pub(super) fn ingest_agent_run_before(
+        &self,
+        id: &str,
+        generation: &str,
+        event: &AgentEvent,
+        run: Option<&str>,
+        capture_deadline: Option<std::time::Instant>,
+    ) -> Result<Option<String>, String> {
         // Lifecycle and launch identity are checked inside the same lock as the atomic commit.
         let mut records = self.lock_records()?;
         let mut next = records.clone();
@@ -698,16 +751,118 @@ impl super::HistoryStore {
                     })
             })
         });
+        let new_turn = event.kind == "UserPromptSubmit"
+            && capture_deadline.is_some()
+            && event.source.as_deref() != Some("opencode")
+            && !record
+                .summary
+                .launch
+                .as_ref()
+                .is_some_and(crate::cli_conversation::enabled)
+            && event
+                .turn_id
+                .as_ref()
+                .is_some_and(|turn| !record.agent.turns.contains(turn));
         let mut result = record.agent.apply(event)?;
         if prior_receipt || resume_outcome {
             if let Some(receipt) = result.take() {
                 // Acknowledged resumes restore status without producing another notification.
                 record.agent.inbox.retain(|entry| entry.id != receipt);
             }
+        } else if let Some(entry) = record
+            .agent
+            .inbox
+            .last_mut()
+            .filter(|entry| result.as_deref() == Some(entry.id.as_str()))
+        {
+            // The record lock also covers the save that advances this revision.
+            entry.arrival_revision = self
+                .revision
+                .load(std::sync::atomic::Ordering::Acquire)
+                .checked_add(1)
+                .ok_or("Inbox revision exhausted")?;
         }
+        use crate::run_changes::Boundary;
+        let evidence = if new_turn && record.agent.phase == "working" {
+            Some(Boundary::Start)
+        } else if event.kind == "Stop"
+            && record.agent.phase == "unknown"
+            && capture_deadline.is_some()
+            && event.source.is_none()
+        {
+            event
+                .turn_id
+                .as_ref()
+                .map(|turn| Boundary::Stop(format!("{generation}:{turn}:TurnComplete")))
+        } else if event.kind == "TurnComplete" {
+            result.clone().map(|id| {
+                if capture_deadline.is_some() {
+                    Boundary::Complete(id)
+                } else {
+                    Boundary::ConfirmStop(id)
+                }
+            })
+        } else {
+            None
+        };
+        let boundary = if !prior_receipt
+            && !resume_outcome
+            && record.summary.ssh.is_none()
+            && record.agent.agent_session_id.as_ref() == Some(&event.agent_session_id)
+            && (record.agent.turn_id == event.turn_id
+                || matches!(evidence, Some(Boundary::ConfirmStop(_))))
+        {
+            evidence.zip(event.turn_id.as_deref()).map(|(kind, turn)| {
+                crate::run_changes::Observation {
+                    cwd: std::path::PathBuf::from(&record.summary.cwd),
+                    identity: format!("{generation}:{}:{turn}", event.agent_session_id),
+                    boundary: kind,
+                    checkpoint: crate::run_changes::starts_checkpoint(),
+                    sender_deadline: capture_deadline,
+                }
+            })
+        } else {
+            None
+        };
+        // Progress or failure can invalidate only this turn's tentative Stop.
+        // Repeated submit/Stop hooks, and the next turn, preserve already frozen samples.
+        let invalidating_event = match event.kind.as_str() {
+            "ToolProgress" | "PermissionRequest" => record.agent.turn_id == event.turn_id,
+            "Interrupt" | "TurnFailed" => result.is_some(),
+            _ => false,
+        };
+        let invalidated = if invalidating_event
+            && record.agent.agent_session_id.as_ref() == Some(&event.agent_session_id)
+        {
+            event
+                .turn_id
+                .as_ref()
+                .map(|turn| format!("{generation}:{}:{turn}", event.agent_session_id))
+        } else {
+            None
+        };
+        let peer_sessions = if boundary.is_some() {
+            next.iter()
+                .filter(|row| {
+                    row.summary.session_id != id
+                        && row.summary.ssh.is_none()
+                        && matches!(row.status.as_str(), "starting" | "running")
+                })
+                .map(|row| row.summary.session_id.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
         if next != *records {
             self.save_locked(&next)?;
             *records = next;
+        }
+        if let Some(identity) = invalidated {
+            crate::run_changes::discard_stopped(&self.instance, id, &identity);
+        }
+        drop(records);
+        if let Some(observed) = boundary {
+            crate::run_changes::observe_boundary(self, id, observed, peer_sessions);
         }
         Ok(result)
     }
@@ -727,7 +882,8 @@ impl super::HistoryStore {
     ) -> Result<(), String> {
         self.edit_agent_record(id, |record| {
             if record.agent.inbox.iter().any(|entry| {
-                entry.id == receipt
+                !entry.read
+                    && entry.id == receipt
                     && entry.revision == revision
                     && super::history::current_inbox_receipt(record, entry)
             }) {
@@ -996,6 +1152,10 @@ mod tests {
         state
             .apply_at(&event("UserPromptSubmit", Some("two")), 103)
             .unwrap();
+        assert_eq!(
+            serde_json::to_value(&state).unwrap()["turn_started_at"],
+            103
+        );
         state
             .apply_at(&event("TurnComplete", Some("one")), 104)
             .unwrap();
@@ -1015,6 +1175,10 @@ mod tests {
             .apply_at(&event("TurnFailed", Some("two")), 107)
             .unwrap();
         assert_eq!(state.last_state_at, Some(107));
+        assert_eq!(
+            serde_json::to_value(&state).unwrap()["turn_started_at"],
+            103
+        );
         let before = state.clone();
         let mut invalid = event("Unknown", Some("two"));
         assert!(state.apply_at(&invalid, 108).is_err());
@@ -1281,6 +1445,35 @@ mod tests {
         assert_eq!(*calls.lock().unwrap(), vec!["round", "process"]);
         assert!(!store.list().unwrap()[0].agent.inbox[0].read);
         std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn read_pending_approval_survives_inbox_capacity_pruning() {
+        let mut state = AgentState {
+            generation: "generation".into(),
+            ..Default::default()
+        };
+        state.apply(&event("SessionStart", None)).unwrap();
+        state
+            .apply(&event("UserPromptSubmit", Some("one")))
+            .unwrap();
+        let mut approval = event("PermissionRequest", Some("one"));
+        approval.permission_key = Some("first".into());
+        let first = state.apply(&approval).unwrap().unwrap();
+        state.read(&first, state.revision).unwrap();
+        let mut history = state.inbox[0].clone();
+        history.kind = "response_finished".into();
+        history.turn_id = "older".into();
+        history.permission_key = None;
+        state.inbox.extend((1..512).map(|index| AgentReceipt {
+            id: format!("older-{index}"),
+            ..history.clone()
+        }));
+        approval.permission_key = Some("second".into());
+        let second = state.apply(&approval).unwrap().unwrap();
+        assert_eq!(state.inbox.len(), 2);
+        assert_eq!(state.inbox[0].id, first);
+        assert!(state.inbox[0].read);
+        assert_eq!(state.inbox[1].id, second);
     }
     fn event(kind: &str, turn: Option<&str>) -> AgentEvent {
         AgentEvent {

@@ -29,6 +29,11 @@ test('A06 actual find component Enter previous Escape composition and separate l
 test('Cmd F and visible Find action work after toolbar focus without loosening zoom focus',()=>{const a=keyboard({terminalHasInputFocus:()=>false});a.fire({target:new Target('toolbar')});assert.deepEqual(a.calls,['prevent','stop','find']);a.calls.length=0;a.callbacks.openTerminalFind();assert.deepEqual(a.calls,['find']);});
 
 test('R3B reader focus prevents opening hidden terminal find',()=>{const a=keyboard({conversationOpenRef:{current:true}});a.callbacks.openTerminalFind();assert.deepEqual(a.calls,[]);});
+test('conversation Cmd F has its own target even when the terminal view is hidden',()=>{
+ const actions=[],a=keyboard({conversationOpenRef:{current:true},terminalPaneVisible:()=>false,openConversationFind:()=>actions.push('conversation')});
+ a.fire({target:new Target('toolbar')});
+ assert.deepEqual(a.calls,['prevent','stop']);assert.deepEqual(actions,['conversation']);
+});
 
 test('B03b actual shortcuts move spatially and built-in zoom wins configured Enter without stealing TUI keys',()=>{
  const mac=keyboard();mac.fire({key:'ArrowRight',altKey:true});assert.deepEqual(mac.calls,['prevent','stop',['direction','right']]);

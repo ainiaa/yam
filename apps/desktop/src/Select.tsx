@@ -91,7 +91,7 @@ export function Select({ref,children,style,className,searchLabel,...props}:Props
    {!rows.length&&<span className="unified-select-empty">{query.trim()?t("No matching models"):t("No options available")}</span>}</>;
  return <span className={`unified-select ${className??""}`} style={style}>
   <button ref={trigger} id={props.id} type="button" role="combobox" className="unified-select-trigger" disabled={snapshot.disabled} autoFocus={props.autoFocus}
-   aria-label={props["aria-label"]} aria-labelledby={props["aria-labelledby"]} aria-describedby={props["aria-describedby"]} title={props.title??(searchLabel&&selected?.group&&!selectedDetail?snapshot.label:undefined)}
+   aria-label={props["aria-label"]} aria-labelledby={props["aria-labelledby"]} aria-describedby={props["aria-describedby"]} aria-invalid={props["aria-invalid"]} title={props.title??(searchLabel&&selected?.group&&!selectedDetail?snapshot.label:undefined)}
    data-tab-drop-block={props["data-tab-drop-block"]} aria-haspopup="listbox" aria-controls={id} aria-expanded={open} aria-activedescendant={open&&active>=0?`${id}-${active}`:undefined}
    onBlur={event=>{if(!menu.current?.contains(event.relatedTarget as Node|null)&&(!searchLabel||event.relatedTarget))setOpen(false);}}
    onClick={()=>open?setOpen(false):begin()}

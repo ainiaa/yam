@@ -84,13 +84,14 @@ class ProjectMutationTests(unittest.TestCase):
     def test_disposable_workspace_keeps_omp_compile_time_sources(self):
         extension = self.root / "extensions/omp-chatgpt"
         extension.mkdir(parents=True)
-        for name in ["run.mjs", "index.mjs", "auth.mjs", "yam-auth-helper.mjs"]:
-            (extension / name).write_text("// fixture " + name)
+        names = ["run.mjs", "index.mjs", "auth.mjs", "yam-auth-helper.mjs", "desktop-terminal.yml"]
+        for name in names:
+            (extension / name).write_text("fixture " + name)
         output = self.root / "output-with-extensions"
         output.mkdir()
         workspace, _ = self.module.disposable_workspace(self.root, output, self.campaign)
-        for source in extension.glob("*.mjs"):
-            self.assertEqual((workspace / "extensions/omp-chatgpt" / source.name).read_bytes(), source.read_bytes())
+        for name in names:
+            self.assertEqual((workspace / "extensions/omp-chatgpt" / name).read_bytes(), (extension / name).read_bytes())
 
     def test_stale_empty_duplicate_and_escaping_campaigns_are_rejected(self):
         cases = []

@@ -1,16 +1,20 @@
 // Author: Jeff.Liu. Plan with a model, validate in code, then dispatch sequential native tasks.
 import {createHash,randomUUID} from 'node:crypto';
-import {dirname,join,resolve,sep} from 'node:path';
+import {dirname,isAbsolute,join,resolve,sep} from 'node:path';
 import {lstat,readFile,realpath} from 'node:fs/promises';
 import {validatePlan} from './agent-plan.mjs';
-import {discoverAgents,executeAgent,runProcess,stopAgents,validateAgentPrompt,sessionIdFromEvent} from './agent-executor.mjs';
+import {nativeModelTarget} from './model-label.mjs';
+import {delegateConnection,delegateCredential,discoverAgents,executeAgent,runProcess,stopAgents,validateAgentPrompt,sessionIdFromEvent} from './agent-executor.mjs';
 import {publicExcerpt,textOf} from './policy.mjs';
 import {handoffContext,handoffMessage,imageFingerprint,messageImages} from './handoff-context.mjs';
 import {failureOf,nativeError} from './failure.mjs';
 import {workflowRoles} from './task-rules.mjs';
 const planType='yam.agent-plan.v1',taskType='yam.agent-task.v1';
 const publicAgent=({id,kind,auth,capabilities,model,thinking,gateway,tools})=>({id,kind,auth,capabilities,...model?{model}:{},...thinking?{thinking}:{},...gateway?{gateway}:{},...tools?{tools}:{}});
-const identity=agent=>JSON.stringify({...publicAgent(agent),executable:agent.executable});
+const identity=agent=>JSON.stringify({...publicAgent(agent),executable:agent.executable,...agent.provider?{provider:agent.provider}:{}});
+const geminiEnvironment=()=>createHash('sha256').update(JSON.stringify([
+ process.env.GEMINI_API_KEY,process.env.GOOGLE_API_KEY,process.env.GOOGLE_GEMINI_BASE_URL,process.env.GEMINI_CLI_HOME,
+])).digest('hex');
 const workflowType='yam.agent-workflow.v1';
 const roleInstructions={
  plan:'Return JSON with summary, steps and acceptance. Each step and acceptance criterion must be a nonempty string. Plan only.',
@@ -216,7 +220,7 @@ export function createOrchestrator({catalog,classify,execute,append,status}){
    if(receipts.some(r=>r.status==='running'))throw Error('An unfinished child has unknown execution status. Inspect the native session and stop it before /yam-agents reset; it will not be replayed.');
    if(typeof prompt!=='string'||!prompt.trim()||prompt.length>16000)throw Error('Task is empty or too long for complete routing; split it before dispatch');
    status('正在识别任务能力与执行器',{phase:'classifying'});
-   const agents=await catalog(),history=previous.map(r=>({taskId:r.taskId,executor:r.executor,status:r.status,sessionId:r.sessionId,goal:r.goal?.slice(0,1000)}));
+   const agents=await catalog(previous),history=previous.map(r=>({taskId:r.taskId,executor:r.executor,status:r.status,sessionId:r.sessionId,goal:r.goal?.slice(0,1000)}));
    const request={request:prompt,recent:publicExcerpt(recent),contextTruncated:recent.length>6||recent.some(m=>textOf(m).length>1200),agents:agents.map(publicAgent),previous:history};
    for(let attempt=0;attempt<2;attempt++){
     const answer=await classify({...request,images,signal});
@@ -269,8 +273,10 @@ export function installAgents(pi,routing,{discover=executables=>discoverAgents(e
  snapshot=workspaceEvidence}={}){
  if(process.env.YAM_AGENT_ROUTING_CHILD==='1'||pi.getFlag('yam-catalog-probe')===true)return;
  let ctx=null,current=null,native=null,requested=null,userRequest=null,turnFailed=false,delegationSuspended=false;
+ let approvedGeminiEnvironment=null;
  const routingOff=()=>routing.isEnabled?.()===false;
- const executables=()=>Object.fromEntries(['codex','claude','gemini'].map(id=>[id,process.env[`YAM_${id.toUpperCase()}_EXECUTABLE`]]).filter(([,v])=>v));
+ const executables=()=>Object.fromEntries(['codex','claude','agy'].map(id=>[id,process.env[`YAM_${id.toUpperCase()}_EXECUTABLE`]]).filter(([,v])=>v));
+ const boundConnection=()=>delegateConnection(pi.getFlag('yam-delegate-connection'));
  let prepared=null;
  const workflows=createWorkflowRunner({
   snapshot,append:(type,data)=>pi.appendEntry(type,data),publish:receipt=>routing.observeWorkflow?.(receipt),
@@ -326,6 +332,7 @@ export function installAgents(pi,routing,{discover=executables=>discoverAgents(e
    return output;
   }});
   routing.installWorkflow({needsInspection:workflows.needsInspection,resumeWorkflow:()=>workflows.resumeWorkflow,prepare({workflow,version,request,ctx,model,effort,billing,modelLocked,effortLocked}){
+   if(boundConnection())throw Error('This collaboration workflow has its own role connections. Use single-task delegation with the selected delegation connection.');
    const sessionFile=ctx.sessionManager.getSessionFile(),target=ctx.modelRegistry.find(provider,modelId);
    if(!sessionFile||!target)throw Error('Collaboration requires a persistent Pi session');
    const user=request.messages.findLast(message=>message.role==='user');
@@ -340,20 +347,75 @@ export function installAgents(pi,routing,{discover=executables=>discoverAgents(e
    return target;
   }});
  }
- const catalog=async()=>{
+ const boundApiProfile=binding=>{
+  const executable=executables()[binding.adapter];
+  if(!executable||!isAbsolute(executable))throw Error('The CLI for the selected delegation connection is unavailable');
+  delegateCredential(binding.provider);
+  return {id:binding.adapter,kind:binding.adapter,executable,auth:'api',model:binding.model,provider:binding.provider,
+   capabilities:binding.adapter==='codex'?['text','files','image_input']:['text','files']};
+ };
+ const catalog=async(previous=[])=>{
   const tools=pi.getActiveTools?.();
   if(Array.isArray(tools)&&!['read','bash','edit','write'].every(name=>tools.includes(name)))return [];
-  native=await discover(executables());
+  const binding=boundConnection();
+  const prior=requested?.resume?previous.findLast(row=>row.taskId===requested.resume):null;
+  if(prior?.executor==='gemini'||requested?.executor==='gemini'){
+   if(prior?.executor!=='gemini'||prior.status!=='completed'||!prior.sessionId)throw Error('Legacy Gemini is only available to resume a completed Gemini task');
+   if(binding||requested.executor&&requested.executor!=='gemini'||requested.model)
+    throw Error('Resume the legacy Gemini task with its original connection and model');
+   const file=process.env.YAM_GEMINI_EXECUTABLE;
+   const actor=(await discover({gemini:file},{execution:true})).find(row=>row.id==='gemini'&&row.kind==='gemini');
+   if(!actor)throw Error('The original Gemini CLI or its API credential is unavailable');
+   const {model}=JSON.parse(prior.identity);
+   const restored={...actor,...typeof model==='string'?{model}:{}};
+   if(identity(restored)!==prior.identity||prior.cwd!==ctx.cwd)throw Error('The original Gemini executable, model or project changed');
+   if(routing.billingPolicy?.()==='subscription')throw Error('Legacy Gemini API violates subscription-only billing');
+   const environment=geminiEnvironment();
+   if(await ctx.ui?.confirm?.('继续旧 Gemini 任务','旧记录未保存原凭据和服务地址。确认使用当前 Gemini API 配置继续此任务，费用将由当前连接承担。')!==true)
+    throw Error('Confirm the current Gemini API connection in the terminal before resuming this legacy task');
+   if(geminiEnvironment()!==environment)throw Error('The Gemini API connection changed during confirmation');
+   approvedGeminiEnvironment=environment;
+   return [restored];
+  }
   const selection=routing.agentRoutingContext(ctx),fixed=selection.fixedModel;
-  return native.map(a=>({...a,...fixed&&(a.kind==='codex'&&['openai','openai-codex','yam-codex'].includes(fixed.provider)||a.kind==='claude'&&fixed.provider==='anthropic'||a.kind==='gemini'&&fixed.provider==='google')?{model:fixed.id}:{},...selection.selectedThinking?{thinking:selection.selectedThinking}:{}}));
+  if(binding){
+   if(requested?.executor&&requested.executor!==binding.adapter||requested?.model&&requested.model!==binding.adapter+'/'+binding.model)
+    throw Error('Delegation conflicts with the selected connection');
+   if(binding.provider&&routing.billingPolicy?.()==='subscription')throw Error('Selected API delegation connection violates subscription-only billing');
+   const actor=binding.provider?boundApiProfile(binding):(await discover({[binding.adapter]:executables()[binding.adapter]}))
+    .find(a=>a.kind===binding.adapter&&a.auth===(binding.adapter==='agy'?'native-login':'subscription'));
+   if(!actor)throw Error('The selected native delegation connection is unavailable');
+   return [{...actor,model:binding.model,...selection.selectedThinking?{thinking:selection.selectedThinking}:{}}];
+  }
+  native=await discover(executables());
+  const selected=requested?.model?nativeModelTarget(requested.model):null;
+  if(requested?.model&&!selected)throw Error('Use a source-qualified native model for delegation');
+  let pinned=null;
+  if(fixed){
+   const provider=fixed.provider;
+   const adapter=fixed.source==='chatgpt-subscription'||provider==='yam-codex'||provider==='openai-codex'?'codex'
+    :provider==='anthropic'&&fixed.billing==='subscription'?'claude'
+    :null;
+   // API and gateway selections must keep their existing execution and billing connection.
+   if(!adapter||['api','gateway','paid'].includes(fixed.billing))throw Error('The fixed Pi connection has no verified native delegate; continue using that connection in Pi');
+   pinned={adapter,model:fixed.id};
+  }
+  if(pinned&&selected&&(pinned.adapter!==selected.adapter||pinned.model!==selected.model))throw Error('Delegation conflicts with the selected model');
+  const target=pinned??selected;
+  return native.filter(a=>!target||a.kind===target.adapter&&(target.adapter!=='claude'||a.auth==='subscription')).map(a=>({...a,...target?{model:target.model}:{},...selection.selectedThinking?{thinking:selection.selectedThinking}:{}}));
  };
  const controller=createOrchestrator({
   append:(type,data)=>pi.appendEntry(type,data),status:text=>ctx?.ui.setStatus('yam-agents',text),catalog,
   // The main Pi model chooses this tool and its goal; there is no second planning call.
-  classify:()=>({version:1,intent:requested.resume?'continue':'new',billing:routing.billingPolicy?.()==='subscription'?'subscription':'configured',reason:'Main Pi requested native delegation',clarification:null,tasks:[{id:'task-'+randomUUID(),executor:requested.executor,goal:requested.goal,requires:requested.requires,dependsOn:[],resume:requested.resume??null}]}),
+  classify:request=>({version:1,intent:requested.resume?'continue':'new',billing:routing.billingPolicy?.()==='subscription'?'subscription':'configured',reason:'Main Pi requested native delegation',clarification:null,tasks:[{id:'task-'+randomUUID(),executor:requested.executor??request.agents[0]?.id,goal:requested.goal,requires:requested.requires,dependsOn:[],resume:requested.resume??null}]}),
   execute:async(agent,options)=>{
-   const fresh=(await discover({[agent.kind]:agent.executable},{execution:true})).find(a=>a.id===agent.id);
+   const binding=boundConnection();
+   if(agent.provider&&!binding?.provider)throw Error('Selected API delegation connection changed; task stopped');
+   const fresh=agent.provider?boundApiProfile(binding):(await discover({[agent.kind]:agent.executable},{execution:true})).find(a=>a.id===agent.id);
+   if(agent.provider&&(!fresh||fresh.executable!==agent.executable||JSON.stringify(fresh.provider)!==JSON.stringify(agent.provider)))
+    throw Error('Selected API delegation connection changed; task stopped');
    if(!fresh||fresh.auth!==agent.auth||options.requires.some(c=>!fresh.capabilities.includes(c)))throw Error('Native authentication or capability changed; task stopped');
+   if(agent.kind==='gemini'&&geminiEnvironment()!==approvedGeminiEnvironment)throw Error('The confirmed Gemini API connection changed; task stopped');
    return execute(agent,{...options,validateImage});
   }
  });
@@ -371,18 +433,20 @@ export function installAgents(pi,routing,{discover=executables=>discoverAgents(e
   return {cancel:true};
  });
  pi.on('session_start',restore);pi.on('session_tree',restore);
- pi.registerTool({name:'yam_delegate',label:'原生 Agent 委派',description:'Delegate a complete goal to a native agent only when its native tools/Skills or separate work are needed. Ordinary work stays in the current Pi. Prefer one capable agent for combined writing, image and code work. No extra planner or automatic Pi child. Return artifacts and limitations; use a previous task ID to resume a successful native session. Never switch billing as a fallback.',parameters:{type:'object',properties:{executor:{type:'string',enum:['codex','claude','gemini']},goal:{type:'string',minLength:1,maxLength:8000},requires:{type:'array',items:{type:'string',enum:['text','files','image_input','image_generation']}},resume:{type:'string'}},required:['executor','goal','requires'],additionalProperties:false},
+ pi.registerTool({name:'yam_delegate',label:'原生 Agent 委派',description:'Delegate a complete goal to a native agent only when its native tools/Skills or separate work are needed. Ordinary work stays in the current Pi. Prefer one capable agent for combined writing, image and code work. No extra planner or automatic Pi child. Return artifacts and limitations; use a previous task ID to resume a successful native session. Legacy Gemini is available only when resuming one of its tasks. Never switch billing as a fallback.',parameters:{type:'object',properties:{executor:{type:'string',enum:['codex','claude','agy','gemini']},model:{type:'string',description:'Exact model as agy/<model> or codex/<model>. With a selected connection, use its model and executor or omit both.'},goal:{type:'string',minLength:1,maxLength:8000},requires:{type:'array',items:{type:'string',enum:['text','files','image_input','image_generation']}},resume:{type:'string'}},required:['goal','requires'],additionalProperties:false},
   async execute(_id,params,signal,_onUpdate,context){
    if(routingOff())return {content:[{type:'text',text:'Automatic routing is off'}],details:{error:'Automatic routing is off',results:[]}};
    if(controller.isActive()||workflows.isActive()||workflows.needsInspection())return {content:[{type:'text',text:'Another native delegation or workflow needs inspection'}],details:{error:'Another native delegation or workflow needs inspection',results:[]}};
    if(turnFailed)return {content:[{type:'text',text:'Native delegation failed; stopped without backend fallback'}],details:{error:'Native delegation failed; stopped without backend fallback',results:[]}};
    ctx=context;requested=params;
    try{
+    if(!params.resume&&!params.executor&&!params.model&&!boundConnection()&&!routing.agentRoutingContext(ctx).fixedModel)throw Error('Select an executor or source-qualified model');
     const sessionFile=ctx.sessionManager.getSessionFile();
     if(!sessionFile)throw Error('Native delegation requires a persistent Pi session');
     if(!userRequest?.prompt)throw Error('The complete current user authorization is unavailable; native delegation stopped');
     current=await controller.run({prompt:userRequest.prompt,systemPrompt:ctx.getSystemPrompt?.()??userRequest.systemPrompt,images:userRequest.images,cwd:ctx.cwd,recent:ctx.sessionManager.getBranch().filter(e=>e.type==='message').map(e=>e.message),signal,sessionDirectory:join(dirname(sessionFile),'agent-children')});
    }catch(e){current={plan:null,results:[],error:String(e?.message??e)};}
+   requested=null;approvedGeminiEnvironment=null;
    if(current.error)turnFailed=true;
    const details={...current,results:current.results.map(({items,...r})=>r),tasks:controller.getTasks().filter(t=>t.planId===current.planId),cost:null};
    return {content:[{type:'text',text:JSON.stringify(details)}],details};

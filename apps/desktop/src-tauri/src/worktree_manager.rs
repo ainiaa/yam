@@ -335,6 +335,575 @@ mod tests {
         }
     }
     #[test]
+    #[cfg(unix)]
+    fn managed_worktree_receipt_reports_when_an_earlier_start_hits_capture_capacity() {
+        for stop_before_completion in [false, true] {
+            capture_capacity_fixture(stop_before_completion);
+        }
+    }
+
+    #[cfg(unix)]
+    fn capture_capacity_fixture(stop_before_completion: bool) {
+        let _serial = serial_worktree_test();
+        let _query = crate::git_context::f3_serial_query_test();
+        let fixture = GitFixture::new();
+        let history = crate::HistoryStore::open(fixture.private.join("sessions")).unwrap();
+        let generation = "capacity-generation";
+        let event = |session: &str, kind: &str| {
+            history
+                .ingest_agent_run_before(
+                    session,
+                    generation,
+                    &crate::agent_events::AgentEvent {
+                        kind: kind.into(),
+                        agent_session_id: "native".into(),
+                        turn_id: Some("turn".into()),
+                        source: None,
+                        permission_key: None,
+                    },
+                    None,
+                    (kind != "TurnComplete" || !stop_before_completion)
+                        .then(|| std::time::Instant::now() + std::time::Duration::from_millis(280)),
+                )
+                .unwrap()
+        };
+        let mut sessions = Vec::new();
+        for number in 0..5 {
+            let target = fixture.owned.0.join(format!("capacity-{number}"));
+            let input = CreateInput {
+                target: target.to_string_lossy().into_owned(),
+                branch: Some(format!("capacity-{number}")),
+                ..fixture.input()
+            };
+            let preview = preview_create(&fixture.private, &input).unwrap();
+            let created = create_managed(&fixture.private, &preview.record.attempt).unwrap();
+            let session = prepare_start(&fixture.private, &target, Some(&created.attempt))
+                .unwrap()
+                .session_id
+                .unwrap();
+            history
+                .start(&crate::SessionSummary {
+                    session_id: session.clone(),
+                    cwd: target.to_string_lossy().into_owned(),
+                    command: None,
+                    ssh: None,
+                    launch: None,
+                    status: "running".into(),
+                })
+                .unwrap();
+            history.configure_agent(&session, generation).unwrap();
+            event(&session, "SessionStart");
+            event(&session, "UserPromptSubmit");
+            std::fs::write(target.join("file.txt"), format!("changed {number}")).unwrap();
+            if stop_before_completion {
+                event(&session, "Stop");
+            }
+            sessions.push(session);
+        }
+        let baselines = history.root.join("run-baselines");
+        for (number, session) in sessions.iter().enumerate() {
+            let receipt = event(session, "TurnComplete").unwrap();
+            let result =
+                crate::run_changes::read_frozen(&baselines, session, &receipt, Some("file.txt"));
+            if number == 0 {
+                assert_eq!(result.err().as_deref(), Some("round_capture_capacity"));
+                assert_eq!(
+                    crate::run_changes::read_frozen(&baselines, session, "unrelated", None)
+                        .err()
+                        .as_deref(),
+                    Some("round_receipt_unavailable")
+                );
+            } else {
+                let report = serde_json::to_value(result.unwrap()).unwrap();
+                assert!(report["patch"]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("+changed {number}")));
+            }
+        }
+        crate::run_changes::remove_sessions(&baselines, &sessions).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn managed_worktree_receipt_detects_a_peer_entering_and_leaving_between_boundaries() {
+        let _serial = serial_worktree_test();
+        let _query = crate::git_context::f3_serial_query_test();
+        let fixture = GitFixture::new();
+        let preview = preview_create(&fixture.private, &fixture.input()).unwrap();
+        let created = create_managed(&fixture.private, &preview.record.attempt).unwrap();
+        let session = prepare_start(&fixture.private, &fixture.target, Some(&created.attempt))
+            .unwrap()
+            .session_id
+            .unwrap();
+        let history = crate::HistoryStore::open(fixture.private.join("sessions")).unwrap();
+        let launch: crate::AgentLaunch = serde_json::from_value(serde_json::json!({"adapter":"codex","mode":"interactive","extra_args":"","prompt":null})).unwrap();
+        for (id, cwd) in [
+            (session.as_str(), &fixture.target),
+            ("s-peer", &fixture.repository),
+        ] {
+            history
+                .start(&crate::SessionSummary {
+                    session_id: id.into(),
+                    cwd: cwd.to_str().unwrap().into(),
+                    command: None,
+                    ssh: None,
+                    launch: Some(launch.clone()),
+                    status: "running".into(),
+                })
+                .unwrap();
+        }
+        let generation = "shared-generation";
+        history.configure_agent(&session, generation).unwrap();
+        let event = |kind: &str, turn: &str| {
+            history
+                .ingest_agent_run_before(
+                    &session,
+                    generation,
+                    &crate::agent_events::AgentEvent {
+                        kind: kind.into(),
+                        agent_session_id: "native".into(),
+                        turn_id: Some(turn.into()),
+                        source: None,
+                        permission_key: None,
+                    },
+                    None,
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(280)),
+                )
+                .unwrap()
+        };
+        event("SessionStart", "one");
+        event("UserPromptSubmit", "one");
+        history
+            .record_interactive_launch("s-peer", &fixture.target, &launch, true)
+            .unwrap();
+        std::fs::write(fixture.target.join("file.txt"), "peer edit").unwrap();
+        history
+            .record_interactive_launch("s-peer", &fixture.repository, &launch, true)
+            .unwrap();
+        let receipt = event("TurnComplete", "one").unwrap();
+        let baselines = history.root.join("run-baselines");
+        assert_eq!(
+            crate::run_changes::read_frozen(&baselines, &session, &receipt, None)
+                .err()
+                .as_deref(),
+            Some("round_shared_worktree")
+        );
+        event("UserPromptSubmit", "two");
+        std::fs::write(fixture.target.join("file.txt"), "own edit").unwrap();
+        let receipt = event("TurnComplete", "two").unwrap();
+        assert!(
+            crate::run_changes::read_frozen(&baselines, &session, &receipt, Some("file.txt"))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn managed_worktree_receipt_changes_freeze_two_rounds_and_ignore_unmanaged_sessions() {
+        use crate::agent_events::AgentEvent;
+        let _serial = serial_worktree_test();
+        let _query = crate::git_context::f3_serial_query_test();
+        let fixture = GitFixture::new();
+        let source = fixture.repository.join("src");
+        std::fs::create_dir(&source).unwrap();
+        for index in 0..96 {
+            std::fs::write(
+                source.join(format!("file-{index}.txt")),
+                "tracked line\n".repeat(160),
+            )
+            .unwrap();
+        }
+        fixture.git(&["add", "src"]);
+        fixture.git(&["commit", "-m", "representative tracked tree"]);
+        let preview = preview_create(&fixture.private, &fixture.input()).unwrap();
+        let created = create_managed(&fixture.private, &preview.record.attempt).unwrap();
+        let check =
+            prepare_start(&fixture.private, &fixture.target, Some(&created.attempt)).unwrap();
+        let session = check.session_id.unwrap();
+        let history = crate::HistoryStore::open(fixture.private.join("sessions")).unwrap();
+        let generation = "test-generation";
+        let setup = |id: &str, cwd: &Path| {
+            history
+                .start(&crate::SessionSummary {
+                    session_id: id.into(),
+                    cwd: cwd.to_str().unwrap().into(),
+                    command: None,
+                    ssh: None,
+                    launch: None,
+                    status: "running".into(),
+                })
+                .unwrap();
+            history.configure_agent(id, generation).unwrap();
+        };
+        let event = |id: &str, kind: &str, turn: &str| {
+            history
+                .ingest_agent_run_before(
+                    id,
+                    generation,
+                    &AgentEvent {
+                        kind: kind.into(),
+                        agent_session_id: "native".into(),
+                        turn_id: Some(turn.into()),
+                        source: None,
+                        permission_key: None,
+                    },
+                    None,
+                    (!(id == "s-codex" && kind == "TurnComplete"))
+                        .then(|| std::time::Instant::now() + std::time::Duration::from_millis(280)),
+                )
+                .unwrap()
+        };
+        setup(&session, &fixture.target);
+        event(&session, "SessionStart", "one");
+        let mut receipts = Vec::new();
+        let started = std::time::Instant::now();
+        for (turn, file) in [("one", "file.txt"), ("two", "Unicode 中.txt")] {
+            event(&session, "UserPromptSubmit", turn);
+            std::fs::write(fixture.target.join(file), turn).unwrap();
+            // A duplicate submit cannot replace the beginning of a running turn.
+            event(&session, "UserPromptSubmit", turn);
+            receipts.push(event(&session, "TurnComplete", turn).unwrap());
+        }
+        eprintln!(
+            "two sequential native turns across 98 tracked files: {:?}",
+            started.elapsed()
+        );
+        std::fs::write(fixture.target.join("file.txt"), "edited later").unwrap();
+        let read = |session: &str, receipt: &str, path: Option<&str>| {
+            crate::run_changes::read_frozen(
+                &history.root.join("run-baselines"),
+                session,
+                receipt,
+                path,
+            )
+            .map(|report| serde_json::to_value(report).unwrap())
+        };
+        for (receipt, file, turn) in [
+            (&receipts[0], "file.txt", "one"),
+            (&receipts[1], "Unicode 中.txt", "two"),
+        ] {
+            let report = read(&session, receipt, Some(file)).unwrap();
+            assert_eq!(
+                report["rows"],
+                serde_json::json!([{"path":file,"kind":"modified"}])
+            );
+            let patch = report["patch"]["text"].as_str().unwrap();
+            assert!(patch.contains(&format!("+{turn}")));
+            assert!(!patch.contains("edited later"));
+        }
+        setup("s-other", &fixture.repository);
+        event("s-other", "SessionStart", "one");
+        event("s-other", "UserPromptSubmit", "one");
+        let other = event("s-other", "TurnComplete", "one").unwrap();
+        assert!(read("s-other", &other, None).is_err());
+        assert!(read(&session, "unknown-receipt", None).is_err());
+        // Independent worktrees submit and finish through the same history owner concurrently.
+        let second_root = fixture.target.with_file_name("second-managed");
+        let mut input = fixture.input();
+        input.target = second_root.to_str().unwrap().into();
+        let second = preview_create(&fixture.private, &input).unwrap();
+        let second = create_managed(&fixture.private, &second.record.attempt).unwrap();
+        let second_session = prepare_start(&fixture.private, &second_root, Some(&second.attempt))
+            .unwrap()
+            .session_id
+            .unwrap();
+        setup(&second_session, &second_root);
+        event(&second_session, "SessionStart", "parallel");
+        let barrier = std::sync::Barrier::new(2);
+        let run = |id: &str, root: &Path| {
+            barrier.wait();
+            event(id, "UserPromptSubmit", "parallel");
+            std::fs::write(root.join("file.txt"), id).unwrap();
+            barrier.wait();
+            let receipt = event(id, "TurnComplete", "parallel").unwrap();
+            barrier.wait();
+            let patch = read(id, &receipt, Some("file.txt")).unwrap();
+            assert!(patch["patch"]["text"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("+{id}")));
+        };
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| run(&session, &fixture.target));
+            run(&second_session, &second_root);
+            first.join().unwrap();
+        });
+        // A shell with an aliased cwd can exit before the native completion arrives.
+        event(&session, "UserPromptSubmit", "transient");
+        let alias = fixture.target.with_file_name("worktree-alias");
+        std::os::unix::fs::symlink(&fixture.target, &alias).unwrap();
+        setup("s-transient", &alias);
+        std::fs::write(alias.join("file.txt"), "transient shell").unwrap();
+        history
+            .update("s-transient", "exited", Some(0), None, None)
+            .unwrap();
+        let transient = event(&session, "TurnComplete", "transient").unwrap();
+        assert!(read(&session, &transient, None).is_err());
+
+        history
+            .update(&second_session, "exited", Some(0), None, None)
+            .unwrap();
+        setup("s-scoped", &second_root.join("src"));
+        event("s-scoped", "SessionStart", "scope");
+        event("s-scoped", "UserPromptSubmit", "scope");
+        std::fs::write(second_root.join("src/file-0.txt"), "inside").unwrap();
+        std::fs::write(second_root.join("file.txt"), "outside").unwrap();
+        let scoped = event("s-scoped", "TurnComplete", "scope").unwrap();
+        let report = read("s-scoped", &scoped, Some("file-0.txt")).unwrap();
+        assert_eq!(
+            report["baseline"]["root"],
+            second_root
+                .join("src")
+                .canonicalize()
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
+        assert_eq!(
+            report["rows"],
+            serde_json::json!([{"path":"file-0.txt","kind":"modified"}])
+        );
+        assert!(read("s-scoped", &scoped, Some("file.txt")).is_err());
+
+        // A delayed Codex outcome must select bytes seen by its native Stop hook.
+        history
+            .update("s-scoped", "exited", Some(0), None, None)
+            .unwrap();
+        let codex = serde_json::from_value(serde_json::json!({"adapter":"codex","mode":"interactive","extra_args":"","prompt":null})).unwrap();
+        history
+            .start(&crate::SessionSummary {
+                session_id: "s-codex".into(),
+                cwd: second_root.to_str().unwrap().into(),
+                command: None,
+                ssh: None,
+                launch: Some(codex),
+                status: "running".into(),
+            })
+            .unwrap();
+        history.configure_agent("s-codex", generation).unwrap();
+        event("s-codex", "SessionStart", "observer");
+        event("s-codex", "UserPromptSubmit", "observer");
+        std::fs::write(second_root.join("file.txt"), "at native stop").unwrap();
+        event("s-codex", "Stop", "observer");
+        std::fs::write(second_root.join("file.txt"), "after native stop").unwrap();
+        let receipt = event("s-codex", "TurnComplete", "observer").unwrap();
+        let patch = read("s-codex", &receipt, Some("file.txt")).unwrap();
+        assert!(patch["patch"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("+at native stop"));
+        assert!(!patch["patch"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("after native stop"));
+        event("s-codex", "UserPromptSubmit", "no-stop");
+        let missing = event("s-codex", "TurnComplete", "no-stop").unwrap();
+        assert!(read("s-codex", &missing, None).is_err());
+        event("s-codex", "UserPromptSubmit", "early-observer");
+        std::fs::write(second_root.join("file.txt"), "observed stop").unwrap();
+        let early = event("s-codex", "TurnComplete", "early-observer").unwrap();
+        event("s-codex", "Stop", "early-observer");
+        // A stop observed after the authoritative receipt is too late to backfill it.
+        assert!(read("s-codex", &early, Some("file.txt")).is_err());
+        history
+            .update("s-codex", "exited", Some(0), None, None)
+            .unwrap();
+        // Conversation bridges publish acceptance after the native CLI responded.
+        history
+            .update("s-scoped", "exited", Some(0), None, None)
+            .unwrap();
+        for adapter in ["claude", "gemini", "opencode", "dsh"] {
+            let id = format!("s-{adapter}");
+            let launch = serde_json::from_value(serde_json::json!({"adapter":adapter,"mode":"interactive","extra_args":"--yam-chat","prompt":null})).unwrap();
+            history
+                .start(&crate::SessionSummary {
+                    session_id: id.clone(),
+                    cwd: second_root.to_str().unwrap().into(),
+                    command: None,
+                    ssh: None,
+                    launch: Some(launch),
+                    status: "running".into(),
+                })
+                .unwrap();
+            history.configure_agent(&id, generation).unwrap();
+            event(&id, "SessionStart", "delayed");
+            std::fs::write(second_root.join("file.txt"), "tool already ran").unwrap();
+            event(&id, "UserPromptSubmit", "delayed");
+            let late = event(&id, "TurnComplete", "delayed").unwrap();
+            assert!(read(&id, &late, None).is_err());
+            history.update(&id, "exited", Some(0), None, None).unwrap();
+        }
+        event(&session, "UserPromptSubmit", "shared");
+        setup("s-shared", &fixture.target);
+        event("s-shared", "SessionStart", "shared");
+        event("s-shared", "UserPromptSubmit", "shared");
+        std::fs::write(fixture.target.join("file.txt"), "another local writer").unwrap();
+        let shared = event(&session, "TurnComplete", "shared").unwrap();
+        assert_eq!(
+            read(&session, &shared, None).unwrap_err(),
+            "round_shared_worktree"
+        );
+        history
+            .update("s-shared", "exited", Some(0), None, None)
+            .unwrap();
+        setup("s-alias", &alias);
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&fixture.repository, &alias).unwrap();
+        event(&session, "UserPromptSubmit", "retarget");
+        std::fs::write(
+            fixture.target.join("file.txt"),
+            "existing shell under old alias",
+        )
+        .unwrap();
+        let redirected = event(&session, "TurnComplete", "retarget").unwrap();
+        assert!(read(&session, &redirected, None).is_err());
+        history
+            .update("s-alias", "exited", Some(0), None, None)
+            .unwrap();
+        for _ in 0..129 {
+            setup("s-short-lived", &fixture.repository);
+            history
+                .update("s-short-lived", "exited", Some(0), None, None)
+                .unwrap();
+        }
+        event(&session, "UserPromptSubmit", "after-history-rollover");
+        std::fs::write(fixture.target.join("file.txt"), "new native turn").unwrap();
+        let later = event(&session, "TurnComplete", "after-history-rollover").unwrap();
+        assert!(read(&session, &later, Some("file.txt")).is_ok());
+        crate::run_changes::remove_sessions(
+            &history.root.join("run-baselines"),
+            std::slice::from_ref(&session),
+        )
+        .unwrap();
+        assert!(read(&session, &receipts[0], None).is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn managed_worktree_receipt_repairs_preserve_overlap_and_new_files() {
+        let _serial = serial_worktree_test();
+        let _query = crate::git_context::f3_serial_query_test();
+        let fixture = GitFixture::new();
+        let preview = preview_create(&fixture.private, &fixture.input()).unwrap();
+        let created = create_managed(&fixture.private, &preview.record.attempt).unwrap();
+        let session = prepare_start(&fixture.private, &fixture.target, Some(&created.attempt))
+            .unwrap()
+            .session_id
+            .unwrap();
+        let history = crate::HistoryStore::open(fixture.private.join("sessions")).unwrap();
+        let generation = "repair-generation";
+        history.start(&crate::SessionSummary {
+            session_id: session.clone(), cwd: fixture.target.to_str().unwrap().into(),
+            command: None, ssh: None,
+            launch: Some(serde_json::from_value(serde_json::json!({"adapter":"codex","mode":"interactive","extra_args":"","prompt":null})).unwrap()),
+            status: "running".into(),
+        }).unwrap();
+        history.configure_agent(&session, generation).unwrap();
+        let event = |kind: &str, turn: &str| {
+            history
+                .ingest_agent_run_before(
+                    &session,
+                    generation,
+                    &crate::agent_events::AgentEvent {
+                        kind: kind.into(),
+                        agent_session_id: "native".into(),
+                        turn_id: Some(turn.into()),
+                        source: None,
+                        permission_key: None,
+                    },
+                    None,
+                    (kind != "TurnComplete")
+                        .then(|| std::time::Instant::now() + std::time::Duration::from_millis(280)),
+                )
+                .unwrap()
+        };
+        let read = |receipt: &str, path: Option<&str>| {
+            crate::run_changes::read_frozen(
+                &history.root.join("run-baselines"),
+                &session,
+                receipt,
+                path,
+            )
+            .map(|report| serde_json::to_value(report).unwrap())
+        };
+        event("SessionStart", "overlap-a");
+        // An older completion may arrive after a new turn opens. Its duplicate
+        // Stop and unrelated progress must never remove the saved end sample.
+        event("UserPromptSubmit", "overlap-a");
+        std::fs::write(fixture.target.join("file.txt"), "first end").unwrap();
+        event("Stop", "overlap-a");
+        event("Stop", "overlap-a");
+        event("UserPromptSubmit", "overlap-b");
+        std::fs::write(fixture.target.join("file.txt"), "second end").unwrap();
+        event("Stop", "overlap-b");
+        event("ToolProgress", "overlap-a");
+        for (turn, expected) in [("overlap-a", "first end"), ("overlap-b", "second end")] {
+            let receipt = event("TurnComplete", turn).unwrap();
+            let patch = read(&receipt, Some("file.txt")).unwrap();
+            assert!(patch["patch"]["text"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("+{expected}")));
+        }
+        let existing = fixture.target.join("existing.tmp");
+        std::fs::write(&existing, "same name before").unwrap();
+        std::fs::write(fixture.target.join("now-private.tmp"), "visible at start").unwrap();
+        std::fs::write(fixture.target.join(".gitignore"), "private.tmp\n").unwrap();
+        event("UserPromptSubmit", "new-files");
+        std::fs::write(&existing, "same name after").unwrap();
+        std::fs::write(fixture.target.join("new.tmp"), "fresh working text").unwrap();
+        std::fs::write(fixture.target.join("staged.tmp"), "staged text").unwrap();
+        assert!(std::process::Command::new("git")
+            .current_dir(&fixture.target)
+            .args(["add", "--", "staged.tmp"])
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(fixture.target.join("staged.tmp"), "working text").unwrap();
+        std::fs::write(
+            fixture.target.join(".gitignore"),
+            "private.tmp\nnow-private.tmp\n",
+        )
+        .unwrap();
+        std::fs::write(fixture.target.join("private.tmp"), "ignored").unwrap();
+        std::fs::write(fixture.target.join("now-private.tmp"), "ignored at end").unwrap();
+        std::fs::write(
+            fixture.target.join("big.tmp"),
+            vec![b'x'; crate::project_files::LIMIT + 1],
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&existing, fixture.target.join("link.tmp")).unwrap();
+        event("Stop", "new-files");
+        let added = event("TurnComplete", "new-files").unwrap();
+        std::fs::write(fixture.target.join("new.tmp"), "after receipt").unwrap();
+        for (path, kind, included) in [
+            ("new.tmp", "added", "+fresh working text"),
+            ("staged.tmp", "added", "+working text"),
+            ("existing.tmp", "modified", "-same name before"),
+        ] {
+            let value = read(&added, Some(path)).unwrap();
+            assert!(value["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["path"] == path && r["kind"] == kind));
+            let patch = value["patch"]["text"].as_str().unwrap();
+            assert!(patch.contains(included));
+            assert!(!patch.contains("after receipt") && !patch.contains("staged text"));
+        }
+        let listing = read(&added, None).unwrap();
+        let rows = listing["rows"].as_array().unwrap();
+        assert!(rows.iter().all(|r| r["path"] != "private.tmp"));
+        for path in ["link.tmp", "big.tmp", "now-private.tmp"] {
+            assert!(rows
+                .iter()
+                .any(|r| r["path"] == path && r["kind"] == "unavailable"));
+            assert!(read(&added, Some(path)).is_err());
+        }
+    }
+
+    #[test]
     fn t13_git_preview_reserves_real_id_without_branch_or_directory() {
         let _serial = serial_worktree_test();
         let fixture = GitFixture::new();
@@ -3165,6 +3734,57 @@ fn verify_physical(
     }
     Ok(())
 }
+pub(super) fn round_root(
+    private: &Path,
+    cwd: &Path,
+    deadline: std::time::Instant,
+) -> Result<(std::path::PathBuf, String), String> {
+    let cwd = cwd
+        .canonicalize()
+        .map_err(|_| "worktree_identity_changed")?;
+    let manifest = read_manifest(private)?;
+    let record = manifest
+        .records
+        .iter()
+        .filter(|r| {
+            r.state == RecordState::Created
+                && r.checkout_complete
+                && r.session_claimed
+                && cwd.starts_with(&r.target)
+        })
+        .max_by_key(|r| r.target.len())
+        .ok_or("worktree_not_ready")?;
+    verify_physical(record, manifest.identities.get(&record.attempt))?;
+    let git = installed_git()?;
+    let env = crate::git_context::config_environment()?;
+    let mut budget = crate::git_context::Budget {
+        deadline,
+        remaining: MAX_MANIFEST_BYTES,
+    };
+    let identity = git_text(
+        &git,
+        &cwd,
+        &env,
+        &mut budget,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--git-common-dir",
+            "--symbolic-full-name",
+            "HEAD",
+        ],
+    )?;
+    if !identity.lines().eq([
+        record.target.as_str(),
+        record.common_dir.as_str(),
+        &format!("refs/heads/{}", record.branch),
+    ]) {
+        return Err("worktree_identity_changed".into());
+    }
+    Ok((Path::new(&record.target).to_owned(), record.attempt.clone()))
+}
+
 pub(crate) struct StartCheck {
     record: Option<ManagedRecord>,
     identity: Option<WorktreeIdentity>,

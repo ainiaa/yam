@@ -38,3 +38,15 @@ test('selected patch accepts equivalent baseline metadata regardless of JSON pro
  await c.compare(async()=>({...report,baseline:reordered,patch:{path:'a.txt',text:'@@ -1 +1 @@\n-old\n+new\n'}}),'a.txt');
  assert.equal(c.error,null);assert.match(c.report.patch.text,/\+new/);
 });
+
+test('a completion receipt reads its immutable comparison and cannot reuse a different selection',async()=>{
+ const c=new RunChangesController(),calls=[];
+ c.select('s-id','/repo',1,'g:turn-one:TurnComplete');
+ const invoke=async(name,args)=>{calls.push([name,args]);return {...report,patch:args.path?{path:args.path,text:'frozen first turn'}:null};};
+ await c.load(invoke);await c.compare(invoke,'a.txt');
+ assert.deepEqual(calls.map(([name,args])=>[name,args.receipt_id,args.path]),[
+  ['get_receipt_changes','g:turn-one:TurnComplete',null],['get_receipt_changes','g:turn-one:TurnComplete','a.txt']]);
+ assert.equal(c.report.patch.text,'frozen first turn');
+ c.select('s-id','/repo',1,'g:turn-two:TurnComplete');await c.load(async()=>{throw 'round_receipt_unavailable';});
+ assert.equal(c.report,null);assert.equal(c.error,'round_receipt_unavailable');
+});

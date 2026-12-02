@@ -1,4 +1,5 @@
 // Author: Jeff.Liu. Pane identity is independent of the terminal session and parser.
+import {projectKey} from './workspaces.ts';
 export type TerminalLayoutMode = "single" | "horizontal" | "vertical" | "grid";
 export type TerminalPane = {kind:"pane";paneId:string;sessionId:string|null;tabs?:string[]};
 export type TerminalSplit = {kind:"split";nodeId:string;axis:"horizontal"|"vertical";ratio:number;first:TerminalLayoutNode;second:TerminalLayoutNode};
@@ -148,6 +149,48 @@ export function terminalNodeMinimum(node:TerminalLayoutNode,separator=6):{width:
  const first=terminalNodeMinimum(node.first,separator),second=terminalNodeMinimum(node.second,separator),fraction=node.ratio/100;
  return node.axis==="horizontal"?{width:Math.ceil(Math.max(first.width/fraction,second.width/(1-fraction)))+separator,height:Math.max(first.height,second.height)}:{width:Math.max(first.width,second.width),height:Math.ceil(Math.max(first.height/fraction,second.height/(1-fraction)))+separator};
 }
+
+export function taskMonitorSessions(
+ records:readonly {summary:{session_id:string;cwd:string};status:string}[],focused:string|null,project:string,
+):string[] {
+ const current=projectKey(project),here:string[]=[],elsewhere:string[]=[];
+ const seen=new Set<string>();
+ let selected:string|null=null;
+ for(const {summary,status} of records){
+  const id=summary.session_id;
+  if(!id||seen.has(id)||(status!=='starting'&&status!=='running'))continue;
+  seen.add(id);
+  if(id===focused)selected=id;
+  else (projectKey(summary.cwd)===current?here:elsewhere).push(id);
+ }
+ return [...(selected?[selected]:[]),...here,...elsewhere];
+}
+
+export function taskMonitorLayout(ids:readonly string[],size:{width:number;height:number},revision:number):TerminalLayoutState {
+ if(ids.length>4){
+  const row=(index:number)=>{
+   const first=index*3;
+   return branch(`monitor-row-${index}`,'horizontal',pane(first,ids[first]??null),
+    branch(`monitor-columns-${index}`,'horizontal',pane(first+1,ids[first+1]??null),pane(first+2,ids[first+2]??null)),33);
+  };
+  const root=branch('monitor-root','vertical',row(0),branch('monitor-rows','vertical',row(1),row(2)),33);
+  const minimum=terminalNodeMinimum(root);
+  if(size.width>=minimum.width&&size.height>=minimum.height)return layoutFromRoot(root,'p-0',revision+1);
+ }
+ const layout:TerminalLayoutState={mode:'grid',panes:Array.from({length:4},(_,i)=>ids[i]??null),focused:0,revision:revision+1};
+ return {...layout,root:terminalLayoutRoot(layout)};
+}
+
+export function resizeTaskMonitorLayout(layout:TerminalLayoutState,ids:readonly string[],size:{width:number;height:number},capacity:number):TerminalLayoutState {
+ const candidates=[...new Set([...layout.panes.filter((id):id is string=>id!==null),...ids])];
+ const next=taskMonitorLayout(candidates,size,layout.revision);
+ if(next.panes.length===capacity)return layout;
+ const focused=layout.panes[layout.focused];
+ if(!focused)return next;
+ const index=next.panes.indexOf(focused);
+ return index>=0?{...next,focused:index}:assignTerminalPane(next,next.panes.length-1,focused,true);
+}
+
 export function terminalResizeBounds(node:TerminalSplit,size:number,separator=6):{lower:number;upper:number;disabled:boolean} {
  const first=terminalNodeMinimum(node.first),second=terminalNodeMinimum(node.second),content=size-separator;
  if(!Number.isFinite(content)||content<=0)return {lower:20,upper:80,disabled:true};

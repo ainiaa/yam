@@ -4,8 +4,9 @@ import {isChatGPT} from './native-codex.mjs';
 import {basename} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {serveControls} from './control.mjs';
+import {installManagedConversation} from './conversation.mjs';
 import {efforts,guardCapacity,measureContextBudget,preferCachedModel,weakReadOnlyReply,resolveEffort,splitModel,textOf,publicExcerpt,launchOption} from './policy.mjs';
-import {defaultRules,defaultTierRules,validateRules,rulesVersion,routeFacts,classifierPrompt,backupKeys,orderedExecutionCandidates,classifyCandidates,classifyWithRules,needsWorkflowClassification,selectExecutionRule,routingPreview,workflowRequest} from './task-rules.mjs';
+import {defaultRules,defaultTierRules,validateRules,rulesVersion,routeFacts,classifierPrompt,backupKeys,orderedExecutionCandidates,classifyCandidates,classifyWithRules,isPlainGreeting,needsWorkflowClassification,selectExecutionRule,routingPreview,workflowRequest} from './task-rules.mjs';
 import {nativeError,withFailure,failureOf,projectFailure} from './failure.mjs';
 import {modelPresentation,zhModelLabels} from './model-label.mjs';
 const configType='yam.routing.config.v1',preferencesType='yam.routing.preferences.v1',modeType='yam.routing.mode.v1';
@@ -16,12 +17,13 @@ export async function deliver(kind,ctx,turn) {
  if(!address||!token)return;
  if(!/^127\.0\.0\.1:\d+$/.test(address)||!/^[a-f0-9]{64}$/.test(token))throw Error('Invalid YAM event connection');
  const id=basename(ctx.sessionManager.getSessionFile()??'','.jsonl');
+ const capture=process.env.YAM_AGENT_CAPTURE_PROTOCOL==='1'&&['UserPromptSubmit','TurnComplete'].includes(kind)?{capture_until_ms:Date.now()+750}:{};
  await new Promise((resolve,reject)=>{
   const socket=connect({host:'127.0.0.1',port:Number(address.split(':')[1])}),chunks=[];
   socket.setTimeout(1000,()=>socket.destroy(Error('YAM event timeout')));
   socket.on('error',reject);socket.on('data',b=>{chunks.push(b);if(Buffer.concat(chunks).length>128)socket.destroy(Error('Invalid YAM acknowledgement'));});
   socket.on('end',()=>{try{if(JSON.parse(Buffer.concat(chunks).toString()).accepted!==true)throw Error('YAM event not accepted');resolve();}catch(e){reject(e);}});
-  socket.on('connect',()=>socket.end(JSON.stringify({version:1,token,run:process.env.YAM_AGENT_RUN,event:{kind,agent_session_id:id,turn_id:turn??null}})));
+  socket.on('connect',()=>socket.end(JSON.stringify({version:1,token,run:process.env.YAM_AGENT_RUN,...capture,event:{kind,agent_session_id:id,turn_id:turn??null}})));
  });
 }
 function protectSession(pi){
@@ -76,7 +78,12 @@ function readSessionMode(ctx){
  return {...mode,policy:mode.policy===null?null:validateLivePolicy(mode.policy)};
 }
 export default async function install(pi,supportedLevels,Text,native,budgetDependencies) {
+ const conversation=installManagedConversation(pi,{settings:{options:conversationOptions,change:changeConversationOption},turnIdentity:()=>turn,
+  executionSelection:()=>{const selected=actual?.turnId===turn?actual:target;if(!selected)return;
+   const [provider,model]=splitModel(selected.model);return {provider,model,effort:selected.effort};}});
  const initiallyEnabled=!(budgetDependencies?.routingOff??(process.env.YAM_PI_ROUTING_OFF==='1'));
+ const desktopPresentation=budgetDependencies?.desktopPresentation??!!process.env.YAM_PI_CONTROL_FILE;
+ const showRouteStatus=(ctx,text)=>{if(!desktopPresentation)ctx.ui.setStatus('yam-route',text);};
  let sessionMode=null,stagedMode=null,pendingMode=null,modeError=null,modeObserver=null,delegationBlock=null;
  const enabled=()=>sessionMode?.enabled??initiallyEnabled;
  const publishMode=()=>{try{modeObserver?.(enabled());}catch{/* Delegation remains gated by the mode if the active tool list cannot be changed. */}};
@@ -106,6 +113,7 @@ export default async function install(pi,supportedLevels,Text,native,budgetDepen
   return modelPresentation(key,metadata,null,translate).label;
  };
  pi.registerEntryRenderer(replyType,(entry,_options,theme)=>{
+  if(desktopPresentation)return;
   const data=entry.data;if(!data||typeof data.messageId!=='string')return;
   const model=modelLabel(clean(data.model),{historical:true}),effort=replyEffort(data.effort);
   return new Text(theme.fg('dim',`${model} · ${effort==='unknown'?translate('Reasoning unconfirmed'):effort}`),0,0);
@@ -115,9 +123,9 @@ export default async function install(pi,supportedLevels,Text,native,budgetDepen
   if(!enabled())return;
   const m=event.message;
   if(m?.role!=='assistant'||!Array.isArray(m.content)||!m.content.some(b=>b.type==='text'&&typeof b.text==='string'&&b.text.trim()))return;
-  return {entries:[{type:'custom',customType:replyType,data:{messageId:event.messageEntryId,model:clean(m.provider)&&clean(m.model)?`${clean(m.provider)}/${clean(m.model)}`:null,effort:replyEffort(m.thinkingLevel)}}]};
+  return {entries:[{type:'custom',customType:replyType,data:{messageId:event.messageEntryId,model:clean(m.provider)&&clean(m.model)?`${clean(m.provider)}/${clean(m.model)}`:null,effort:m.provider==='yam-local'?'off':replyEffort(m.thinkingLevel)}}]};
  });
- for(const name of ['yam-small','yam-medium','yam-strong','yam-classifier','yam-classifier-fallbacks','yam-classifier-billing','yam-classifier-effort','yam-execution-fallbacks','yam-gateway','yam-fixed-model','yam-effort','yam-rules','yam-billing','yam-setup-model'])pi.registerFlag(name,{description:`YAM routing ${name.slice(4)}`,type:'string'});
+ for(const name of ['yam-small','yam-medium','yam-strong','yam-classifier','yam-classifier-fallbacks','yam-classifier-billing','yam-classifier-effort','yam-execution-fallbacks','yam-gateway','yam-fixed-model','yam-delegate-connection','yam-effort','yam-rules','yam-billing','yam-setup-model'])pi.registerFlag(name,{description:`YAM routing ${name.slice(4)}`,type:'string'});
  let taskRules=validateRules(defaultRules),preview=null,decision=null,rulesError=false,workflowRunner=null,workflowReceipt=null;
  const restoreRules=ctx=>{const branch=scopedBranch(ctx),index=branch.findLastIndex(e=>e.type==='custom'&&e.customType===rulesType),saved=branch[index];taskRules=validateRules(saved?saved.data:(effectivePolicy()?.rules??(pi.getFlag('yam-rules')?JSON.parse(pi.getFlag('yam-rules')):(config(ctx).medium?defaultTierRules:defaultRules))));
   if(saved&&!branch.slice(index+1).some(e=>e.type==='custom'&&e.customType===rulesSchemaType)){const legacy=structuredClone(defaultRules);legacy.rules.find(r=>r.task==='review').effort='max';if(JSON.stringify(taskRules)===JSON.stringify(legacy)){taskRules=validateRules(defaultRules);pi.appendEntry(rulesType,taskRules);}}
@@ -157,7 +165,7 @@ export default async function install(pi,supportedLevels,Text,native,budgetDepen
  const currentPreferences=()=>blockedPreferences??(context?.model&&context.model.provider!=='yam'?{model:`${context.model.provider}/${context.model.id}`,effort:pi.getThinkingLevel()}:preferences??{model:'auto',effort:pi.getThinkingLevel()==='off'?'auto':pi.getThinkingLevel()});
  const snapshot=()=>{
   const configured=context?config(context,false):{};
-  return {revision,generation:process.env.YAM_PI_GENERATION??'',phase,mode:{
+  return {revision,generation:process.env.YAM_PI_GENERATION??'',turnId:turn,phase,mode:{
    enabled:enabled(),policyId:sessionMode?.policy?.id??null,policyName:sessionMode?.policy?.name??null,
    pending:pendingMode?(pendingMode.policy?.name??'Do not enable routing'):null,pendingPolicyId:pendingMode?.policy?.id??(pendingMode?'':null),error:modeError,
    nativeModel:sessionMode?.native?.model??(context?nativeSelection(context)?.model:null)??null,
@@ -233,7 +241,7 @@ export default async function install(pi,supportedLevels,Text,native,budgetDepen
   const oauth=model&&context?.modelRegistry.isUsingOAuth?.(model);
   return {source:oauth&&['openai','openai-codex'].includes(model.provider)?'chatgpt-subscription':'pi-native',billing:oauth?'subscription':model?'api':'unknown'};
  };
- const actualReply=m=>({model:`${m.provider}/${m.model}`,effort:m.thinkingLevel??'unknown',at:m.timestamp??Date.now(),...connection(context?.modelRegistry.find(m.provider,m.model)??{provider:m.provider}),...(m.usage?{usage:Object.fromEntries(['input','output','cacheRead','cacheWrite'].filter(k=>Number.isFinite(m.usage[k])&&m.usage[k]>=0).map(k=>[k,m.usage[k]]))}:{})});
+ const actualReply=m=>({model:`${m.provider}/${m.model}`,effort:m.thinkingLevel??'unknown',...(turn?{turnId:turn}:{}),at:m.timestamp??Date.now(),...connection(context?.modelRegistry.find(m.provider,m.model)??{provider:m.provider}),...(m.usage?{usage:Object.fromEntries(['input','output','cacheRead','cacheWrite'].filter(k=>Number.isFinite(m.usage[k])&&m.usage[k]>=0).map(k=>[k,m.usage[k]]))}:{})});
  const checkSelection=(ctx,p=currentPreferences())=>{
   const c=p.model==='auto'?executionConfig(ctx):null;
   if(c&&(hasExecutionBackups(c)||workflowRunner&&taskRules.workflows?.length))return null;
@@ -277,6 +285,8 @@ export default async function install(pi,supportedLevels,Text,native,budgetDepen
  }
  async function control(request){
   const ctx=context;if(!ctx)throw Error('Pi session is starting');
+  if(['conversation-state','conversation-send','conversation-config','conversation-interrupt'].includes(request.action))
+   return conversation(ctx,request.action,request.data,!changing&&!pendingMode&&!selectionError&&!(gatewayError&&ctx.model?.provider==='yam-gateway')&&!pendingInput);
   if(request.revision!==revision)throw Error('Routing state changed; refresh and try again');
   if(request.action==='mode')return requestMode(ctx,request.data);
   if(request.action==='native-recovery'){if(request.data!==undefined)throw Error('Invalid native recovery request');return;}
@@ -310,6 +320,33 @@ export default async function install(pi,supportedLevels,Text,native,budgetDepen
     try{await applyPreferences(ctx,restore,false);}catch(e){await stopSelection(ctx,e,restore.effort);throw e;}
    }else throw Error('Unknown Pi control action');
   }finally{changing=false;}
+ }
+ function conversationOptions(ctx){
+  const selection=enabled()?null:nativeSelection(ctx);
+  const catalogKeys=new Set(catalog().map(model=>model.key));
+  const entries=ctx.modelRegistry.getAvailable().filter(model=>model.api!=='pi-virtual'&&
+   !['yam','yam-codex','yam-gateway','yam-workflow'].includes(model.provider)&&ctx.modelRegistry.hasConfiguredAuth(model)&&
+   catalogKeys.has(`${model.provider}/${model.id}`)&&
+   (pi.getFlag('yam-billing')!=='subscription'||isChatGPT(ctx,model)));
+  const key=model=>model.provider+'/'+model.id;
+  const current=selection?.model??'auto',policy=enabled()?currentLivePolicy(ctx):sessionMode?.policy;
+  const models=new Map([...(policy||!selection?[['auto','Automatic routing']]:[]),...entries.slice(0,190).map(model=>[key(model),model.name??model.id])]);
+  if(selection&&!models.has(current))models.set(current,current);
+  const options=[];
+  if(models.size)options.push({id:'model',category:'model',label:'Model',value:current,choices:[...models].map(([value,label])=>({value,label:String(label).slice(0,256).toWellFormed()}))});
+  const selected=entries.find(model=>key(model)===current);
+  const levels=selected?supportedLevels(selected):[];
+  if(levels.includes(selection?.effort))options.push({id:'effort',category:'effort',label:'Reasoning',value:selection.effort,choices:levels.map(value=>({value,label:value}))});
+  return options;
+ }
+ async function changeConversationOption(ctx,option,value){
+  if(option==='model'&&value==='auto'){
+   const policy=currentLivePolicy(ctx);
+   if(!policy)throw Error('No automatic routing policy is available');
+   await requestMode(ctx,{policy});
+  }else if(option==='model')await requestMode(ctx,{policy:null,nativeModel:value});
+  else await requestMode(ctx,{policy:null,nativeEffort:value});
+  if(pendingMode){cancelPendingMode();throw Error('Wait until the session is idle');}
  }
  function nativeModeIssue(ctx,model){
   if(managedModel(model))return 'Choose a native Pi model before sending a task with routing off';
@@ -449,6 +486,14 @@ export default async function install(pi,supportedLevels,Text,native,budgetDepen
   const firstTextTurn=!previous&&conversation.length===1&&!!user&&
    (typeof user.content==='string'||Array.isArray(user.content)&&user.content.length===1&&user.content[0]?.type==='text');
   const markerText=userText(user);
+  const greetingHistory=conversation.length>1&&conversation.some(message=>message!==user&&message.role==='user')&&
+   conversation.every(message=>isPlainGreeting(message)||message.role==='assistant'&&
+    (typeof message.content==='string'||Array.isArray(message.content)&&message.content.every(part=>['text','thinking'].includes(part.type))));
+  if(classifierKey===undefined&&isPlainGreeting(user)&&(firstTextTurn||greetingHistory)){
+   requestSignal?.throwIfAborted();
+   return {answer:{intent:'new',task:'answer',context:'independent',action:'none',depth:'normal',uncertain:false,readOnly:true,requires:['text']},
+    source:'rule',classificationTask:'answer',greeting:true,attempts:[],cost:0,latencyMs:0};
+  }
   return classifyWithRules({rules,prompt:markerText,firstTextTurn,signal:requestSignal},
    task=>classifyModel(ctx,messages,text,previous,rules,requestSignal,classifierKey,task));
  }
@@ -684,8 +729,8 @@ export default async function install(pi,supportedLevels,Text,native,budgetDepen
   const last=ctx.sessionManager.getBranch().filter(e=>e.type==='message'&&e.message?.role==='assistant'&&e.message.provider&&e.message.provider!=='yam-workflow'&&e.message.model&&!['error','aborted','length'].includes(e.message.stopReason)).at(-1)?.message;
   if(last)actual={model:`${last.provider}/${last.model}`,effort:last.thinkingLevel??'unknown',at:last.timestamp??0};
   if(!selectionError)phase='idle';changed();
-  try{checkSelection(ctx);const p=currentPreferences();ctx.ui.setStatus('yam-route',`${p.model==='auto'?'自动模型':modelLabel(p.model)} · ${p.effort==='auto'?'自动推理':p.effort} · /yam-route`);}
-  catch(e){ctx.ui.notify(String(e.message),'error');ctx.ui.setStatus('yam-route','路由配置不可用 · 请检查模型和连接');await stopSelection(ctx,e);}
+  try{checkSelection(ctx);const p=currentPreferences();showRouteStatus(ctx,`${p.model==='auto'?'自动模型':modelLabel(p.model)} · ${p.effort==='auto'?'自动推理':p.effort} · /yam-route`);}
+  catch(e){ctx.ui.notify(String(e.message),'error');showRouteStatus(ctx,'路由配置不可用 · 请检查模型和连接');await stopSelection(ctx,e);}
   const inline=launchOption('--model')?.split(':').at(-1);
   const requested=launchOption('--thinking')??(['off','minimal',...efforts].includes(inline)?inline:undefined);
   if(!saved&&requested!==undefined&&pi.getThinkingLevel()!==requested)await stopSelection(ctx,`Requested reasoning ${requested} is unsupported; inference stopped until the selection is corrected.`,requested);
@@ -818,7 +863,7 @@ export default async function install(pi,supportedLevels,Text,native,budgetDepen
   if(fullyFixed&&!mayWorkflow){
    const level=workingEffort(fixed,'high',request.thinkingLevel),reason='用户固定模型与推理档位',budget=checkBudget(fixed,request.messages);compatible(fixed);
    native?.setRoute?.({intent:newPolicy?'new':undefined,requires:[],roles:executionProfiles(ctx)});
-   target={model:`${fixed.provider}/${fixed.id}`,effort:level,reason};ctx.ui.setStatus('yam-route',`${modelLabel(target.model)} · ${level} · 固定模型与推理`);decision={rule:'fixed',ruleVersion:rulesVersion(taskRules),classificationMs:0,classifierCost:0,executionCost:0,correctionCost:0,totalCost:0,...budget?{budget}:{}};saveDecision();phase='selected';changed();
+   target={model:`${fixed.provider}/${fixed.id}`,effort:level,reason};showRouteStatus(ctx,`${modelLabel(target.model)} · ${level} · 固定模型与推理`);decision={rule:'fixed',ruleVersion:rulesVersion(taskRules),classificationMs:0,classifierCost:0,executionCost:0,correctionCost:0,totalCost:0,...budget?{budget}:{}};saveDecision();phase='selected';changed();
    return {model:fixed,thinkingLevel:level,state:{v:1,...(epoch?{routingEpoch:epoch}:{}),model:fixed===small?'small':'strong',executionModel:executionKey(fixed),executionBilling:connection(fixed).billing,effort:level,task:textOf(request.messages.filter(m=>m.role==='user').at(-1)).slice(0,4000),reason}};
   }
   phase='classifying';target=null;changed();
@@ -861,7 +906,7 @@ export default async function install(pi,supportedLevels,Text,native,budgetDepen
    const selected=workflowRunner.prepare({workflow,version:policy.version,request,ctx,model,effort,
     billing:connection(model).billing,modelLocked,effortLocked});
    decision=classifiedDecision;saveDecision();
-   phase='selected';ctx.ui.setStatus('yam-route',workflow.name);changed();
+   phase='selected';showRouteStatus(ctx,workflow.name);changed();
    return {model:selected,thinkingLevel:'off',state:{v:taskRules.v,...(epoch?{routingEpoch:epoch}:{}),workflow:workflow.id}};
   }
   if(missingDefault)find(ctx,c.strong);
@@ -870,17 +915,18 @@ export default async function install(pi,supportedLevels,Text,native,budgetDepen
   const imageInput=needs.includes('image_input')&&currentImage;
   const attachedRead=answer?.action==='none'&&answer.readOnly===true&&imageInput&&needs.every(c=>['text','image_input'].includes(c));
   const localTools=answer?.action==='read'&&!needs.includes('image_generation')&&(needs.includes('files')||imageInput)||answer?.action==='write'&&answer.readOnly===false;
-  const readonlyPhase=!fixed&&continuing&&(request.state.model==='small'||request.state.mode==='readonly'||request.state.reason==='只读回答质量不足，升档一次');
+  const readonlyPhase=!fixed&&(continuing&&(request.state.model==='small'||request.state.mode==='readonly'||request.state.reason==='只读回答质量不足，升档一次')||
+   taskRules.v===1&&request.state?.v===1&&request.state.mode==='readonly'&&intent==='continue');
   const phaseHandoff=readonlyPhase&&policy.valid&&answer?.intent==='continue'&&answer.uncertain===false&&answer.context!=='insufficient'&&(localTools||attachedRead);
   const legacyHandoff=taskRules.v===1&&request.state?.v===1&&request.state.model==='small'&&policy.valid&&answer?.intent==='continue'&&answer.uncertain===false&&(localTools||attachedRead);
   const handoff=phaseHandoff||legacyHandoff;
-  const previousKey=request.state?.executionModel??executionKey(request.previous?.model)??actual?.model;
+  const previousKey=request.state?.executionModel??executionKey(request.previous?.model)??(actual?.model==='yam-local/greeting'?null:actual?.model);
   const previousBilling=request.state?.executionBilling??(previousKey?classifierChannel(ctx,previousKey,true):null);
   const phaseSource=phaseHandoff&&request.state.model!=='small'?regular:small;
   const handoffBilling=handoff?(previousKey?previousBilling:connection(phaseSource).billing):null;
   if(handoff&&previousKey&&!handoffBilling)throw nativeError('capability-unavailable','Previous execution model billing is unknown; main session preserved.');
   // The text-only phase owns no business session; never resume an older medium task for this new tool phase.
-  let next=phaseHandoff?{model:'medium',effort:taskRules.fallback.effort}:legacyContinuation?{model:request.state.model,effort:request.state.effort}:{...executionRule.selection};
+  let next=phaseHandoff?{model:regularTier,effort:taskRules.fallback.effort}:legacyContinuation?{model:request.state.model,effort:request.state.effort}:{...executionRule.selection};
   if(continuing&&(next.model==='small'||readonlyPhase)&&!phaseHandoff&&((answer?images:currentImage)||needs.some(c=>c!=='text')||answer&&answer.action!=='none'))throw nativeError('capability-unavailable','Continued lightweight task requires new capabilities; main session preserved, choose a capable execution path.');
   const localContinuation=!fixed&&!answer&&(legacyContinuation||continuing);
   const boundExecution=!fixed&&!handoff&&(continuing||legacyContinuation||request.state?.v===1&&intent==='continue')&&(previousKey||hasBackups);
@@ -895,7 +941,7 @@ export default async function install(pi,supportedLevels,Text,native,budgetDepen
    }
   }
   const uncached=next.model;
-  if(taskRules.v===1&&!fixed&&!hasBackups&&!executionRule.modelOverride&&!legacyContinuation&&!boundExecution&&small&&strong&&[small,strong].every(m=>connection(m).billing!=='subscription'&&(m.provider!=='yam-gateway'||pricedGatewayModels.has(m.id))))next.model=preferCachedModel(next.model,request.messages,small,strong);
+  if(taskRules.v===1&&!classified.greeting&&!fixed&&!hasBackups&&!executionRule.modelOverride&&!legacyContinuation&&!boundExecution&&small&&strong&&[small,strong].every(m=>connection(m).billing!=='subscription'&&(m.provider!=='yam-gateway'||pricedGatewayModels.has(m.id))))next.model=preferCachedModel(next.model,request.messages,small,strong);
   const cached=uncached!==next.model;
   const subscriptionAdjusted=taskRules.v===1&&!fixed&&!boundExecution&&!legacyContinuation&&subscriptionFallback&&next.model==='small'
    &&connection(small).billing!=='subscription'&&connection(strong).billing==='subscription';
@@ -952,16 +998,19 @@ export default async function install(pi,supportedLevels,Text,native,budgetDepen
   else if(!maySelectTier)try{next.effort=chosenEffort(model,next.effort);}catch(e){if(executionRule.effort||continuing||legacyContinuation||boundExecution||fixed||next.model!=='small'||connection(model).billing==='subscription'&&connection(regular).billing!=='subscription')throw e;model=regular;next.model='strong';next.effort=chosenEffort(model,next.effort);}
   compatible(model);
   if(!supports(model,next.model))throw nativeError('capability-unavailable','Selected main model lacks required capabilities; main session preserved.');
-  const mode=taskRules.v===2&&!fixed&&(next.model==='small'||readonlyPhase&&!phaseHandoff)?'readonly':'task';
-  native?.setRoute?.({intent:phaseHandoff||newPolicy?'new':intent,mode,requires:needs,roles:executionProfiles(ctx,{tier:next.model,model})});
+  const compactContext=!fixed&&next.model==='small'&&isChatGPT(ctx,model)&&!images&&policy.valid&&answer?.readOnly===true&&
+   !answer.uncertain&&answer.context==='independent'&&answer.action==='none'&&answer.depth==='normal'&&
+   ['answer','transform'].includes(answer.task)&&needs.every(capability=>capability==='text');
+  const mode=compactContext||readonlyPhase&&!phaseHandoff||taskRules.v===2&&!fixed&&next.model==='small'?'readonly':'task';
+  native?.setRoute?.({intent:phaseHandoff||newPolicy?'new':intent,mode,requires:needs,roles:executionProfiles(ctx,{tier:next.model,model}),...compactContext?{compactContext}:{}});
   const reason=capabilityAdjusted?'能力、推理与上下文预算匹配，选择同计费授权的兼容模型':phaseHandoff?'只读任务转入中档工具执行阶段':cached?'保留近期缓存，预计成本更低':policy.rule==='fallback'?(taskRules.v===2?'分类或上下文不足，选择中档主模型':'分类或上下文不足，保守选择强模型'):`任务规则：${policy.rule}`;
   Object.assign(decision,{selected:{model:next.model,effort:next.effort},...budget?{budget}:{}});saveDecision();
-  ctx.ui.setStatus('yam-route',`${modelLabel(`${model.provider}/${model.id}`)} · ${next.effort} · ${preferences?.effort==='off'||request.thinkingLevel!=='off'?'固定推理':'自动推理'} · ${reason}`);
+  showRouteStatus(ctx,`${modelLabel(`${model.provider}/${model.id}`)} · ${next.effort} · ${preferences?.effort==='off'||request.thinkingLevel!=='off'?'固定推理':'自动推理'} · ${reason}`);
   phase='selected';target={model:`${model.provider}/${model.id}`,effort:next.effort,reason};changed();
-  const state={v:taskRules.v,...(epoch?{routingEpoch:epoch}:{}),...next,...taskRules.v===2?{mode}:{},executionModel:target.model,executionBilling:connection(model).billing,...(hasBackups||chainedContinuation)?{executionChained:true}:{},rule:policy.rule,ruleVersion:policy.version,task:intent==='continue'&&request.state?.task?request.state.task:text.slice(0,4000),reason};
+  const state={v:taskRules.v,...(epoch?{routingEpoch:epoch}:{}),...next,...taskRules.v===2||mode==='readonly'?{mode}:{},executionModel:target.model,executionBilling:connection(model).billing,...(hasBackups||chainedContinuation)?{executionChained:true}:{},rule:policy.rule,ruleVersion:policy.version,task:intent==='continue'&&request.state?.task?request.state.task:text.slice(0,4000),reason};
   const correctionMustMatchBilling=!primaryRegular||state.executionBilling==='subscription';
   const correctionAuthorized=regular&&(!correctionMustMatchBilling||connection(regular).billing===state.executionBilling);
-  replyRequest=!fixed&&correctionAuthorized&&policy.valid&&answer?.readOnly===true&&answer.uncertain===false&&answer.action==='none'&&answer.context==='independent'&&['transform','answer'].includes(answer.task)&&next.model==='small'&&executionKey(model)!==executionKey(regular)?{request,small:model,strong:regular,state,correctionMustMatchBilling}:null;
+  replyRequest=!classified.greeting&&!fixed&&correctionAuthorized&&policy.valid&&answer?.readOnly===true&&answer.uncertain===false&&answer.action==='none'&&answer.context==='independent'&&['transform','answer'].includes(answer.task)&&next.model==='small'&&executionKey(model)!==executionKey(regular)?{request,small:model,strong:regular,state,correctionMustMatchBilling}:null;
   return {model,thinkingLevel:next.effort,state};
   }catch(e){failure=failureOf(e,{stage:'preparation',dispatch:'not-started'});runtimeError=String(e.message).slice(0,1000);phase='error';changed();throw e;}
  }});
@@ -969,6 +1018,9 @@ export default async function install(pi,supportedLevels,Text,native,budgetDepen
   context=ctx;native?.beginTurn?.(ctx);replyRequest=null;toolsUsed=false;replyUpgraded=false;costMessages=new WeakSet();streamedModel=null;turn=randomUUID();
   if(workflowReceipt)workflowReceipt={...workflowReceipt,current:false};
   lastError=false;runtimeError=null;failure=null;pendingInput=false;
+  target=ctx.model&&ctx.model.provider!=='yam'
+   ?{model:executionKey(ctx.model),effort:pi.getThinkingLevel(),reason:'Native Pi model'}:null;
+  phase=target?'selected':'starting';
   decision=ctx.model&&ctx.model.provider!=='yam'?{rule:'fixed',ruleVersion:rulesVersion(taskRules),classificationMs:0,classifierCost:0,executionCost:0,correctionCost:0,totalCost:0}:null;
   preview=null;changed();await notify('UserPromptSubmit',ctx);
  });
@@ -1001,7 +1053,7 @@ export default async function install(pi,supportedLevels,Text,native,budgetDepen
     }
     const messages=request.messages.map(message=>message.role==='system'?{...message,toolsAdded:[],toolsRemoved:[]}:message);
     const level=workingEffort(strong,'high',request.thinkingLevel),reason='只读回答质量不足，升档一次',budget=checkBudget(strong,messages,state.executionChained);
-    target={model:`${strong.provider}/${strong.id}`,effort:level,reason};phase='selected';changed();ctx.ui.setStatus('yam-route',`${modelLabel(target.model)} · ${level} · ${reason}`);
+    target={model:`${strong.provider}/${strong.id}`,effort:level,reason};phase='selected';changed();showRouteStatus(ctx,`${modelLabel(target.model)} · ${level} · ${reason}`);
     // Native message_end replacement is persisted before turn_end; this call never declares or executes tools.
     const signal=request.signal?AbortSignal.any([request.signal,AbortSignal.timeout(60000)]):AbortSignal.timeout(60000);
     const result=await (isChatGPT(ctx,strong)?native.stream.bind(native):ctx.modelRegistry.streamSimple.bind(ctx.modelRegistry))(strong,{messages},{signal,reasoning:level,toolChoice:'none'}).result();
@@ -1047,7 +1099,7 @@ export default async function install(pi,supportedLevels,Text,native,budgetDepen
   if(selectionError||rulesError)throw Error(selectionError?.message??'Invalid task rules');
   const fixed=preferences?.model&&preferences.model!=='auto'?find(ctx,preferences.model):ctx.model?.provider!=='yam'?ctx.model:null;
   const selectedThinking=currentPreferences().effort==='auto'?undefined:currentPreferences().effort;
-  return {fixedModel:fixed,selectedThinking,rules:taskRules,gateway:currentGateway(),profiles:executionProfiles(ctx)};
+  return {fixedModel:fixed?{...fixed,...connection(fixed)}:null,selectedThinking,rules:taskRules,gateway:currentGateway(),profiles:executionProfiles(ctx)};
  };
  native?.observeExecution?.(value=>{execution=value;changed();});
  const workflowCandidate=(ctx,choice)=>{

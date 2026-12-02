@@ -4,6 +4,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import * as routingPolicies from '../src/routing-policies.ts';
 import {modelPresentation} from '../src-tauri/pi/model-label.mjs';
+import {piUsesNativeCodexQuota} from '../src/subscription-quota.ts';
 test('Codex uses the shared editable roles without losing sparse groups or connection data',()=>{
  assert.equal(typeof routingPolicies.codexRoutingDraft,'function');
  const original={connections:{sub:{billing:'subscription',home:'/private/old-home'}},classifiers:['sub/a','sub/b'],executionGroups:[{small:'sub/small',medium:'sub/medium',strong:'sub/strong'},{},{medium:'sub/backup'}]};
@@ -18,7 +19,7 @@ test('Codex uses the shared editable roles without losing sparse groups or conne
  assert.equal(JSON.parse(empty.rules).v,2);
 });
 import {defaultRules} from '../src-tauri/pi/task-rules.mjs';
-import {parsePiDraft,buildPiArgs,validatePiDraft,defaultPiArgs,selectPiSetupModel,restorePiSetup,verifyPiSetup,piSetupMapping,portablePiRoutingPolicy,importPiRoutingPolicy} from '../src/pi-routing.ts';
+import {parsePiDraft,buildPiArgs,validatePiDraft,defaultPiArgs,selectPiSetupModel,restorePiSetup,verifyPiSetup,piSetupExtraProbes,piSetupMapping,portablePiRoutingPolicy,importPiRoutingPolicy} from '../src/pi-routing.ts';
 const models=[{key:'p/small',name:'Small',levels:['medium','high'],context_window:10000},{key:'p/strong',name:'Strong',levels:['medium','high','max'],context_window:100000}];
 const draft={gateway:null,small:'p/small',strong:'p/strong',classifier:'',model:'auto',effort:'auto'};
 test('Pi launch eligibility can be checked without any model catalog',()=>{
@@ -200,7 +201,7 @@ test('Pi setup reports installed tools separately from discovered models and pro
  const declaration=ast.statements.find(n=>ts.isFunctionDeclaration(n)&&n.name?.text==='PiRoutingConfig');
  const slots=[],refs=[],opened=[],stored=[],scannedGateways=[];let index=0,refIndex=0,result={models:[]},failed=false,detected=[],gatewayWarning=false,cwd='/tmp',args='--yam-small p/small --yam-strong p/strong',adapter='pi';
  const invoke=async(name,request)=>{if(name==='list_local_gateways')return detected;scannedGateways.push(request.gateway);if(failed)throw Error('offline');return request.gateway&&gatewayWarning?{...result,warning:'Magpie is offline'}:result;};
- const env={useState:value=>{const i=index++;if(!(i in slots))slots[i]=typeof value==='function'?value():value;return[slots[i],v=>slots[i]=typeof v==='function'?v(slots[i]):v];},useRef:value=>{const i=refIndex++;return refs[i]??(refs[i]={current:value});},useEffect:()=>{},Select:'select',RoutingModelPicker:'routing-model-picker',hasPiRoutingSelection,probePiSetupModel,maxPiBackupModels,piExecutionTiers,piModelCatalogSource,piSubscriptionCatalog,piSubscriptionOnly,PiTaskRules:()=>null,defaultRules:{},validateRules:()=>({}),buildPiArgs,parsePiDraft,validatePiDraft,verifyPiSetup,selectPiSetupModel,restorePiSetup,piSetupMapping,piSetupStorageKey:'setup',piLevels:['high'],t:(s,v={})=>s.replace('{{value0}}',v.value0??''),openUrl:async url=>opened.push(url),localStorage:{getItem:()=>null,setItem:(_key,value)=>stored.push(value)},React:{createElement:(type,props,...children)=>({type,props:props??{},children})}};
+ const env={useState:value=>{const i=index++;if(!(i in slots))slots[i]=typeof value==='function'?value():value;return[slots[i],v=>slots[i]=typeof v==='function'?v(slots[i]):v];},useRef:value=>{const i=refIndex++;return refs[i]??(refs[i]={current:value});},useEffect:()=>{},Select:'select',RoutingModelPicker:'routing-model-picker',hasPiRoutingSelection,probePiSetupModel,maxPiBackupModels,piExecutionTiers,piModelCatalogSource,piSubscriptionCatalog,piSubscriptionOnly,PiTaskRules:()=>null,defaultRules:{},validateRules:()=>({}),buildPiArgs,parsePiDraft,validatePiDraft,verifyPiSetup,piSetupExtraProbes,selectPiSetupModel,restorePiSetup,piSetupMapping,piSetupStorageKey:'setup',piLevels:['high'],t:(s,v={})=>s.replace('{{value0}}',v.value0??''),openUrl:async url=>opened.push(url),localStorage:{getItem:()=>null,setItem:(_key,value)=>stored.push(value)},React:{createElement:(type,props,...children)=>({type,props:props??{},children})}};
  const code=ts.transpileModule(declaration.getText(ast).replace(/^export /,''),{compilerOptions:{jsx:ts.JsxEmit.React,target:ts.ScriptTarget.ES2020}}).outputText;
  Object.assign(env,routingPolicies,{CodexRoutingConnections:'codex-connections'});
  const component=new Function(...Object.keys(env),code+';return PiRoutingConfig;')(...Object.values(env));
@@ -288,7 +289,7 @@ test('Pi quick setup verifies before saving and ignores stale completion',async(
  const declaration=ast.statements.find(n=>ts.isFunctionDeclaration(n)&&n.name?.text==='PiRoutingConfig');
  const slots=[],refs=[],saved=new Map();let index=0,refIndex=0,args='',cwd='/tmp/project',release,fail=false;
  const invoke=async(_name,request)=>request.probeModel?fail?{models,probe:{ok:false}}:new Promise(r=>release=()=>r({models,probe:{ok:true}})):{models,preferred:'p/strong'};
- const env={useState:value=>{const i=index++;if(!(i in slots))slots[i]=typeof value==='function'?value():value;return[slots[i],v=>slots[i]=typeof v==='function'?v(slots[i]):v];},useRef:value=>{const i=refIndex++;return refs[i]??(refs[i]={current:value});},useEffect:()=>{},Select:'select',RoutingModelPicker:'routing-model-picker',hasPiRoutingSelection,probePiSetupModel,maxPiBackupModels,piExecutionTiers,piModelCatalogSource,piSubscriptionCatalog,piSubscriptionOnly,PiTaskRules:()=>null,defaultRules:{},validateRules:()=>({}),buildPiArgs,parsePiDraft,validatePiDraft,verifyPiSetup,selectPiSetupModel,restorePiSetup,piSetupStorageKey:'setup',piLevels:['low','medium','high','xhigh','max'],t:s=>s,localStorage:{getItem:k=>saved.get(k)??null,setItem:(k,v)=>saved.set(k,v)},React:{createElement:(type,props,...children)=>({type,props:props??{},children})}};
+ const env={useState:value=>{const i=index++;if(!(i in slots))slots[i]=typeof value==='function'?value():value;return[slots[i],v=>slots[i]=typeof v==='function'?v(slots[i]):v];},useRef:value=>{const i=refIndex++;return refs[i]??(refs[i]={current:value});},useEffect:()=>{},Select:'select',RoutingModelPicker:'routing-model-picker',hasPiRoutingSelection,probePiSetupModel,maxPiBackupModels,piExecutionTiers,piModelCatalogSource,piSubscriptionCatalog,piSubscriptionOnly,PiTaskRules:()=>null,defaultRules:{},validateRules:()=>({}),buildPiArgs,parsePiDraft,validatePiDraft,verifyPiSetup,piSetupExtraProbes,selectPiSetupModel,restorePiSetup,piSetupStorageKey:'setup',piLevels:['low','medium','high','xhigh','max'],t:s=>s,localStorage:{getItem:k=>saved.get(k)??null,setItem:(k,v)=>saved.set(k,v)},React:{createElement:(type,props,...children)=>({type,props:props??{},children})}};
  const code=ts.transpileModule(declaration.getText(ast).replace(/^export /,''),{compilerOptions:{jsx:ts.JsxEmit.React,target:ts.ScriptTarget.ES2020}}).outputText;
  const component=new Function(...Object.keys(env),code+';return PiRoutingConfig;')(...Object.values(env));
  const render=()=>{index=refIndex=0;return component({args,cwd,invoke,onChange:v=>args=v,onValidity:()=>{}});};
@@ -313,7 +314,7 @@ test('Pi quick scan lists ChatGPT and native Magpie together with one catalog re
  const native={...models[1],key:'yam-codex/gpt-6-luna',source:'chatgpt-subscription',billing:'subscription'};
  const direct={...magpie,key:'yam-gateway/provider/model'};
  const invoke=async(name,request)=>{if(name==='list_local_gateways')return [];if(++scans===1)return await new Promise(r=>release=()=>r({models:[magpie,native,direct],preferred:native.key}));return {models,preferred:'p/strong'};};
- const env={useState:value=>{const i=index++;if(!(i in slots))slots[i]=typeof value==='function'?value():value;return[slots[i],v=>slots[i]=typeof v==='function'?v(slots[i]):v];},useRef:value=>{const i=refIndex++;return refs[i]??(refs[i]={current:value});},useEffect:fn=>effects.push(fn),setTimeout:fn=>(timer=fn,1),clearTimeout:()=>{},Select:'select',RoutingModelPicker:'routing-model-picker',hasPiRoutingSelection,probePiSetupModel,maxPiBackupModels,piExecutionTiers,piModelCatalogSource,piSubscriptionCatalog,piSubscriptionOnly,PiTaskRules:()=>null,defaultRules:{},validateRules:()=>({}),buildPiArgs,parsePiDraft,validatePiDraft,verifyPiSetup,selectPiSetupModel,restorePiSetup,piSetupStorageKey:'setup',piLevels:['high'],t:s=>s,localStorage:{getItem:()=>null},React:{createElement:(type,props,...children)=>({type,props:props??{},children})}};
+ const env={useState:value=>{const i=index++;if(!(i in slots))slots[i]=typeof value==='function'?value():value;return[slots[i],v=>slots[i]=typeof v==='function'?v(slots[i]):v];},useRef:value=>{const i=refIndex++;return refs[i]??(refs[i]={current:value});},useEffect:fn=>effects.push(fn),setTimeout:fn=>(timer=fn,1),clearTimeout:()=>{},Select:'select',RoutingModelPicker:'routing-model-picker',hasPiRoutingSelection,probePiSetupModel,maxPiBackupModels,piExecutionTiers,piModelCatalogSource,piSubscriptionCatalog,piSubscriptionOnly,PiTaskRules:()=>null,defaultRules:{},validateRules:()=>({}),buildPiArgs,parsePiDraft,validatePiDraft,verifyPiSetup,piSetupExtraProbes,selectPiSetupModel,restorePiSetup,piSetupStorageKey:'setup',piLevels:['high'],t:s=>s,localStorage:{getItem:()=>null},React:{createElement:(type,props,...children)=>({type,props:props??{},children})}};
  const code=ts.transpileModule(declaration.getText(ast).replace(/^export /,''),{compilerOptions:{jsx:ts.JsxEmit.React,target:ts.ScriptTarget.ES2020}}).outputText;
  const component=new Function(...Object.keys(env),code+';return PiRoutingConfig;')(...Object.values(env));
  const render=()=>{index=refIndex=0;effects.length=0;return component({args:'',cwd:'/tmp/project',invoke,onChange:()=>{},onValidity:()=>{}});};
@@ -393,7 +394,7 @@ test('Pi status clears recovered polling errors while retaining a rejected contr
  const slots=[],refs=[],effects=[],timers=[];let index=0,refIndex=0,reads=0,first=true,controlError=false,active=true;
  const healthy={revision:1,generation:'g',phase:'idle',config:{small:'p/small',strong:'p/strong',classifier:'p/small',gateway:null},preferences:{model:'auto',effort:'auto'},target:null,actual:null,error:null,pendingInput:false};
  const invoke=async name=>{if(name==='get_pi_routing'){if(++reads===1)throw Error('previous generation');return {active:true,state:healthy};}if(controlError)throw Error('unsupported selection');return {state:healthy};};
- const dependencies={useState:initial=>{const i=index++;if(!(i in slots))slots[i]=initial;return[slots[i],next=>slots[i]=typeof next==='function'?next(slots[i]):next];},useRef:initial=>{const i=refIndex++;return refs[i]??(refs[i]={current:initial});},useEffect:fn=>{if(first)effects.push(fn);},Select:()=>null,RoutingModelPicker:'routing-model-picker',hasPiRoutingSelection,probePiSetupModel,maxPiBackupModels,piExecutionTiers,piModelCatalogSource,piSubscriptionCatalog,piSubscriptionOnly,piLevels:['high','max'],t:(s)=>s,React:{createElement:(type,props,...children)=>({type,props:props??{},children})},document:{visibilityState:'visible'},setTimeout:fn=>{timers.push(fn);return timers.length;},clearTimeout(){}};
+ const dependencies={piUsesNativeCodexQuota,useState:initial=>{const i=index++;if(!(i in slots))slots[i]=initial;return[slots[i],next=>slots[i]=typeof next==='function'?next(slots[i]):next];},useRef:initial=>{const i=refIndex++;return refs[i]??(refs[i]={current:initial});},useEffect:fn=>{if(first)effects.push(fn);},Select:()=>null,RoutingModelPicker:'routing-model-picker',hasPiRoutingSelection,probePiSetupModel,maxPiBackupModels,piExecutionTiers,piModelCatalogSource,piSubscriptionCatalog,piSubscriptionOnly,piLevels:['high','max'],t:(s)=>s,React:{createElement:(type,props,...children)=>({type,props:props??{},children})},document:{visibilityState:'visible'},setTimeout:fn=>{timers.push(fn);return timers.length;},clearTimeout(){}};
  const helpers=ast.statements.filter(n=>ts.isFunctionDeclaration(n)&&['routingModelPresentation','routeMatchText','classificationSourceText','workflowRoleLabel'].includes(n.name?.text));
  const code=ts.transpileModule(helpers.map(n=>n.getText(ast)).join('\n')+'\n'+declaration.getText(ast).replace(/^export /,''),{compilerOptions:{jsx:ts.JsxEmit.React,target:ts.ScriptTarget.ES2020}}).outputText;
  const component=new Function('modelPresentation',...Object.keys(dependencies),code+';return PiRoutingBar;')(modelPresentation,...Object.values(dependencies));
@@ -413,17 +414,44 @@ async function routingBarFixture(invoke,options={}){
  const fs=await import('node:fs'),ts=(await import('typescript')).default,ast=ts.createSourceFile('PiRouting.tsx',fs.readFileSync(new URL('../src/PiRouting.tsx',import.meta.url),'utf8'),ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
  const declaration=ast.statements.find(n=>ts.isFunctionDeclaration(n)&&n.name?.text==='PiRoutingBar');
  const slots=[],refs=[],dependencies=[],pending=[],timers=[];let index=0,refIndex=0,effectIndex=0;
- const env={useState:initial=>{const i=index++;if(!(i in slots))slots[i]=initial;return[slots[i],next=>slots[i]=typeof next==='function'?next(slots[i]):next];},useRef:initial=>{const i=refIndex++;return refs[i]??(refs[i]={current:initial});},useEffect:(fn,deps)=>{const i=effectIndex++,old=dependencies[i];if(!old||deps.some((v,j)=>v!==old[j])){dependencies[i]=deps;pending.push(fn);}},Select:()=>null,RoutingModelPicker:'routing-model-picker',hasPiRoutingSelection,probePiSetupModel,maxPiBackupModels,piExecutionTiers,piModelCatalogSource,piSubscriptionCatalog,piSubscriptionOnly,PiTaskRules:'task-rules',piLevels:['high','max'],t:(s,values={})=>s.replace(/{{(\w+)}}/g,(_,key)=>values[key]??''),React:{createElement:(type,props,...children)=>({type,props:props??{},children})},document:{visibilityState:options.visibility??'visible'},setTimeout:fn=>{timers.push(fn);return timers.length;},clearTimeout(){}};
+ const env={piUsesNativeCodexQuota,useState:initial=>{const i=index++;if(!(i in slots))slots[i]=initial;return[slots[i],next=>slots[i]=typeof next==='function'?next(slots[i]):next];},useRef:initial=>{const i=refIndex++;return refs[i]??(refs[i]={current:initial});},useEffect:(fn,deps)=>{const i=effectIndex++,old=dependencies[i];if(!old||deps.some((v,j)=>v!==old[j])){dependencies[i]=deps;pending.push(fn);}},Select:()=>null,LiveRoutingControls:'live-routing-controls',RoutingModelPicker:'routing-model-picker',hasPiRoutingSelection,probePiSetupModel,maxPiBackupModels,piExecutionTiers,piModelCatalogSource,piSubscriptionCatalog,piSubscriptionOnly,PiTaskRules:'task-rules',piLevels:['high','max'],t:(s,values={})=>s.replace(/{{(\w+)}}/g,(_,key)=>values[key]??''),React:{createElement:(type,props,...children)=>({type,props:props??{},children})},document:{visibilityState:options.visibility??'visible'},setTimeout:fn=>{timers.push(fn);return timers.length;},clearTimeout(){}};
  const helpers=ast.statements.filter(n=>ts.isFunctionDeclaration(n)&&['routingModelPresentation','routeMatchText','classificationSourceText','workflowRoleLabel'].includes(n.name?.text));
  const code=ts.transpileModule(helpers.map(n=>n.getText(ast)).join('\n')+'\n'+declaration.getText(ast).replace(/^export /,''),{compilerOptions:{jsx:ts.JsxEmit.React,target:ts.ScriptTarget.ES2020}}).outputText;
  const component=new Function('modelPresentation',...Object.keys(env),code+';return PiRoutingBar;')(modelPresentation,...Object.values(env));let tree;
- const render=()=>{index=refIndex=effectIndex=0;tree=component({sessionId:options.sessionId??'s-pi',generation:options.generation??'g',cliVersion:options.cliVersion,installedPiVersion:options.installedPiVersion,active:options.active??true,available:options.available??true,invoke});return tree;};
+ const render=()=>{index=refIndex=effectIndex=0;tree=component({sessionId:options.sessionId??'s-pi',generation:options.generation??'g',cliVersion:options.cliVersion,installedPiVersion:options.installedPiVersion,active:options.active??true,available:options.available??true,catalogScope:options.catalogScope,onConversationCatalog:options.onConversationCatalog,invoke});return tree;};
  const all=node=>!node||typeof node!=='object'?[]:[node,...(node.children??[]).flat(Infinity).flatMap(all)];
  const tick=()=>new Promise(r=>setImmediate(r));
  const flush=async()=>{for(let i=0;i<3;i++){render();for(const effect of pending.splice(0))effect();await tick();}render();};
  await flush();return {visible:value=>env.document.visibilityState=value,flush,poll:async()=>{timers.shift()?.();await flush();},select:label=>all(tree).find(n=>(n.props['aria-label']??n.props.label)===label),button:text=>all(tree).find(n=>n.type==='button'&&n.children.includes(text)),catalogModels:()=>all(tree).find(n=>n.type==='task-rules')?.props.models,rules:()=>all(tree).find(n=>n.type==='task-rules'),tree:()=>tree,text:()=>all(tree).flatMap(n=>n.children).filter(v=>typeof v==='string').join(' ')};
 }
+test('Pi routing starts compact and keeps session controls behind Adjust routing',async()=>{
+ const state={...barState(),mode:{enabled:true,policyName:'Current launch policy'},actual:{model:'yam-codex/gpt-6.1-sol',effort:'high',at:1},diagnostics:{execution:{stage:'completed'}}};
+ const f=await routingBarFixture(async name=>name==='get_pi_routing'?{state}:{models:[]});
+ const visible=visibleRoutingText(f.tree());
+ assert.match(visible,/Latest reply used: gpt-6\.1-sol · high/);
+ assert.doesNotMatch(visible,/Pi native|ChatGPT subscription|Native task completed|live-routing-controls|Routing and collaboration details/);
+ f.button('Adjust routing').props.onClick();await f.flush();
+ assert.match(JSON.stringify(f.tree()),/live-routing-controls/);
+ assert.match(visibleRoutingText(f.tree()),/Routing and collaboration details/);
+});
 const barState=()=>({revision:1,generation:'g',phase:'idle',config:{small:'p/small',strong:'p/strong',classifier:'p/small',gateway:null},preferences:{model:'auto',effort:'auto'},rules:defaultRules,target:null,actual:null,error:null,pendingInput:false});
+test('Pi publishes verified model keys and source details while the routing inspector is closed',async()=>{
+ const snapshots=[];
+ const model={key:'openai/gpt-6.2-sol',source:'chatgpt-subscription',name:'Sol',legacy_alias:true,levels:['high'],context_window:100000};
+ const options={catalogScope:'current-session-and-owner',onConversationCatalog:snapshot=>snapshots.push(snapshot)};
+ await routingBarFixture(async name=>name==='get_pi_routing'?{state:barState()}:{models:[model]},options);
+ assert.deepEqual(snapshots,[{scope:options.catalogScope,models:[],nativeCodexQuota:false},{scope:options.catalogScope,models:[{key:model.key,source:model.source,billing:model.billing,legacy_alias:model.legacy_alias}],nativeCodexQuota:false}]);
+});
+test('Pi publishes the subscription channel only while its route uses the official Codex account',async()=>{
+ const snapshots=[];
+ let state={...barState(),mode:{enabled:true},actual:{model:'yam-codex/sol',effort:'high',at:1}};
+ const f=await routingBarFixture(async name=>name==='get_pi_routing'?{state}:{models:[]},
+  {catalogScope:'session',onConversationCatalog:snapshot=>snapshots.push(snapshot)});
+ assert.equal(snapshots.at(-1).nativeCodexQuota,true);
+ state={...state,actual:{model:'company/sol',effort:'high',at:2}};
+ await f.poll();
+ assert.equal(snapshots.at(-1).nativeCodexQuota,false);
+});
 test('Pi routing separates installed and session launch versions',async()=>{
  const stopped=async(cliVersion,installedPiVersion)=>routingBarFixture(async()=>({active:false,state:barState()}),{cliVersion,installedPiVersion,active:false});
  const old=await stopped('1.4.0','1.5.0');
@@ -525,13 +553,15 @@ test('Pi live model labels match the picker for subscription and gateway roles',
   decision:{rule:'answer',ruleVersion:'v2',classificationMs:0,totalCost:null,rejected:[{model:rejected,reason:'effort'}]}};
  const f=await routingBarFixture(async name=>name==='get_pi_routing'?{state}:{models:[{...models[0],key:rejected,source:'magpie',billing:'gateway'}]});
  const visible=()=>visibleRoutingText(f.tree());
- assert.match(visible(),/Selected for this turn: Magpie · Automatic routing · deepseek-v4-flash · high/);
+ assert.match(visible(),/Selected for this turn: deepseek-v4-flash · high/);
+ assert.match(JSON.stringify(f.tree()),/"title":"Magpie · Automatic routing · deepseek-v4-flash"/);
  assert.doesNotMatch(visible(),/Automatic model/);
  f.button('Adjust routing').props.onClick();await f.flush();
  assert.match(visible(),/Magpie · deepseek · other\s*:\s*Reasoning level unsupported/);
- assert.match(visible(),/Latest reply used: Pi native · ChatGPT subscription · gpt-6\.1-sol · medium/);
+ assert.match(JSON.stringify(f.select('Routing and collaboration details')),/Latest reply used: Pi native · ChatGPT subscription · gpt-6\.1-sol · medium/);
  state={...state,phase:'working'};await f.poll();
- assert.match(visible(),/Actual model: Pi native · ChatGPT subscription · gpt-6\.1-sol · medium/);
+ assert.match(visible(),/Actual model: gpt-6\.1-sol · medium/);
+ assert.match(JSON.stringify(f.select('Routing and collaboration details')),/Pi native · ChatGPT subscription · gpt-6\.1-sol · medium.*Execution engine: Codex CLI/);
  assert.doesNotMatch(visible(),/yam-codex|yam-gateway|magpie\/auto\//);
 });
 test('Pi ended and disconnected summaries never claim a current response or planned selection',async()=>{
@@ -710,10 +740,17 @@ test('three-tier verification preserves explicit custom v1 and v2 task rules',as
   assert.deepEqual(result.mapping.rules,custom);assert.deepEqual(JSON.parse(parsePiDraft(result.args).rules),custom);
  }
 });
-test('three-tier new subscription setup probes exact available candidates and automatically fills roles',async()=>{
+test('single-model verification does not probe defaults even when they are available',async()=>{
+ const selected='yam-codex/gpt-6.1-sol';
+ const catalog=['gpt-6-luna','gpt-6.1-sol','gpt-6-astra'].map(name=>({key:'yam-codex/'+name,name,billing:'subscription',levels:['high']}));
+ const calls=[];
+ const result=await verifyPiSetup('--yam-billing subscription','/tmp',selected,async(_name,args)=>{calls.push(args.probeModel);return {models:catalog,probe:{ok:true}};});
+ assert.deepEqual(calls,[selected]);assert.deepEqual([result.mapping.small,result.mapping.medium,result.mapping.strong],[selected,selected,selected]);
+});
+test('three-tier subscription setup probes only the explicitly listed candidates and fills roles',async()=>{
  const {verifyPiSetup}=await import('../src/pi-routing.ts');
  const catalog=['gpt-6-luna','gpt-6.1-sol','gpt-6-astra'].map(id=>({key:'yam-codex/'+id,name:id,source:'chatgpt-subscription',billing:'subscription',levels:['medium','high'],context_window:100000}));
- const calls=[];const r=await verifyPiSetup('--yam-billing subscription','/tmp','yam-codex/gpt-6.1-sol',async(_name,args)=>{calls.push(args.probeModel);return {models:catalog,probe:{ok:true}};});
+ const calls=[];const r=await verifyPiSetup('--yam-billing subscription','/tmp','yam-codex/gpt-6.1-sol',async(_name,args)=>{calls.push(args.probeModel);return {models:catalog,probe:{ok:true}};},null,'pi',catalog.map(m=>m.key));
  assert.equal(r.mapping.small,'yam-codex/gpt-6-luna');assert.equal(r.mapping.medium,'yam-codex/gpt-6.1-sol');assert.equal(r.mapping.strong,'yam-codex/gpt-6-astra');assert.equal(r.mapping.classifier,r.mapping.small);
  assert.deepEqual(new Set(calls),new Set(catalog.map(m=>m.key)));assert.equal(calls.length,3);assert.equal(r.warning,null);
 });
@@ -721,13 +758,13 @@ test('three-tier missing, paid or failed defaults fall back only to the verified
  const {verifyPiSetup}=await import('../src/pi-routing.ts');
  const main={key:'yam-codex/gpt-6.1-sol',name:'main',source:'chatgpt-subscription',billing:'subscription',levels:['medium','high'],context_window:100000};
  const catalog=[main,{...main,key:'yam-codex/gpt-6-luna'},{...main,key:'yam-codex/gpt-6-astra',billing:'api',source:'pi-native'}];const calls=[];
- const r=await verifyPiSetup('--yam-billing subscription','/tmp',main.key,async(_name,args)=>{calls.push(args.probeModel);return {models:catalog,probe:{ok:args.probeModel===main.key}};});
+ const r=await verifyPiSetup('--yam-billing subscription','/tmp',main.key,async(_name,args)=>{calls.push(args.probeModel);return {models:catalog,probe:{ok:args.probeModel===main.key}};},null,'pi',catalog.map(m=>m.key));
  assert.equal(r.mapping.small,main.key);assert.equal(r.mapping.medium,main.key);assert.equal(r.mapping.strong,main.key);assert.deepEqual(calls,[main.key,'yam-codex/gpt-6-luna']);assert.ok(r.warning);
 });
 test('three-tier new subscription setup does not guess missing model names or probe paid candidates',async()=>{
  const {verifyPiSetup}=await import('../src/pi-routing.ts');const main={key:'yam-codex/gpt-6.1-sol',name:'main',billing:'subscription',source:'chatgpt-subscription',levels:['medium','high'],context_window:100000};
  const catalog=[main,{...main,key:'yam-codex/gpt-6-luna-preview'},{...main,key:'yam-codex/gpt-6-astra',billing:'api'}];const probes=[];
- const r=await verifyPiSetup('--yam-billing subscription','/tmp',main.key,async(_name,args)=>{probes.push(args.probeModel);return {models:catalog,probe:{ok:true}};});
+ const r=await verifyPiSetup('--yam-billing subscription','/tmp',main.key,async(_name,args)=>{probes.push(args.probeModel);return {models:catalog,probe:{ok:true}};},null,'pi',catalog.map(m=>m.key));
  assert.deepEqual(probes,[main.key]);assert.equal(r.mapping.small,main.key);assert.equal(r.mapping.strong,main.key);assert.ok(r.warning);
 });
 test('three-tier automatic defaults keep configured API and fixed setup within the existing verified selection',async()=>{
@@ -965,7 +1002,7 @@ test('explicit routing off preserves native Pi options and removes previous rout
  const automatic=parsePiDraft(routingPolicyArgs('pi',args,'launch-config',[]));assert.equal(automatic.model,'auto');assert.equal(automatic.effort,'auto');
 });
 
-test('new session strategy selector offers saved Pi and Codex strategies and gates OpenCode',async()=>{
+test('new session strategy selector uses a shared library and explains incompatible choices',async()=>{
  const fs=await import('node:fs'),ts=(await import('typescript')).default;
  const api=await import('../src/routing-policies.ts');
  const ast=ts.createSourceFile('PiRouting.tsx',fs.readFileSync(new URL('../src/PiRouting.tsx',import.meta.url),'utf8'),ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
@@ -985,25 +1022,32 @@ test('new session strategy selector offers saved Pi and Codex strategies and gat
  let changed,manage=0;
  const props={policies,choice:'',launchPolicy:false,invalid:false,onChange:value=>changed=value,onManage:()=>manage++};
  const pi=all(render({...props,adapter:'pi'})),selector=pi.find(node=>node.type==='select');
- assert.equal(selector.props.disabled,false);
- assert.deepEqual(pi.filter(node=>node.type==='option').map(node=>node.props.value),['',policies[0].id]);
- assert.match(JSON.stringify(pi),/Choose a saved strategy to enable automatic routing/);
+ assert.notEqual(selector.props.disabled,true);
+ assert.deepEqual(pi.filter(node=>node.type==='option').map(node=>node.props.value),['',api.ompLocalRoutingChoice,policies[0].id,'codex-local']);
+ assert.deepEqual(pi.filter(node=>node.type==='option'&&node.props.disabled).map(node=>node.props.value),[api.ompLocalRoutingChoice,'codex-local']);
  selector.props.onChange({target:{value:policies[0].id}});
  assert.equal(changed,policies[0].id);
  pi.find(node=>node.type==='button').props.onClick();
  assert.equal(manage,1);
  const codex=all(render({...props,adapter:'codex'})),codexSelector=codex.find(node=>node.type==='select');
- assert.equal(codexSelector.props.disabled,false);
- assert.deepEqual(codex.filter(node=>node.type==='option').map(node=>node.props.value),['','codex-local']);
- assert.match(JSON.stringify(codex),/Choose a saved strategy to enable automatic routing/);
- assert.doesNotMatch(JSON.stringify(codex),/Save a Codex strategy/);
- assert.match(JSON.stringify(render({...props,adapter:'codex',policies:legacy})),/Save a Codex strategy/);
- assert.match(JSON.stringify(render({...props,adapter:'codex',policies:legacy,choice:api.launchRoutingPolicy,launchPolicy:true})),/This strategy starts a YAM-managed Codex terminal/);
+ assert.notEqual(codexSelector.props.disabled,true);
+ assert.deepEqual(codex.filter(node=>node.type==='option').map(node=>node.props.value),['',api.ompLocalRoutingChoice,policies[0].id,'codex-local']);
+ assert.deepEqual(codex.filter(node=>node.type==='option'&&node.props.disabled).map(node=>node.props.value),[api.ompLocalRoutingChoice,policies[0].id]);
  codexSelector.props.onChange({target:{value:'codex-local'}});
  assert.equal(changed,'codex-local');
- const opencode=all(render({...props,adapter:'opencode'}));
- assert.equal(opencode.find(node=>node.type==='select').props.disabled,true);
- assert.deepEqual(opencode.filter(node=>node.type==='option').map(node=>node.props.value),['']);
+ const opencode=all(render({...props,adapter:'opencode',choice:'codex-local',issue:api.launchRoutingIssue('opencode','codex-local',policies,true,false)}));
+ assert.equal(opencode.find(node=>node.type==='select').props.value,'codex-local');
+ assert.notEqual(opencode.find(node=>node.type==='select').props.disabled,true);
+ assert.ok(opencode.some(node=>node.props.role==='alert'));
+ const recover=opencode.find(node=>node.type==='button'&&node.children.includes('Switch to direct'));
+ assert.ok(recover);recover.props.onClick();assert.equal(changed,'');
+ const windows=all(render({...props,adapter:'codex',codexAvailable:false}));
+ assert.equal(windows.find(node=>node.type==='option'&&node.props.value==='codex-local').props.disabled,true);
+ assert.equal(api.launchRoutingIssue('opencode','',policies,true,false),null);
+ assert.ok(api.launchRoutingIssue('pi','codex-local',policies,true,false));
+ assert.ok(api.launchRoutingIssue('codex','codex-local',policies,false,false));
+ assert.equal(api.launchRoutingIssue('codex','codex-local',policies,true,false),null);
+ assert.equal(api.launchRoutingIssue('omp',api.ompLocalRoutingChoice,policies,true,false),null);
 });
 
 test('imported legacy Pi defaults remain selectable alongside named policies',async()=>{
@@ -1095,16 +1139,23 @@ test('launch dialog applies migrated Pi defaults only while routing selection is
  const fs=await import('node:fs'),ts=(await import('typescript')).default;
  const api=await import('../src/routing-policies.ts');
  const ast=ts.createSourceFile('App.tsx',fs.readFileSync(new URL('../src/App.tsx',import.meta.url),'utf8'),ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
- const wanted=new Set(['launchPolicy','routingChoice','piLaunchArgs']),declarations=[];
+ const wanted=new Set(['launchPolicy','routingChoice','selectedSnapshot','piPolicyArgs','piLaunchArgs']),declarations=[];
  function visit(node){if(ts.isVariableDeclaration(node)&&wanted.has(node.name.getText(ast)))declarations.push('const '+node.getText(ast)+';');ts.forEachChild(node,visit);}visit(ast);
- assert.equal(declarations.length,3);
+ assert.equal(declarations.length,5);
  const code=ts.transpileModule(declarations.join('\n'),{compilerOptions:{target:ts.ScriptTarget.ES2020}}).outputText;
  const setup=JSON.stringify({gateway:null,small:'yam-codex/light',strong:'yam-codex/deep',classifier:'yam-codex/classifier',billing:'subscription'}),rows=api.readRoutingPolicies(null,setup);
- const base={...api,formAdapter:'pi',sessionCopy:null,formLaunch:{extra_args:''},routingPolicyLibrary:{rows},routingPolicySelection:null};
- const render=selection=>{const bindings={...base,routingPolicySelection:selection};return new Function(...Object.keys(bindings),code+';return {routingChoice,piLaunchArgs};')(...Object.values(bindings));};
+ const base={...api,restorePiSetup,formAdapter:'pi',sessionCopy:null,formLaunch:{extra_args:''},routingPolicyLibrary:{rows},routingPolicySelection:null,launchPolicySnapshot:null};
+ const render=(selection,extra={})=>{const bindings={...base,routingPolicySelection:selection,...extra};return new Function(...Object.keys(bindings),code+';return {routingChoice,piLaunchArgs};')(...Object.values(bindings));};
  const initial=render(null);assert.equal(initial.routingChoice,'previous-pi');assert.equal(piSubscriptionOnly(initial.piLaunchArgs),true);
  const off=render('');assert.equal(off.routingChoice,'');assert.match(off.piLaunchArgs,/--yam-routing-off/);
  const chosen=render('previous-pi');assert.equal(chosen.routingChoice,'previous-pi');assert.equal(piSubscriptionOnly(chosen.piLaunchArgs),true);
+ const launchPolicySnapshot=api.captureLaunchRoutingSnapshot('pi',chosen.piLaunchArgs);
+ assert.ok(launchPolicySnapshot);
+ const switched=render(api.launchRoutingPolicy,{formAdapter:'claude',launchPolicySnapshot});
+ assert.equal(switched.routingChoice,api.launchRoutingPolicy);assert.equal(switched.piLaunchArgs,undefined);
+ const returned=render(api.launchRoutingPolicy,{launchPolicySnapshot,formLaunch:{extra_args:'--verbose'}});
+ assert.equal(piSubscriptionOnly(returned.piLaunchArgs),true);
+ assert.match(returned.piLaunchArgs,/--verbose/);
 });
 
 test('session routing shows classification provenance and workflow fallback without opening settings',async()=>{

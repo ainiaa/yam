@@ -2,15 +2,19 @@
 
 Your Agent Mission Control.
 
-A desktop workspace for Codex, Claude Code, OpenCode and other local CLI sessions.
+A desktop workspace for Codex, Claude Code, Google Antigravity, OpenCode, DeepSeek Harness and other local CLI sessions.
 
 ## Status
 
 **Current support: macOS only. Windows/Linux support, CI jobs and installation packages are paused.** Published packages currently target Apple Silicon.
 
-YAM is in active development. The [current capability matrix](docs/yam-capability-matrix.md) is the single reference for supported behavior, degraded operation, unimplemented features, platform acceptance and resource budgets. Release baseline: [`0.1.11`](docs/releases/0.1.11.md) (unnotarized macOS Apple Silicon build); historical reports retain their original commits and limits.
+YAM is in active development. The [current capability matrix](docs/yam-capability-matrix.md) is the single reference for supported behavior, degraded operation, unimplemented features, platform acceptance and resource budgets. Release baseline: [`0.1.12`](docs/releases/0.1.12.md) (unnotarized macOS Apple Silicon build); historical reports retain their original commits and limits.
 
 The current source adds shared confirmation before leaving unsaved settings, command-palette queries across saved and archived history, and explicit connection stages. Search can continue through history pages without loading them in the sidebar; opening a result does not restart its task. Data and diagnostics shows bounded view-switch attachment timings, which do not measure keyboard-to-pixel latency. These workspace changes are tracked in the [usability and reliability plan](docs/plans/2026-11-13-usability-reliability.md); they are not a release or installed-package acceptance claim.
+
+Completion notifications retain the turn result even when its diff is unavailable. In an eligible managed worktree, the frozen diff includes bounded working-tree text for new files. Use the current Git Changes view to inspect the index. The sidebar opens pending approvals, recorded output and recovery. Review drafts and resolved comments are saved by worktree and native session. If a draft was written before its session connected, select **Bind current native session** to adopt it. [Integration repairs and verification](docs/plans/2026-12-01-integration-repairs.md).
+
+The November update preserves loaded history pages during updates, lets the inbox filter by verified local Git worktrees, and lets you copy review feedback while its original CLI is unavailable. Quick routing setup verifies one model. The separate tier-initialization action shows its candidate models before probing them. macOS updates validate the staged app before atomically exchanging it with the installed app. See the [optimization plan and verification record](docs/plans/2026-11-20-full-project-optimization.md).
 
 Session switching lives in the project sidebar. A single terminal has no session tab strip; split panes show only their active session title. Existing saved layouts remain readable, and switching a view keeps background tasks running. File editor tabs remain available for working with multiple files.
 
@@ -18,7 +22,17 @@ The app groups sessions by project, supports single-task and interactive modes, 
 
 History uses atomic local JSON with a recoverable backup; logs and saved final scenes are separate files. Older records without a scene offer log replay. The frontend retains at most 16 terminal views, history metadata is limited to 32 MiB, each log to 8 MiB, and parser scrollback to 2000 lines. These are separate budgets, not a promise of unlimited sessions. Log search/export operate on retained output; export refuses to overwrite an existing file.
 
-Codex and Claude support validated native conversation resume through **Continue conversation**. Interactive round integration requires compatible CLI capabilities and session hooks; unsupported versions, conflicting settings or custom arguments may retain the ordinary terminal with a warning. Measured samples: Codex 0.159.3, Claude 2.1.286 and OpenCode 1.18.34. OpenCode binds one verified native root per YAM process; `/new` requires a new YAM session for integration. OpenCode native resume is not implemented.
+Codex and Claude support validated native conversation resume through **Continue conversation**. Interactive terminal integration requires compatible CLI capabilities and session hooks. Unsupported versions, conflicting settings or custom arguments may retain the ordinary terminal with a warning. Measured terminal samples include Codex 0.159.3, Claude 2.1.286 and OpenCode 1.18.34. OpenCode's terminal hook binds one verified native root per YAM process, so `/new` requires a new YAM session for hook integration.
+
+For **Google Antigravity**, YAM uses the official standalone `agy` CLI. If you already have the Antigravity desktop app, check `agy --version` in your terminal. If the command is missing, **Install Google Antigravity CLI (agy)** in YAM installs the CLI. Sign in through the official CLI with `agy acp --login` when needed. In **New session**, select **Google Antigravity** and **Conversation**. YAM starts `agy acp` locally and shows the agent’s messages and permission requests. Terminal mode opens `agy`; single-task mode passes one prompt to `agy --output-format stream-json -p` and reads the final result from the official CLI. The official runtime owns authentication, tools, and model execution. Existing Gemini CLI sessions keep their original adapter. [Google ACP setup](https://antigravity.google/docs/cli/acp/) · [Google Antigravity terms, section 6](https://antigravity.google/terms)
+
+In **New session → Choose terminal by model**, each choice identifies a model, a connection and a compatible CLI. Choose Google Antigravity for your Google login, or save a Gemini API connection with the gateway URL, its API key environment variable and an AGY-supported model ID to use that gateway in AGY. The gateway must implement the Gemini streaming API and accept the model IDs used by AGY. In ACP conversations, AGY can also request an auxiliary model from that gateway. ChatGPT subscription models open in Codex. Saved Responses gateways, including Magpie when configured for Responses, open with their configured terminal. Pi API models retain their provider-qualified IDs. Identical model names on different connections remain separate choices.
+
+Pi can delegate a complete task to a selected AGY or Codex connection. Missing credentials, an unsupported model or a failed request stops that operation. A subscription-only policy also requires verifiable billing. Recovery keeps the original model and connection. An AGY conversation with a recorded native ID can continue if the installed CLI supports ACP recovery. **Run again** starts a fresh run on the saved connection.
+
+For a completed legacy Pi task that used Gemini CLI, continuing requires the recorded executable, model and native session ID. The old receipt has no credential or endpoint record. Pi asks for confirmation in the terminal before using the current Gemini API configuration.
+
+In **New session**, select **OpenCode** or **DeepSeek Harness (dsh)** and enable **Use YAM conversation view** to use the shared composer. OpenCode requires v2. YAM checks `opencode` candidates on PATH first, then `opencode2`, and selects the first verified v2 executable. Both CLIs supply their model and reasoning options over ACP. DeepSeek Harness provides single-use tool approvals and supports starting a new conversation in this view.
 
 The inbox tracks each round independently. OS notification acceptance, user visibility and reading an inbox entry are separate facts. Unsupported Linux notification services return an error and retain retry state; supported activation requires GNOME or a host-app notification portal (xdg-desktop-portal 1.20+). Windows/Linux real notification clicks and wakeup, current architecture's native keyboard/mouse/resize/rapid switching/Cmd+Q workflow, and formal signed distribution remain unvalidated. See the matrix for macOS notification samples and signing limits.
 

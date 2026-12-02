@@ -82,6 +82,20 @@ test('B05a secondary storage refuses shared writes while own layout remains loca
 test('B05a preference publication serializes rapid captured zoom commits',async()=>{
  const {publishWindowPreference}=await import('../src/window-context.ts');let complete;const calls=[];const call=async(name,args)=>{calls.push(args);if(calls.length===1)await new Promise(resolve=>complete=resolve);};const context={slot:'main',epoch:1};const first=publishWindowPreference(call,context,'yam.terminalSettings','first','larger');const second=publishWindowPreference(call,context,'yam.terminalSettings','second','larger');await Promise.resolve();assert.equal(calls.length,1);complete();await Promise.all([first,second]);assert.deepEqual(calls.map(x=>[x.value,x.appearanceAction]),[['first','larger'],['second','larger']]);
 });
+test('window preferences keep local-only keys out of the peer IPC',async()=>{
+ const {publishWindowPreference}=await import('../src/window-context.ts');
+ const calls=[],snapshot={slot:'main',epoch:1};
+ const invoke=async(name,args)=>calls.push([name,args.key]);
+ for(const key of ['yam.lastSessionCli','yam.notificationsPaused','yam.window.main.sidebar','yam.projects','yam.terminalProfiles.v3','yam.launchTemplates.v1','yam.sessionLaunch.s-1-1']){
+  await publishWindowPreference(invoke,snapshot,key,'{}');
+ }
+ assert.deepEqual(calls,[
+  ['commit_window_preferences','yam.projects'],
+  ['commit_window_preferences','yam.terminalProfiles.v3'],
+  ['commit_window_preferences','yam.launchTemplates.v1'],
+  ['commit_window_preferences','yam.sessionLaunch.s-1-1'],
+ ]);
+});
 
 test('B05a actual secondary font zoom routes main without shared storage mutation',async()=>{
  const {zoomTerminalSettings}=await import('../src/terminal-settings.ts');const calls=[],commits=[];const view={ready:true,disposed:false,appearance:{fontSize:16,fontFamily:'monospace',theme:'dark'}};const bindings={isMainWindow:false,invoke:async(name,args)=>calls.push([name,args]),sessionId:{current:'s-1-1'},terminalViews:{current:{get:()=>view,all:[view]}},terminalSettingsRef:{current:{...view.appearance}},zoomTerminalSettings,commitTerminalAppearance:(...args)=>commits.push(args),setTerminalSettingsError:()=>{}};await actual('zoomTerminal',bindings)('larger');await Promise.resolve();assert.equal(commits.length,0);assert.deepEqual(calls,[['request_main_terminal_zoom',{action:'larger'}]]);

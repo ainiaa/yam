@@ -10,7 +10,7 @@ import {installDesktopBridge} from './desktop.mjs';
 import {readRoutingPolicy,magpieModels,installRouting} from './routing.mjs';
 
 export default async function install(pi) {
-  if(process.env.YAM_OMP_DESKTOP==='1')installDesktopBridge(pi);
+  const onSelection=process.env.YAM_OMP_DESKTOP==='1'?installDesktopBridge(pi,{approval:lookup('tools.approvalMode')}):undefined;
   const packageDir=process.env.YAM_PI_PACKAGE_DIR;
   const source=process.env.YAM_OMP_AUTH_SOURCE??'yam';
   if(!['yam','pi'].includes(source)||!process.env.YAM_NODE_BINARY||source==='pi'&&!packageDir)throw Error('Use the OMP launcher to configure its authentication source and system proxy.');
@@ -40,6 +40,6 @@ export default async function install(pi) {
       gateway=magpieModels({data:data.data.filter(m=>gatewayIds.has(m?.id))},policy.gateway,buildModel);
     }
     const stream=(model,context,options)=>model.provider===PROVIDER?provider.stream(model,context,options):streamSimple(model,context,{...options,apiKey:'yam-local-gateway'});
-    installRouting(pi,policy,{models:[...subscription,...gateway],createStream:createAssistantMessageEventStream,run:(...args)=>stream(...args).result(),delegate:stream});
+    installRouting(pi,policy,{models:[...subscription,...gateway],createStream:createAssistantMessageEventStream,run:(...args)=>stream(...args).result(),delegate:stream,onSelection});
   }
 }

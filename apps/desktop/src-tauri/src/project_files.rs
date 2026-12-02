@@ -5,7 +5,7 @@ use std::{
     sync::atomic::AtomicBool,
 };
 use tauri::Manager;
-const LIMIT: usize = 1024 * 1024;
+pub(super) const LIMIT: usize = 1024 * 1024;
 
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct Entry {
@@ -18,7 +18,7 @@ pub(crate) struct Document {
     revision: String,
 }
 
-fn relative(value: &str, empty: bool) -> Result<&Path, String> {
+pub(super) fn relative(value: &str, empty: bool) -> Result<&Path, String> {
     let path = Path::new(value);
     if value.len() > 4096
         || value.is_empty() && !empty
@@ -303,39 +303,73 @@ pub(crate) fn session_directory(
     Ok(PathBuf::from(session.summary.cwd))
 }
 pub(crate) fn session_root(app: &tauri::AppHandle, session_id: String) -> Result<PathBuf, String> {
-    std::fs::canonicalize(session_directory(app, session_id)?)
-        .map_err(|_| "file_session_unavailable".into())
+    checked_file_root(&session_directory(app, session_id)?, None)
+}
+
+fn checked_file_root(directory: &Path, expected_root: Option<&Path>) -> Result<PathBuf, String> {
+    let root = std::fs::canonicalize(directory).map_err(|_| "file_session_unavailable")?;
+    if expected_root.is_some_and(|expected| expected != root) {
+        return Err("file_outside_root".into());
+    }
+    Ok(root)
 }
 #[tauri::command(rename_all = "snake_case")]
 pub(crate) async fn list_project_files(
     app: tauri::AppHandle,
     session_id: String,
+    expected_root: Option<PathBuf>,
     path: String,
 ) -> Result<Vec<Entry>, String> {
-    tauri::async_runtime::spawn_blocking(move || list(&session_root(&app, session_id)?, &path))
-        .await
-        .map_err(|_| "file_unavailable")?
+    tauri::async_runtime::spawn_blocking(move || {
+        list(
+            &checked_file_root(
+                &session_directory(&app, session_id)?,
+                expected_root.as_deref(),
+            )?,
+            &path,
+        )
+    })
+    .await
+    .map_err(|_| "file_unavailable")?
 }
 #[tauri::command(rename_all = "snake_case")]
 pub(crate) async fn read_project_text(
     app: tauri::AppHandle,
     session_id: String,
+    expected_root: Option<PathBuf>,
     path: String,
 ) -> Result<Document, String> {
-    tauri::async_runtime::spawn_blocking(move || read(&session_root(&app, session_id)?, &path))
-        .await
-        .map_err(|_| "file_unavailable")?
+    tauri::async_runtime::spawn_blocking(move || {
+        read(
+            &checked_file_root(
+                &session_directory(&app, session_id)?,
+                expected_root.as_deref(),
+            )?,
+            &path,
+        )
+    })
+    .await
+    .map_err(|_| "file_unavailable")?
 }
 #[tauri::command(rename_all = "snake_case")]
 pub(crate) async fn save_project_text(
     app: tauri::AppHandle,
     session_id: String,
+    expected_root: Option<PathBuf>,
     path: String,
     revision: String,
     text: String,
 ) -> Result<Document, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        save(&session_root(&app, session_id)?, &path, &revision, &text)
+        save(
+            &checked_file_root(
+                &session_directory(&app, session_id)?,
+                expected_root.as_deref(),
+            )?,
+            &path,
+            &revision,
+            &text,
+        )
     })
     .await
     .map_err(|_| "file_unavailable")?
@@ -367,6 +401,25 @@ mod tests {
             Self(fs::canonicalize(path).unwrap())
         }
     }
+    #[test]
+    fn round_file_root_rejects_a_retargeted_session_alias() {
+        let workspace = Fixture::new();
+        let first = workspace.0.join("first");
+        let other = workspace.0.join("other");
+        let alias = workspace.0.join("alias");
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&other).unwrap();
+        symlink(&first, &alias).unwrap();
+        assert_eq!(checked_file_root(&alias, Some(&first)).unwrap(), first);
+        fs::remove_file(&alias).unwrap();
+        symlink(&other, &alias).unwrap();
+        assert_eq!(
+            checked_file_root(&alias, Some(&first)),
+            Err("file_outside_root".into())
+        );
+        assert_eq!(checked_file_root(&alias, None).unwrap(), other);
+    }
+
     impl Drop for Fixture {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);

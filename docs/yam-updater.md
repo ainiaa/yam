@@ -1,22 +1,18 @@
-# GUI updater source boundary
+# GUI updater
 
 Author: Jeff.Liu
 
 YAM exposes **Updates** in the normal window. It shows the running version,
 configuration status, a persisted automatic-check preference, and finite
-check/download/cancel states. The existing locked Rust SDK is
-`tauri-plugin-updater` **2.13.1**; there is no JavaScript updater dependency.
-The earlier [SDK-only evidence](evidence/yam-updater-sdk-t20/README.md) remains
-historical. This source slice adds conditional GUI registration and commands.
+check/download/cancel/install states. The locked Rust SDK is
+`tauri-plugin-updater` **2.13.1**.
 
-The current configuration has no updater block. This is a normal unconfigured
-state: no plugin registration, updater extension lookup or network check occurs.
-Activation requires an exact supplied configuration with `pubkey`, one to four
+The current source configures the signed release feed in `tauri.conf.json`.
+Activation validates `pubkey`, one to four
 HTTPS `endpoints`, `requireSignedVersion=true`, and `allowDowngrades=false`.
 Unknown keys, insecure URLs, credentials/fragments, oversized values, and
-unsupported platform/package contexts refuse activation. A structurally supplied
-key is not cryptographic validation. Deployment configuration is still deferred;
-no example endpoint/key is installed in application configuration.
+unsupported platform/package contexts refuse activation. With configuration
+absent, the GUI exposes the unconfigured state and makes no SDK requests.
 
 Automatic checks default enabled, but the exact versioned localStorage record
 stores only one boolean. It is read before the once-only configured GUI startup
@@ -33,28 +29,28 @@ HTTPS-only SDK client. Check and download acceptance deadlines are15s/120s;
 downloads explicitly set the SDK Update timeout. At expiry or cancellation,
 publication is fenced and the exact worker is aborted and joined. Cancelling
 remains visible until join; synchronous signature work can delay that join.
-These are acceptance/cancellation deadlines, not guaranteed physical deadlines.
 GUI exit performs this cleanup before the detached background-client return.
 
-Declared or observed artifact bytes above256MiB refuse verification, including
-unknown/dishonest totals. This is an observed accepted-byte limit, not a hard
-heap/network allocation cap. Transfer completion alone never means verified;
-only SDK download success after signature and signed-version validation reaches
-that state. Injected successful test adapters validate boundary mapping only.
-**Install always refuses**, including forged direct commands and a verified
-artifact. No installer, restart or installation-driven exit is called.
+Verification rejects declared or observed artifact sizes above 256 MiB. That
+limit applies to accepted bytes. The SDK must verify both the artifact signature
+and signed version before the app offers installation.
 
-The deployment feed, verification key/key custody, release formats, signing,
-publication, native SDK network/signature tests, and installation compatibility,
-backup and owner/parser coordination remain pending. No real GUI/owner/Agent,
-update request/download/install, permission flow, signing key or publication was
-performed in this source task. Independent source reviews and executable host
-checks are distinct from official provider/native acceptance.
+**Install** is an explicit action. The background owner admits it only when idle
+and holds the existing exclusive update lock. On macOS, YAM prepares the `YAM.app`
+bundle in a private sibling directory on the same volume. It checks the staged
+bundle with `codesign` and verifies its identifier and requested version. The
+filesystem exchanges both directory names atomically. If staging or validation
+fails, the original bundle stays in place. If the exchange is unsupported,
+YAM offers a manual update. A process interrupted during installation can leave
+a staging directory next to the app.
 
 Settings reopened while an older status RPC is pending retain at most one
 500ms retry timer until a fresh status can be read;
 RPCs stay single-flight, old replies remain fenced, and idle completion stops
 polling. Closing/unmounting cancels UI retries without installing anything.
 
-See [current source evidence](evidence/yam-updater-t20/README.md) for exact red,
-green, frozen hashes, checks and remaining acceptance.
+The current [optimization record](plans/2026-11-20-full-project-optimization.md)
+records temporary-directory interruption checks and the remaining packaged
+update acceptance. The earlier [SDK-only](evidence/yam-updater-sdk-t20/README.md)
+and [unconfigured T20](evidence/yam-updater-t20/README.md) reports describe their
+original source snapshots.

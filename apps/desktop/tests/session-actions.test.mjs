@@ -1,7 +1,7 @@
 // Author: Jeff.Liu. Session actions never execute or copy native conversation identity.
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {duplicateSessionDraft,readSessionLaunchSettings,saveSessionLaunchSettings} from '../src/session-actions.ts';
+import {duplicateSessionDraft,readSessionLaunchSettings,saveSessionLaunchSettings,savedConversationForSession} from '../src/session-actions.ts';
 import {buildNativeModelArgs} from '../src/pi-routing.ts';
 import {codexRoutingConfig} from '../src/routing-policies.ts';
 test('copying a routed Codex session retains policy but removes conversation state',()=>{
@@ -51,8 +51,29 @@ test('manual name is saved before use, reset overrides legacy automatic names, b
 
 import fs from 'node:fs';
 import ts from 'typescript';
+import {launchOpening,nativeConversationArgs,supportsProcessConversation} from '../src/managed-conversation.ts';
 const appTree=ts.createSourceFile('App.tsx',fs.readFileSync(new URL('../src/App.tsx',import.meta.url),'utf8'),ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
-function actual(name,bindings){bindings={buildNativeModelArgs,codexRoutingConfig,launchWorkspace:null,ordinaryLaunchSnapshot:{current:undefined},...bindings};let found;function visit(n){if(ts.isFunctionDeclaration(n)&&n.name?.text===name)found=n;ts.forEachChild(n,visit);}visit(appTree);assert.ok(found,`missing ${name}`);return new Function(...Object.keys(bindings),ts.transpile(found.getText(appTree),{target:ts.ScriptTarget.ES2022})+`;return ${name}`)(...Object.values(bindings));}
+test('copying a managed conversation retains its opening mode but clears other native arguments',()=>{
+ const saved={terminal:'yam',view:'conversation'};
+ const copy=duplicateSessionDraft({...source,launch:{mode:'interactive',adapter:'opencode',extra_args:'--yam-chat --model x'}},saved);
+ assert.equal(copy.settings.view,'conversation');
+ assert.equal(copy.draft.extra_args,'--yam-chat');
+ assert.throws(()=>duplicateSessionDraft(source,{terminal:'iterm2',view:'conversation'}));
+});
+function actual(name,bindings){bindings={buildNativeModelArgs,codexRoutingConfig,routingIssue:null,openingIssue:null,launchOpening,nativeConversationArgs,supportsProcessConversation,sessionId:{current:null},launchWorkspace:null,ordinaryLaunchSnapshot:{current:undefined},...bindings};let found;function visit(n){if(ts.isFunctionDeclaration(n)&&n.name?.text===name)found=n;ts.forEachChild(n,visit);}visit(appTree);assert.ok(found,`missing ${name}`);return new Function(...Object.keys(bindings),ts.transpile(found.getText(appTree),{target:ts.ScriptTarget.ES2022})+`;return ${name}`)(...Object.values(bindings));}
+test('the mode selected on a live Pi session survives startup with its stopped record',()=>{
+ const entries=new Map(),storage={getItem:key=>entries.get(key)??null,setItem:(key,value)=>entries.set(key,value)};
+ const pi={session_id:'s-pi-session',launch:{adapter:'pi',mode:'interactive',extra_args:''}};
+ const switchMode=actual('selectSessionView',{sessionId:{current:pi.session_id},localStorage:storage,readSessionLaunchSettings,saveSessionLaunchSettings,showConversation(){}});
+ assert.equal(savedConversationForSession(storage,pi,'running'),true);
+ assert.equal(savedConversationForSession(storage,pi,'stopped'),false);
+ switchMode(true);
+ assert.equal(savedConversationForSession(storage,pi,'stopped'),true);
+ switchMode(false);
+ assert.equal(savedConversationForSession(storage,pi,'stopped'),false);
+ saveSessionLaunchSettings(storage,pi.session_id,{terminal:'iterm2'});
+ assert.equal(savedConversationForSession(storage,pi,'stopped'),false);
+});
 test('duplicate action captures the clicked session, prepares the unified dialog, and never starts a process',async()=>{
  const calls=[],state={},storage={getItem:()=>null};const bindings={terminalViews:{current:{get:()=>null}},setCopyName(){},titlesRef:{current:{}},t:s=>s,sessionCopyIntent:{current:0},starting:false,creatingSession:{current:false},terminalMounted:{current:true},invoke:async(name,args)=>{calls.push([name,args]);return {summary:source};},duplicateSessionDraft,readSessionLaunchSettings,localStorage:storage,newSession:cwd=>calls.push(['dialog',cwd]),setLaunchDraft:v=>state.draft=v,setCwd:v=>state.cwd=v,setSessionCopy:v=>state.copy=v,setSessionTerminal:v=>state.terminal=v,setError:v=>state.error=v,launchDialog:{current:{querySelector:()=>null}}};
  await actual('duplicateSession',bindings)(source.session_id);assert.deepEqual(calls,[['get_session',{sessionId:source.session_id}],['dialog',source.cwd]]);assert.equal(state.draft.prompt,null);assert.equal(state.copy.settings.terminal,'yam');

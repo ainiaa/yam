@@ -38,3 +38,18 @@ test('macOS Cmd+W routes through the app instead of the predefined window-close 
  assert.match(native,/webview\.window\(\)\.label\(\) != webview\.label\(\)/);
  const lib=readFileSync(new URL('../src-tauri/src/lib.rs',import.meta.url),'utf8');assert.match(lib,/native_menu::native_close_window/);
 });
+
+test('About menu opens one panel and respects an already open modal',async()=>{
+ const ts=(await import('typescript')).default,{dispatchNativeMenu}=await import('../src/native-menu.ts');
+ const native=readFileSync(new URL('../src-tauri/src/native_menu.rs',import.meta.url),'utf8');
+ assert.match(native,/"yam-menu-about"/);
+ const source=ts.createSourceFile('App.tsx',readFileSync(new URL('../src/App.tsx',import.meta.url),'utf8'),ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
+ let handler;
+ function visit(node){if(ts.isBinaryExpression(node)&&node.left.getText(source)==='nativeMenuHandler.current')handler=node.right;ts.forEachChild(node,visit);}
+ visit(source);assert.ok(handler);
+ let blocked=false,opened=0;
+ const env={document:{querySelector:()=>blocked?{}:null},dispatchNativeMenu,aboutDialog:{current:{showModal(){opened++;}}}};
+ const run=new Function(...Object.keys(env),ts.transpileModule('return ('+handler.getText(source)+');',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText)(...Object.values(env));
+ run('about');blocked=true;run('about');
+ assert.equal(opened,1);
+});

@@ -22,9 +22,10 @@ test('actual Pi controls disappear in Shell and return when a new Pi run starts'
  assert.equal(Boolean(visible({launch:{adapter:'pi',extra_args:'--yam-routing-off'}},{phase:'idle'})),true);
  assert.equal(Boolean(visible({launch:{adapter:'codex'}},{phase:'idle'})),false);
 });
-test('workspace CLI badge shows Shell after Pi exits',()=>{
- const badge=find(n=>ts.isJsxElement(n)&&n.openingElement.attributes.getText(source).includes('className="session-agent"'));assert.ok(badge);
- const expression=badge.children.find(ts.isJsxExpression)?.expression;assert.ok(expression);
+test('workspace CLI badge shows Shell after Pi exits and identifies remote sessions',()=>{
+ const badge=find(n=>ts.isJsxSelfClosingElement(n)&&n.tagName.getText(source)==='SessionCliIcon'&&n.attributes.getText(source).includes('session.ssh'));assert.ok(badge);
+ const expression=badge.attributes.properties.find(a=>ts.isJsxAttribute(a)&&a.name.getText(source)==='adapter').initializer.expression;
  const render=condition(expression);const session={launch:{adapter:'pi'}};
- assert.equal(render(session,{phase:'shell'}),'Shell');assert.equal(render(session,{phase:'idle'}),'pi');
+ assert.equal(render(session,{phase:'shell'}),'shell');assert.equal(render(session,{phase:'idle'}),'pi');
+ assert.equal(render({...session,ssh:{}},{phase:'idle'}),'ssh');
 });

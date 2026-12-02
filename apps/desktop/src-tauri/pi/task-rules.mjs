@@ -3,6 +3,12 @@ import {decide} from './policy.mjs';
 import {failureOf,nativeError} from './failure.mjs';
 const tasks=['transform','answer','repository','coding','review','other'];
 const levels=['medium','high','xhigh','max'];
+export function isPlainGreeting(message){
+ if(message?.role!=='user')return false;
+ const content=message.content;
+ const text=typeof content==='string'?content:Array.isArray(content)&&content.length===1&&content[0]?.type==='text'?content[0].text:null;
+ return typeof text==='string'&&/^(?:hi|hello|hey|你好|您好|嗨|哈喽)[.!?。！？]*$/iu.test(text.trim());
+}
 export const defaultRules=Object.freeze({v:1,rules:[
  {task:'transform',description:'Independent translation, verbatim repetition or formatting of supplied material.',examples:['翻译提供的段落','Format the supplied JSON'],model:'small',effort:'medium'},
  {task:'answer',description:'Independent short explanation or answer using sufficient supplied context.',examples:['解释 HTTP 404','Define binary search briefly'],model:'small',effort:'medium'},

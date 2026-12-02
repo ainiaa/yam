@@ -15,7 +15,9 @@ export function validatePlan(value,catalog,previous=[]){
  for(const t of value.tasks){
   if(!exact(t,['id','executor','goal','requires','dependsOn','resume'])||!id(t.id)||tasks.has(t.id)||!text(t.goal,8000)||!Array.isArray(t.requires)||!t.requires.length||t.requires.some(c=>!capabilities.includes(c))||new Set(t.requires).size!==t.requires.length||!Array.isArray(t.dependsOn)||t.dependsOn.some(d=>!id(d))||new Set(t.dependsOn).size!==t.dependsOn.length||t.resume!==null&&!id(t.resume))throw Error('Invalid agent task fields');
   const agent=agents.get(t.executor);
-  if(!agent||!['subscription','api','gateway'].includes(agent.auth))throw Error(`Executor is unavailable or not authenticated: ${t.executor}`);
+  const agyAccount=agent?.kind==='agy'&&agent.auth==='native-login';
+  if(!agent||!agyAccount&&!['subscription','api','gateway'].includes(agent.auth))throw Error(`Executor is unavailable or not authenticated: ${t.executor}`);
+  if(value.billing==='subscription'&&agyAccount)throw Error('Antigravity CLI account billing is unverified for a subscription-only policy');
   if(value.billing==='subscription'&&agent.auth!=='subscription')throw Error(`Executor violates subscription billing: ${t.executor}`);
   if(t.requires.some(c=>!agent.capabilities.includes(c)))throw Error(`Executor lacks required capability: ${t.executor}`);
   if(t.resume!==null){

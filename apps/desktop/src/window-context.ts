@@ -50,7 +50,7 @@ export function terminalMoveReply(value:unknown):TerminalMoveReply{
  if(!r.appearance||typeof r.appearance!=="object"||!own(r.appearance,["fontFamily","fontSize","theme"])||!isTerminalSettings(r.appearance))return bad();
  return {...v,receipt:{...r,appearance:{...r.appearance}}} as TerminalMoveReply;
 }
-const guarded=new Set(["read_terminal_frame","read_session_snapshot","write_session","resize_session","set_terminal_viewport","take_terminal_control","set_notification_locale","set_agent_notification_context","claim_terminal_view","release_terminal_view","open_terminal_window","open_main_settings","terminal_input_focused","request_main_terminal_zoom","preview_terminal_file","reveal_terminal_file","prepare_terminal_move","query_terminal_move","reconcile_terminal_move","accept_terminal_move","complete_terminal_move","recover_terminal_move"]);
+const guarded=new Set(["read_terminal_frame","read_session_snapshot","write_session","managed_conversation_control","resize_session","set_terminal_viewport","take_terminal_control","set_notification_locale","set_agent_notification_context","claim_terminal_view","release_terminal_view","open_terminal_window","open_main_settings","terminal_input_focused","request_main_terminal_zoom","preview_terminal_file","reveal_terminal_file","prepare_terminal_move","query_terminal_move","reconcile_terminal_move","accept_terminal_move","complete_terminal_move","recover_terminal_move"]);
 export async function desktopInvoke<T>(call:Call,snapshot:Pick<WindowContext,"slot"|"epoch">,name:string,args:Record<string,unknown>={}):Promise<T>{
  const epoch=snapshot.epoch;
  if(name==="claim_terminal_view"){const generation=await call<number|null>(name,{...args,desktopEpoch:epoch});if(generation!==null&&(!Number.isSafeInteger(generation)||generation<1))throw Error("Terminal view claim is invalid.");if(generation!==null)claims.set(String(args.sessionId),generation);return generation as T;}
@@ -80,8 +80,16 @@ export function createWindowStorage(storage:WindowStorage,snapshot:Pick<WindowCo
  return {getItem:key=>storage.getItem(key),setItem(key,value){writable(key);storage.setItem(key,value);if(!key.startsWith(own)&&key!=="yam.terminalSettings")publish(key,value);},removeItem(key){writable(key);storage.removeItem(key);if(!key.startsWith(own))publish(key,null);}};
 }
 let preferenceFlight=Promise.resolve();
+const liveWindowPreferences=new Set([
+ "yam.appAppearance.v1","yam.appShortcuts.v1","yam.terminalSettings","yam.terminalRetention.v1",
+ "yam.terminalLineHeight.v1","yam.terminalCursor.v1","yam.shellLaunch.v1",
+ "yam.zsh-directory-reporting.v1","yam.zsh-command-reporting.v1","yam.terminal-paste.v1",
+ "yam.projects","yam.sessionTitles","yam.pinnedSessions",
+]);
 export function publishWindowPreference(call:Call,snapshot:Pick<WindowContext,"slot"|"epoch">,key:string,value:string|null,appearanceAction:string|null=null):Promise<void>{
- if(snapshot.slot!=="main"&&!isSessionPreferenceKey(key))return Promise.reject(Error("Shared preferences must be changed in the main window."));
+ const sessionPreference=isSessionPreferenceKey(key);
+ if(snapshot.slot!=="main"&&!sessionPreference)return Promise.reject(Error("Shared preferences must be changed in the main window."));
+ if(!sessionPreference&&!liveWindowPreferences.has(key)&&!key.startsWith("yam.terminalProfiles.")&&!key.startsWith("yam.launchTemplates."))return Promise.resolve();
  const args={desktopEpoch:snapshot.epoch,key,value,appearanceAction};
  const next=preferenceFlight.then(()=>call<void>("commit_window_preferences",args));preferenceFlight=next.catch(()=>{});return next;
 }

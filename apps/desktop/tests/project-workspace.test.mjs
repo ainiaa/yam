@@ -26,7 +26,7 @@ test('closing workspace restores the same terminal only while focus and selectio
  let declaration;function visit(n){if(ts.isFunctionDeclaration(n)&&n.name?.text==='closeProjectTools')declaration=n;ts.forEachChild(n,visit);}visit(ast);assert.ok(declaration);
  for(const scenario of ['same','other-input','other-session','modal','reopened']){
   const origin={},document={activeElement:origin,body:{},querySelector:()=>scenario==='modal'?{}:null},sessionId={current:'s-one'},frames=[],calls=[];
-  const projectToolsOpenRef={current:false};const env={projectToolsOpenRef,sessionId,document,setProjectToolsOpen:v=>calls.push(['open',v]),requestAnimationFrame:fn=>frames.push(fn),requestTerminalLayoutFit:()=>calls.push(['fit']),showConversation:v=>calls.push(['conversation',v]),focusTerminalPane:(...args)=>calls.push(['focus',...args]),terminalLayoutRef:{current:{focused:0}}};
+  const projectToolsOpenRef={current:false};const env={projectToolsIntent:{current:0},projectToolsOpenRef,sessionId,document,setProjectToolsOpen:v=>calls.push(['open',v]),requestAnimationFrame:fn=>frames.push(fn),requestTerminalLayoutFit:()=>calls.push(['fit']),showConversation:v=>calls.push(['conversation',v]),focusTerminalPane:(...args)=>calls.push(['focus',...args]),terminalLayoutRef:{current:{focused:0}}};
   const run=new Function(...Object.keys(env),ts.transpileModule(declaration.getText(ast),{compilerOptions:{target:ts.ScriptTarget.ESNext}}).outputText+';return closeProjectTools;')(...Object.values(env));run();
   if(scenario==='reopened')projectToolsOpenRef.current=true;if(scenario==='other-input')document.activeElement={};if(scenario==='other-session')sessionId.current='s-other';frames[0]();assert.equal(calls.some(v=>v[0]==='focus'),scenario==='same');
  }

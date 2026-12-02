@@ -1,15 +1,24 @@
 import {createPortal} from "react-dom";
+import {ArrowUpRight} from "lucide-react";
 import {t} from "./i18n";
 // Author: Jeff.Liu. Stable pane hosts and node-local accessible split controls.
 import {useEffect,useRef,useState} from "react";
 import type {CSSProperties} from "react";
 import type {TerminalLayoutMode,TerminalLayoutState,TerminalLayoutNode,TerminalSplit,TerminalPaneDirection,TerminalPaneEdge} from "./terminal-layout";
 import {terminalLayoutRoot,terminalLeaves,terminalTabs,terminalNodeMinimum,terminalResizeBounds} from "./terminal-layout";
+import {SessionCliIcon} from "./SessionCliIcon";
+import {elapsedConversationTime} from "./conversation-progress";
 
-type Props={toolbarHost?:HTMLElement|null;tabAttention?:(id:string)=>boolean;onRenameTab?:(id:string,title:string)=>Promise<void>;onDuplicateTab?:(id:string)=>void;canReopen?:boolean;onReopen?:()=>void;ownerVersion?:number;onTabDragStart?:(id:string,paneId:string)=>object|null;onTabDragCancel?:(token:object)=>void;onTabDrop?:(token:object,paneId:string,before:string|null,edge?:TerminalPaneEdge)=>void;onReorderTab?:(id:string,direction:"left"|"right")=>void;zoomedPaneId?:string|null;zoomRevision?:number;onDirection?:(direction:TerminalPaneDirection)=>void;onZoom?:()=>void;layout:TerminalLayoutState;labels:(string|null)[];splitPercent:number;swapDisabled:boolean|((target:number)=>boolean);tabLabel?:(id:string)=>string;onTab?:(pane:number,id:string)=>void;onHideTab?:(pane:number,id:string)=>void;onMoveTab?:(id:string,target:number)=>void;onMode:(mode:TerminalLayoutMode)=>void;onFocus:(pane:number,focusInput?:boolean)=>void;onClose:(pane:number)=>void;onHost:(pane:string,host:HTMLDivElement|null)=>void;onSplit?:(axis:"horizontal"|"vertical")=>void;onSplitChange:(percent:number)=>void;onSplitPreview:(percent:number)=>void;onSwap:(target?:number)=>void;onCancelFit:()=>void;onNodeSplitChange?:(nodeId:string,percent:number)=>void};
+type Monitor={total:number;compact:boolean;zoom:(pane:number)=>void;open:(id:string)=>void;session:(id:string)=>{adapter?:string|null;status:string;viewReady:boolean;startedAt?:number};preview:(id:string,pane:number,visible:boolean)=>React.ReactNode};
+function TaskMonitorElapsed({startedAt}:{startedAt:number}){
+ const [now,setNow]=useState(Date.now);
+ useEffect(()=>{const timer=setInterval(()=>setNow(Date.now()),1000);return()=>clearInterval(timer);},[]);
+ return <span className="task-monitor-elapsed" title={t("Elapsed time")}>{elapsedConversationTime(startedAt,now)}</span>;
+}
+type Props={monitor?:Monitor;monitorPending?:boolean;toolbarHost?:HTMLElement|null;tabAttention?:(id:string)=>boolean;onRenameTab?:(id:string,title:string)=>Promise<void>;onDuplicateTab?:(id:string)=>void;canReopen?:boolean;onReopen?:()=>void;ownerVersion?:number;onTabDragStart?:(id:string,paneId:string)=>object|null;onTabDragCancel?:(token:object)=>void;onTabDrop?:(token:object,paneId:string,before:string|null,edge?:TerminalPaneEdge)=>void;onReorderTab?:(id:string,direction:"left"|"right")=>void;zoomedPaneId?:string|null;zoomRevision?:number;onDirection?:(direction:TerminalPaneDirection)=>void;onZoom?:()=>void;layout:TerminalLayoutState;labels:(string|null)[];splitPercent:number;swapDisabled:boolean|((target:number)=>boolean);tabLabel?:(id:string)=>string;onTab?:(pane:number,id:string)=>void;onHideTab?:(pane:number,id:string)=>void;onMoveTab?:(id:string,target:number)=>void;onMode:(mode:TerminalLayoutMode)=>void;onFocus:(pane:number,focusInput?:boolean)=>void;onClose:(pane:number)=>void;onHost:(pane:string,host:HTMLDivElement|null)=>void;onSplit?:(axis:"horizontal"|"vertical")=>void;onSplitChange:(percent:number)=>void;onSplitPreview:(percent:number)=>void;onSwap:(target?:number)=>void;onCancelFit:()=>void;onNodeSplitChange?:(nodeId:string,percent:number)=>void};
 type Drag={pointerId:number;nodeId:string;node:TerminalSplit;token:string;start:number;axis:"x"|"y";left:number;top:number;size:number;separator:number;target:HTMLDivElement};
 
-export function TerminalLayout({toolbarHost=null,tabAttention,canReopen=false,onReopen,zoomedPaneId=null,zoomRevision=0,onDirection,onZoom,layout,labels,tabLabel,splitPercent,swapDisabled,onMode,onFocus,onClose,onHost,onSplit,onSplitChange,onSplitPreview,onSwap,onCancelFit,onNodeSplitChange}:Props){
+export function TerminalLayout({monitor,monitorPending,toolbarHost=null,tabAttention,canReopen=false,onReopen,zoomedPaneId=null,zoomRevision=0,onDirection,onZoom,layout,labels,tabLabel,splitPercent,swapDisabled,onMode,onFocus,onClose,onHost,onSplit,onSplitChange,onSplitPreview,onSwap,onCancelFit,onNodeSplitChange}:Props){
  // React calls changed callback refs with null and then the same host on every commit.
  // Keep pane refs stable so Find state updates cannot schedule another terminal fit.
  const onHostRef=useRef(onHost),hostRefs=useRef(new Map<string,(host:HTMLDivElement|null)=>void>());
@@ -112,15 +121,23 @@ export function TerminalLayout({toolbarHost=null,tabAttention,canReopen=false,on
  }
  const resetTarget=root.kind==="split"?nearestSplit(root,leaves[layout.focused]?.paneId??""):null;
  const style={"--split-first":`${root.kind==="split"?ratio(root):50}fr`,"--split-second":`${root.kind==="split"?100-ratio(root):50}fr`} as CSSProperties;
-  function renderPane(index:number){const id=layout.panes[index],paneId=leaves[index].paneId;return <section key={paneId} hidden={!!zoomedPaneId&&zoomedPaneId!==paneId} data-pane-id={paneId} className={`terminal-pane ${layout.focused===index?"pane-focused":""}`} aria-label={t("Terminal pane {{value0}}", {value0:index+1})} onPointerDown={()=>onFocus(index)} onFocusCapture={()=>onFocus(index)}>
+  function renderPane(index:number){const id=layout.panes[index],paneId=leaves[index].paneId,watched=id?monitor?.session(id):undefined;
+   const hidden=!!zoomedPaneId&&zoomedPaneId!==paneId,preview=id?monitor?.preview(id,index,!hidden):null;
+   return <section key={paneId} hidden={hidden} data-pane-id={paneId} className={`terminal-pane ${layout.focused===index?"pane-focused":""}`} aria-label={t("Terminal pane {{value0}}", {value0:index+1})} onPointerDown={()=>onFocus(index)} onFocusCapture={()=>onFocus(index)}>
     {leaves.length>1&&<div className="terminal-pane-header">
-      <button type="button" className="terminal-pane-session" data-pane-session-id={id??undefined} aria-label={t("Focus pane {{value0}}",{value0:index+1})} onClick={event=>{event?.stopPropagation();onFocus(index,true);}}>
+      <button type="button" className="terminal-pane-session" data-pane-session-id={id??undefined} aria-label={t("Focus pane {{value0}}",{value0:index+1})} onClick={event=>{event?.stopPropagation();onFocus(index,!preview);}} onDoubleClick={monitor?()=>monitor.zoom(index):undefined}>
+        {watched&&<SessionCliIcon adapter={watched.adapter}/>}
         {id&&tabAttention?.(id)&&<span className="tab-attention-dot" aria-label={t("Unread activity")}>●</span>}
         <span>{id?(tabLabel?.(id)??labels[index]??id):t("Pane {{value0}}: select a session",{value0:index+1})}</span>
       </button>
+      {watched&&<span className="task-monitor-status" title={watched.status}>{watched.status}</span>}
+      {watched?.startedAt!==undefined&&<TaskMonitorElapsed startedAt={watched.startedAt}/>}
+      {id&&watched&&<button type="button" className="icon-button small pane-hide monitor-open-session" aria-label={t("Open session")} title={t("Open session")} onClick={event=>{event.stopPropagation();monitor?.open(id);}}><ArrowUpRight aria-hidden="true" size={14}/></button>}
       {id&&<button type="button" className="icon-button small pane-hide" aria-label={t("Hide pane {{value0}} session",{value0:index+1})} title={t("Hide this view; keep the session running")} onClick={event=>{event?.stopPropagation();onClose(index);}}>×</button>}
     </div>}
-    <div className="terminal-pane-host" ref={paneHostRef(paneId)} />
+    <div className="terminal-pane-host" hidden={!!preview} ref={paneHostRef(paneId)} />
+    {preview}
+    {watched&&!preview&&!watched.viewReady&&<div className="terminal-pane-empty">{t(monitorPending?"Opening terminal views…":"Terminal view unavailable.")}</div>}
     {!id&&<div className="terminal-pane-empty">{t("Focus this pane, then choose a session from the sidebar.")}</div>}
    </section>;}
 
@@ -130,16 +147,18 @@ export function TerminalLayout({toolbarHost=null,tabAttention,canReopen=false,on
   return <div key={node.nodeId} ref={host=>{if(host)nodeHosts.current.set(node.nodeId,host);else nodeHosts.current.delete(node.nodeId);}} className={`terminal-layout-node node-${node.axis}`} style={{minWidth:`min(100%, ${minimum.width}px)`,minHeight:`min(100%, ${minimum.height}px)`,gridTemplateColumns:node.axis==="horizontal"?`${value}fr 6px ${100-value}fr`:undefined,gridTemplateRows:node.axis==="vertical"?`${value}fr 6px ${100-value}fr`:undefined}}>{renderNode(node.first)}{separator(node)}{renderNode(node.second)}</div>;
  }
  const toolbar=(  <div className="terminal-layout-toolbar" aria-label={t("Terminal layout")}>
+   {monitor&&<span className="task-monitor-count" role="status" title={monitor.compact?t("Enlarge the window for nine panes."):undefined}>{t("Watching {{value0}} / {{value1}}",{value0:layout.panes.filter(Boolean).length,value1:monitor.total})}</span>}
    <details className="toolbar-more layout-more" onKeyDown={event=>{if(event.key==="Escape"&&!event.nativeEvent?.isComposing&&event.keyCode!==229){event.preventDefault();event.stopPropagation();event.currentTarget.open=false;event.currentTarget.querySelector("summary")?.focus();}}}><summary aria-label={t("Terminal layout")} title={t("Layout and split controls")}><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor"/><path d="M12 4v16" stroke="currentColor"/></svg></summary><div className="toolbar-more-actions">
    <strong>{t("Pane actions")}</strong>
+   {monitor?.compact&&<small>{t("Enlarge the window for nine panes.")}</small>}
    <button type="button" aria-label={t("Reopen last hidden session")} disabled={!canReopen} onClick={()=>{if(canReopen)onReopen?.();}}>{t("Reopen last hidden session")}</button>
    {(["left","right","up","down"] as const).map(direction=><button key={direction} type="button" aria-label={t("Focus pane {{value0}}", {value0:t(direction)})} title={t("Focus pane {{value0}} (⌘⌥ + Arrow)", {value0:t(direction)})} onClick={()=>onDirection?.(direction)}>{t("Focus {{value0}}", {value0:t(direction)})}</button>)}
    <button type="button" aria-label={zoomedPaneId?t("Restore terminal panes"):t("Maximize terminal pane")} aria-pressed={!!zoomedPaneId} title={t("Maximize / restore pane (⌘⇧↩)")} onClick={()=>onZoom?.()}>{zoomedPaneId?t("Restore panes"):t("Maximize pane")}</button>
-   <button type="button" title={t("Split right (⌘D)")} onClick={()=>onSplit?.("horizontal")} disabled={layout.panes.length>=16}>{t("Split right")}</button>
-   <button type="button" title={t("Split down (⌘⇧D)")} onClick={()=>onSplit?.("vertical")} disabled={layout.panes.length>=16}>{t("Split down")}</button>
+   <button type="button" title={t("Split right (⌘D)")} onClick={()=>onSplit?.("horizontal")} disabled={!!monitor||layout.panes.length>=16}>{t("Split right")}</button>
+   <button type="button" title={t("Split down (⌘⇧D)")} onClick={()=>onSplit?.("vertical")} disabled={!!monitor||layout.panes.length>=16}>{t("Split down")}</button>
    <strong>{t("Arrangement")}</strong>
    {([ ["single","Single"],["horizontal","Side by side"],["vertical","Stacked"],["grid","Four panes"] ] as const).map(([mode,label])=>
-    <button key={mode} type="button" aria-pressed={layout.mode===mode} onClick={()=>onMode(mode)}>{t(label)}</button>)}
+    <button key={mode} type="button" aria-pressed={layout.mode===mode} disabled={!!monitor} onClick={()=>onMode(mode)}>{t(label)}</button>)}
    {isSplit&&<>
     <button type="button" aria-label={t("Swap panes")} disabled={isSwapDisabled(layout.focused===0?1:0)} onClick={()=>onSwap(layout.focused===0?1:0)}>{t("Swap panes")}</button>
 

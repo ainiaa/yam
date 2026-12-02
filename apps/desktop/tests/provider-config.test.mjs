@@ -1,7 +1,9 @@
+import {apiConnectionArgs} from '../src/model-launch.ts';
 import {englishUiRead} from './fixtures/english-ui-source.mjs';
 const readFileSync=(...args)=>englishUiRead(rawReadFileSync,...args);
 import './fixtures/i18n-test-init.mjs';
 import {supportsProvider,providerPreset,providerChoice} from "../src/provider-config.ts";
+import {supportsProcessConversation,usesNativeConversation} from '../src/managed-conversation.ts';
 import * as providerConfig from "../src/provider-config.ts";
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
@@ -60,7 +62,7 @@ function changeActualCli(adapter,provider,target,previousEdits={}) {
  const body=compileCliChange(readFileSync(new URL('../src/App.tsx',import.meta.url),'utf8'));
  const selected={adapter,provider,edits:previousEdits};
  const formLaunch={adapter,provider,mode:'interactive',extra_args:'--verbose',prompt:'keep prompt'};
- const bindings={readLastConnection:(_storage,_adapter,fallback)=>fallback,localStorage:{},sessionCopy:null,adapter:{id:target},useProjectSettings:false,launchWorktreeAttempt:undefined,launchDirectoryOverride:"/project",formLaunch,formAdapter:adapter,providerPreset,providerChoice,supportsProvider,setError:value=>selected.error=value,setLaunchDraft:update=>{const next=update({adapter:selected.adapter,provider:selected.provider});selected.adapter=next.adapter;selected.provider=next.provider;},setProjectLaunchEdits:update=>selected.edits=update(selected.edits)};
+ const bindings={apiConnectionArgs,readLastConnection:(_storage,_adapter,fallback)=>fallback,localStorage:{},sessionCopy:null,adapter:{id:target},useProjectSettings:false,launchWorktreeAttempt:undefined,launchDirectoryOverride:"/project",formLaunch,formAdapter:adapter,providerPreset,providerChoice,supportsProvider,supportsProcessConversation,usesNativeConversation,routingChoice:'',openingChoice:'yam',setLaunchConnectionNotice:value=>selected.notice=value,setError:value=>selected.error=value,setLaunchDraft:update=>{const next=update({adapter:selected.adapter,provider:selected.provider});selected.adapter=next.adapter;selected.provider=next.provider;},setProjectLaunchEdits:update=>selected.edits=update(selected.edits)};
  const change=new Function(...Object.keys(bindings),body)(...Object.values(bindings));
  change();return selected;
 }
@@ -138,7 +140,22 @@ test('actual App launch submits a separate DeepSeek connection snapshot',async()
  assert.deepEqual(calls[0].args.launch,{adapter:'codex',mode:'interactive',extra_args:'',prompt:null,provider,codex:{image_mode:'native'}});
 });
 
-test('history exposes previous execution logs within a continued conversation',()=>{const src=readFileSync(new URL('../src/App.tsx',import.meta.url),'utf8');assert.match(src,/record\.previous_runs\.map/);assert.match(src,/onClick=\{\(\)=>void openSession\(id,undefined,undefined,true\)\}/);});
+test('history opens the exact previous or related execution without resuming it',()=>{
+ const source=ts.createSourceFile('App.tsx',readFileSync(new URL('../src/App.tsx',import.meta.url),'utf8'),ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
+ let runList,openRun;
+ const visit=node=>{
+  if(ts.isVariableDeclaration(node)&&node.name.getText(source)==='runs'&&node.initializer?.getText(source).includes('record.previous_runs'))runList=node.initializer.getText(source);
+  if(ts.isJsxAttribute(node)&&node.name.getText(source)==='onClick'&&node.initializer?.expression?.getText(source).includes('openSession(id,undefined,undefined,true)'))openRun=node.initializer.expression.getText(source);
+  ts.forEachChild(node,visit);
+ };
+ visit(source);assert.ok(runList);assert.ok(openRun);
+ const calls=[];
+ const open=new Function('record','openSession',`for(const id of ${runList})(${openRun})();`);
+ const invoke=(...args)=>calls.push(args);
+ open({previous_runs:['older']},invoke);
+ open({related_runs:['newer','previous']},invoke);
+ assert.deepEqual(calls,['older','newer','previous'].map(id=>[id,undefined,undefined,true]));
+});
 
 test('Claude and Gemini API snapshots retain the chosen native runner',()=>{for(const [id,adapter] of [['claude','claude'],['gemini','gemini'],['gemini','claude']]){const v={...launch,adapter,provider:{id,model:'editable-model',base_url:'http://127.0.0.1:3425',api_key_env:null}};assert.equal(isLaunchDefaults(v),true,`${id}/${adapter}`);assert.deepEqual(decodeLaunchTemplates(encodeLaunchTemplates([createLaunchTemplate(id,v,()=>"11111111-1111-4111-8111-111111111111")]))[0].provider,v.provider);}});
 
@@ -147,7 +164,7 @@ test('source presets select Codex, Claude and Gemini native CLIs and explicit ga
 test('actual App connection selection keeps the selected runner and edits only provider settings',()=>{
  const source=ts.createSourceFile('App.tsx',readFileSync(new URL('../src/App.tsx',import.meta.url),'utf8'),ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
  const functions=[];function walk(n){if(ts.isFunctionDeclaration(n)&&['editLaunch','changeProvider'].includes(n.name?.text))functions.push(n.getText(source));ts.forEachChild(n,walk);}walk(source);
- let draft={...launch,adapter:'claude',extra_args:'--verbose',prompt:'keep'},edits={};const bindings={formLaunch:draft,providerPreset,supportsProvider,formAdapter:'claude',setError:assert.fail,setLaunchDraft:fn=>draft=fn(draft),setProjectLaunchEdits:fn=>edits=fn(edits)};
+ let draft={...launch,adapter:'claude',extra_args:'--verbose',prompt:'keep'},edits={};const bindings={formLaunch:draft,providerPreset,supportsProvider,formAdapter:'claude',setLaunchConnectionNotice(){},setError:assert.fail,setLaunchDraft:fn=>draft=fn(draft),setProjectLaunchEdits:fn=>edits=fn(edits)};
  const change=new Function(...Object.keys(bindings),ts.transpile(functions.join('\n'),{target:ts.ScriptTarget.ES2022})+';return changeProvider;')(...Object.values(bindings));
  change('gemini-claude');assert.equal(draft.adapter,'claude','connection selection does not choose the runner');assert.equal(draft.provider.id,'gemini');assert.equal(draft.extra_args,'--verbose');assert.equal(draft.prompt,'keep');assert.deepEqual(Object.keys(edits),['provider']);
  change('inherited');assert.equal(draft.provider,null);
@@ -237,10 +254,10 @@ test('local gateway manual URLs remain literal when changing native CLI',()=>{
   const result=changeActualCli('codex',original,'claude');assert.equal(result.adapter,'claude');assert.equal(result.provider,original);
  }
 });
-test('known EchoBird connection refuses Gemini before changing any draft fields',()=>{
+test('switching to Gemini discards an incompatible EchoBird endpoint and explains the connection',()=>{
  for(const from of ['codex','claude']){
   const original={...providerPreset('echobird',from).provider,model:'chosen/model'};const edits={prompt:'keep prompt'};
   const result=changeActualCli(from,original,'gemini',edits);
-  assert.equal(result.adapter,from);assert.equal(result.provider,original);assert.equal(result.edits,edits);assert.match(result.error,/EchoBird.*Gemini/);
+  assert.equal(result.adapter,'gemini');assert.equal(result.provider,null);assert.deepEqual(result.edits,{...edits,adapter:'gemini',provider:null,omp:undefined});assert.match(result.notice,/existing configuration/);assert.equal(result.error,undefined);
  }
 });

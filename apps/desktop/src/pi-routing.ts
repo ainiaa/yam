@@ -28,7 +28,7 @@ export const piLevels=['low','medium','high','xhigh','max'] as const;
 export const maxPiBackupModels=7;
 export const piSetupStorageKey='yam.piRoutingSetup.v1';
 export type PiRoutingPolicy={v:1|2;small:string;medium?:string;strong:string;classifier:string;classifierFallbacks?:string[];classifierBilling?:PiClassifierBilling;classifierEffort?:string;executionFallbacks?:PiExecutionFallbacks;model:string;effort:string;billing:'configured'|'subscription';rules:TaskRules};
-const modelKey=(key:unknown):key is string=>typeof key==='string'&&key.length<=512&&/^[A-Za-z0-9_.-]+\/[^\s\p{Cc}]+$/u.test(key);
+export const modelKey=(key:unknown):key is string=>typeof key==='string'&&key.length<=512&&/^[A-Za-z0-9_.-]+\/[^\s\p{Cc}]+$/u.test(key);
 const subscriptionModel=(key:string)=>/^(?:yam-codex|openai-codex|openai)\//.test(key);
 export function piSubscriptionOnly(args:string):boolean {
  try{return readArgs(args).billing==='subscription';}catch{return false;}
@@ -121,21 +121,26 @@ export async function probePiSetupModel(args:string,cwd:string,model:string,invo
  if(!result.probe?.ok||!result.models.some(m=>m.key===model&&m.levels.includes('high')))throw Error('Model verification failed');
  return {result,gateway};
 }
-export async function verifyPiSetup(args:string,cwd:string,model:string,invoke:<T>(name:string,args?:Record<string,unknown>)=>Promise<T>,gatewayUrl:string|null=null,adapter:'pi'|'codex'='pi'){
+const piTierDefaults={small:'gpt-6-luna',medium:'gpt-6.1-sol',strong:'gpt-6-astra'};
+const tierSubscription=(model:PiModel)=>/^(?:yam-codex|openai-codex)\//.test(model.key)&&model.billing==='subscription';
+export function piSetupExtraProbes(model:string,models:PiModel[]){
+ if(!models.some(entry=>entry.key===model&&tierSubscription(entry)))return [];
+ const provider=model.split('/')[0];
+ return Object.values(piTierDefaults).map(name=>`${provider}/${name}`).filter(key=>key!==model&&models.some(entry=>entry.key===key&&tierSubscription(entry)&&entry.levels.includes('high')));
+}
+export async function verifyPiSetup(args:string,cwd:string,model:string,invoke:<T>(name:string,args?:Record<string,unknown>)=>Promise<T>,gatewayUrl:string|null=null,adapter:'pi'|'codex'='pi',approvedTierModels?:readonly string[]){
  const {result,gateway}=await probePiSetupModel(args,cwd,model,invoke,gatewayUrl,adapter);
  const existing=parsePiDraft(args),draft:PiDraft={...existing,gateway:gateway??existing.gateway,small:model,strong:model,classifier:model};
  let warning:string|null=null;
- const subscription=(m:PiModel)=>/^(?:yam-codex|openai-codex)\//.test(m.key)&&m.billing==='subscription';
- if(existing.model==='auto'&&!existing.rules&&!existing.small&&!existing.medium&&!existing.strong&&result.models.some(m=>m.key===model&&subscription(m))){
-  // Defaults follow the current official catalog descriptions, not calibrated scores; update exact IDs when models change.
-  const defaults={small:'gpt-6-luna',medium:'gpt-6.1-sol',strong:'gpt-6-astra'};
+ if(existing.model==='auto'&&!existing.rules&&!existing.small&&!existing.medium&&!existing.strong&&result.models.some(m=>m.key===model&&tierSubscription(m))){
+  const candidates=piSetupExtraProbes(model,result.models);
   const provider=model.slice(0,model.indexOf('/'));
   for(const role of ['small','medium','strong'] as const){
-   const key=`${provider}/${defaults[role]}`,candidate=result.models.find(m=>m.key===key&&subscription(m)&&m.levels.includes('high'));
+   const key=`${provider}/${piTierDefaults[role]}`;
    let verified=key===model;
-   if(candidate&&!verified){try{const probe=await invoke<{models:PiModel[];probe?:{ok:boolean}}>('pi_routing_catalog',{cwd,gateway:null,probeModel:key});verified=probe.probe?.ok===true&&probe.models.some(m=>m.key===key&&subscription(m)&&m.levels.includes('high'));}catch{verified=false;}}
-   draft[role]=candidate&&verified?key:model;
-   if(draft[role]!==key)warning='Some routing tiers use the verified model because their default candidate is unavailable.';
+   if(!verified&&approvedTierModels?.includes(key)&&candidates.includes(key)){try{const probe=await invoke<{models:PiModel[];probe?:{ok:boolean}}>('pi_routing_catalog',{cwd,gateway:null,probeModel:key});verified=probe.probe?.ok===true&&probe.models.some(m=>m.key===key&&tierSubscription(m)&&m.levels.includes('high'));}catch{verified=false;}}
+   draft[role]=verified?key:model;
+   if(approvedTierModels&&draft[role]!==key)warning='Some routing tiers use the verified model because their default candidate is unavailable.';
   }
   draft.classifier=draft.small;draft.rules=JSON.stringify(defaultTierRules);
  }
@@ -158,32 +163,63 @@ export function piSetupMapping(draft:PiDraft,args:string,models?:PiModel[]){
 }
 const routingOffFlag='--yam-routing-off';
 const owned=['--yam-small','--yam-medium','--yam-strong','--yam-classifier','--yam-classifier-fallbacks','--yam-classifier-billing','--yam-classifier-effort','--yam-execution-fallbacks','--yam-gateway','--yam-fixed-model','--yam-effort','--yam-rules','--model','--thinking'];
-function tokens(args:string):{value:string;raw:string}[]{
- const result=[];let i=0;
- while(i<args.length){while(/\s/.test(args[i]??'')&&i<args.length)i++;if(i===args.length)break;const start=i;let value='',quote='';
-  while(i<args.length){const c=args[i++];if(!quote&&/\s/.test(c))break;
-   if(c==='\\'&&quote!=="'"){if(i===args.length)throw Error('Invalid Pi argument escape');value+=args[i++];}
-   else if(c===quote)quote='';else if(!quote&&(c==='"'||c==="'"))quote=c;else value+=c;
+const argumentSpace=/\p{White_Space}/u;
+function scanArguments(args:string,limit:number,native:boolean){
+ const space=native?argumentSpace:/\s/;
+ const result=[];
+ let i=0;
+ while(i<args.length&&result.length<limit){
+  while(i<args.length&&space.test(args[i]))i++;
+  if(i===args.length)break;
+  const start=i;
+  let value='',quote='',separator=false;
+  while(i<args.length){
+   const c=args[i++],next=args[i]??'';
+   if(!quote&&space.test(c)){separator=true;break;}
+   const escapes=!native||next==='"'||next==='\\'||!quote&&(next==="'"||space.test(next));
+   if(c==='\\'&&quote!=="'"&&escapes){
+    if(i===args.length)throw Error('Invalid Pi argument escape');
+    value+=args[i++];
+   }else if(c===quote){
+    quote='';
+   }else if(!quote&&(c==='"'||c==="'")){
+    quote=c;
+   }else value+=c;
   }
-  if(quote)throw Error('Unclosed Pi argument quote');result.push({value,raw:args.slice(start,i).trimEnd()});
+  if(quote)throw Error('Unclosed Pi argument quote');
+  result.push({value,raw:args.slice(start,separator?i-1:i)});
  }
- return result;
+ return {items:result,end:i};
 }
-function nativeArguments(adapter:'pi'|'codex',args:string){
- const items=tokens(args),extra:string[]=[];let model='',effort='',terminator=-1;
- const valued=new Set(['--append-system-prompt','--system-prompt','--extension','-e','--skill','--theme','--tools','--provider','--profile','-p','--session','--session-dir','--prompt-template','--export']);
+export function tokens(args:string):{value:string;raw:string}[]{
+ return scanArguments(args,Infinity,false).items;
+}
+export function nativeCliTokens(args:string){
+ return scanArguments(args,Infinity,true).items;
+}
+export function splitArgumentPrefix(args:string,count:number){
+ const {items,end}=scanArguments(args,count,true);
+ return {values:items.map(item=>item.value),prefix:args.slice(0,end).trim(),suffix:args.slice(end)};
+}
+type NativeModelAdapter='pi'|'codex'|'claude'|'omp'|'agy';
+function nativeArguments(adapter:NativeModelAdapter,args:string,keepModelArgs=false){
+ const items=adapter==='codex'?nativeCliTokens(args):tokens(args),extra:string[]=[];let model='',effort='',terminator=-1;
+ const valued=new Set(['--append-system-prompt','--system-prompt','--extension','-e','--skill','--theme','--tools','--provider','--profile','-p','--session','--session-dir','--prompt-template','--export','--skills','--max-time','--max-cost','--warn-cost']);
+ const modelFlags=['--model',...(adapter==='pi'?['-m','--thinking']:adapter==='omp'?['--thinking']:adapter==='claude'||adapter==='agy'?['--effort']:['-m','-c','--config'])];
  for(let index=0;index<items.length;index++){
   const item=items[index],equals=item.value.indexOf('='),flag=equals<0?item.value:item.value.slice(0,equals);
   if(item.value==='--'){terminator=extra.length;extra.push(...items.slice(index).map(item=>item.raw));break;}
-  if(['--model','-m',...(adapter==='pi'?['--thinking']:['-c','--config'])].includes(flag)){
+  if(modelFlags.includes(flag)){
    const value=equals<0?items[++index]?.value:item.value.slice(equals+1);
+   const keep=()=>extra.push(item.raw,...(equals<0?[items[index].raw]:[]));
    if(value===undefined)throw Error('Missing model or reasoning argument');
-   if(flag==='--model'||flag==='-m')model=value;
-   else if(flag==='--thinking')effort=value;
+   if(flag==='--model'||flag==='-m'){model=value;if(keepModelArgs)keep();}
+   else if(flag==='--thinking'||flag==='--effort')effort=value;
    else {
     const config=/^(model|model_reasoning_effort)\s*=\s*"?([^"\s]+)"?$/.exec(value);
-    if(config){if(config[1]==='model')model=config[2];else effort=config[2];}
-    else extra.push(item.raw,...(equals<0?[items[index].raw]:[]));
+    if(config?.[1]==='model'){model=config[2];if(keepModelArgs)keep();}
+    else if(config)effort=config[2];
+    else keep();
    }
   }else{
    extra.push(item.raw);
@@ -197,14 +233,50 @@ function nativeArguments(adapter:'pi'|'codex',args:string){
  }
  return {model,effort,extra,terminator};
 }
-export function parseNativeModelDefaults(adapter:'pi'|'codex',args:string){
+export function parseNativeModelDefaults(adapter:NativeModelAdapter,args:string){
  const {model,effort}=nativeArguments(adapter,args);return {model,effort};
 }
-export function buildNativeModelArgs(adapter:'pi'|'codex',args:string,selection:{model:string;effort:string}):string {
- if(selection.model&&!/^[\p{L}\p{N}_.:@/-]{1,512}$/u.test(selection.model))throw Error('Invalid default model');
- if(selection.effort&&!['off','minimal',...piLevels].includes(selection.effort))throw Error('Invalid default reasoning level');
- const {extra,terminator}=nativeArguments(adapter,args),quote=(value:string)=>`'${value.split("'").join("'\\''")}'`;
- const selected=[...selection.model?['--model',quote(selection.model)]:[],...selection.effort?adapter==='pi'?['--thinking',quote(selection.effort)]:['-c',quote(`model_reasoning_effort="${selection.effort}"`)]:[]];
+export function configuredProviderModel(adapter:string,args:string,defaultModel:string):string|null{
+ if(adapter==='agy'||!args.trim())return defaultModel;
+ let directModel:string|undefined,configModel:string|null|undefined,profile=false;
+ try{
+  const items=nativeCliTokens(args);
+  for(let i=0;i<items.length;i++){
+   const arg=items[i].value;
+   if(arg==='--')break;
+   const separator=arg.indexOf('='),name=separator<0?arg:arg.slice(0,separator);
+   const inline=separator<0?undefined:arg.slice(separator+1);
+   if(name==='--model'||name==='-m'){
+    directModel=inline??items[++i]?.value??'';
+   }else if(arg.startsWith('-m')&&!arg.startsWith('--')){
+    directModel=arg.slice(2);
+   }else if(adapter==='codex'){
+    if(name==='--profile'||name==='-p'||arg.startsWith('-p')&&!arg.startsWith('--')){
+     profile=true;
+     if(inline===undefined&&name===arg&&(name==='--profile'||name==='-p'))i++;
+    }else if(name==='-c'||name==='--config'||arg.startsWith('-c')&&!arg.startsWith('--')){
+     const setting=name==='-c'||name==='--config'?inline??items[++i]?.value:arg.slice(2);
+     const override=/^\s*(?:model|'model'|"model")\s*=\s*(.*)$/.exec(setting??'');
+     if(override){
+      const value=override[1].trim();
+      const parsed=/^(?:"([^"\\]+)"|'([^']+)'|([A-Za-z0-9._:/@-]+))[ \t]*(?:#[^\r\n]*)?$/.exec(value);
+      configModel=parsed?parsed[1]??parsed[2]??parsed[3]:null;
+     }
+    }
+   }
+  }
+  return (directModel??(configModel!==undefined?configModel:profile?null:defaultModel))||null;
+ }catch{return null;}
+}
+
+export const claudeLaunchEfforts=['low','medium','high','xhigh','max'] as const;
+export function buildNativeModelArgs(adapter:NativeModelAdapter,args:string,selection:{model:string;effort:string},keepModelArgs=false):string {
+ const modelPattern=adapter==='claude'?/^[\p{L}\p{N}_.:@/\[\]-]{1,512}$/u:/^[\p{L}\p{N}_.:@/-]{1,512}$/u;
+ if(selection.model&&(!modelPattern.test(selection.model)||adapter==='omp'&&selection.model.startsWith('-')))throw Error('Invalid default model');
+ const levels:readonly string[]=adapter==='claude'?claudeLaunchEfforts:['off','minimal',...piLevels];
+ if(selection.effort&&!levels.includes(selection.effort))throw Error('Invalid default reasoning level');
+ const {extra,terminator}=nativeArguments(adapter,args,keepModelArgs),quote=(value:string)=>`'${value.split("'").join("'\\''")}'`;
+ const selected=[...!keepModelArgs&&selection.model?['--model',quote(selection.model)]:[],...selection.effort?adapter==='codex'?['-c',quote(`model_reasoning_effort="${selection.effort}"`)]:[adapter==='claude'?'--effort':'--thinking',quote(selection.effort)]:[]];
  return [...(terminator<0?extra:extra.slice(0,terminator)),...selected,...(terminator<0?[]:extra.slice(terminator))].join(' ');
 }
 function readArgs(args:string,removeBilling=false){

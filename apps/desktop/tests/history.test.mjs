@@ -1,7 +1,6 @@
 import {englishUiRead} from './fixtures/english-ui-source.mjs';
 const readFileSync=(...args)=>englishUiRead(rawReadFileSync,...args);
 import './fixtures/i18n-test-init.mjs';
-import * as windowContext from '../src/window-context.ts';
 import * as layoutOperations from '../src/terminal-layout.ts';
 import ts from 'typescript';
 import {readFileSync as rawReadFileSync} from 'node:fs';
@@ -16,9 +15,8 @@ function coordinator(name) {
 }
 function refreshHarness(invoke,migrate=()=>{}) {
  const records=[];const errors=[];const overview=[];const cursor=[];
- const factory=new Function('sessionId','invoke','historyRefreshVersion','setHistory','notifySession','setError','historyQuery','statusFilter','sessionTitles','projects','historyRequest','setHistoryCursor','setHistoryOverview','setHistoryLoading','refreshInbox','refreshPendingNotifications','selectedRecord','setSelectedAgent','historyPager','historyContext','isMainWindow','migrateTerminalMetadata',`${coordinator('refreshHistory')};return refreshHistory;`);
  const context={current:{query:'',status:'all',titles:{},projects:[]}};
- const refresh=factory({current:null},invoke,{current:0},value=>records.push(value),()=>{},value=>errors.push(value),'','all',{},[],query=>({page_size:100,query}),value=>cursor.push(value),value=>overview.push(value),()=>{},()=>{},()=>{}, {current:null},()=>{}, {current:null},context,true,migrate);
+ const refresh=runCoordinator('refreshHistory',{sessionId:{current:null},invoke,historyRefreshVersion:{current:0},historyWindow:{current:{key:'',pages:1}},historyRequest,readHistoryWindow,historyContext:context,setHistory:value=>records.push(value),setError:value=>errors.push(value),setHistoryCursor:value=>cursor.push(value),setHistoryOverview:value=>overview.push(value),setHistoryLoading(){},refreshInbox(){},refreshPendingNotifications(){},migrateTerminalMetadata:migrate});
  return {refresh,records,errors,overview,cursor,context};
 }
 test('initial history loads exactly one bounded summary page',async()=>{
@@ -42,12 +40,11 @@ test('notification metadata is loaded by ID, never by the current page',()=>{
 });
 
 function runCoordinator(name,bindings){if(bindings.openHistory&&!bindings.openTerminal)bindings.openTerminal=(...args)=>bindings.openHistory(...args);bindings={terminalStatuses:new Set(['stopped','succeeded','failed','needs_attention']),conversationOpenRef:{current:false},isMainWindow:true,...layoutOperations,showTerminalLayout(){},reconcileTerminalLayoutSelection(){},terminalLayoutRef:{current:layoutOperations.createTerminalLayout()},layoutRestore:{current:{version:0,pending:false}},setLayoutRestoreReady(){},...bindings};return new Function(...Object.keys(bindings),`${coordinator(name)};return ${name};`)(...Object.values(bindings));}
-test('next page appends once and expired cursor requests a fresh first page',async()=>{
- let records=[{summary:{session_id:'s-one'}}];let cursor={offset:100};let refreshed=0;let error;
- const bindings={isMainWindow:true,desktopWindow:{slot:"main",epoch:1,main_epoch:1,restore_blocked:false,requested_session:null,owned_ids:[]},windowPreferenceKey:name=>windowContext.windowPreferenceKey("main",name),historyCursor:cursor,historyLoading:false,historyRefreshVersion:{current:0},setHistoryLoading:()=>{},historyRequest:()=>({}),historyQuery:'',statusFilter:'all',sessionTitles:{},projects:[],historyContext:{current:{query:'',status:'all',titles:{},projects:[]}},setHistory:next=>records=typeof next==='function'?next(records):next,setHistoryCursor:next=>cursor=next,setError:next=>error=next,refreshHistory:()=>refreshed++};
- bindings.invoke=async()=>({items:[{summary:{session_id:'s-two'}}],next_cursor:null});
- await runCoordinator('loadMoreHistory',bindings)();assert.deepEqual(records.map(r=>r.summary.session_id),['s-one','s-two']);assert.equal(cursor,null);
- bindings.invoke=async()=>{throw Error('History cursor expired; reload history');};await runCoordinator('loadMoreHistory',bindings)();assert.equal(refreshed,1);assert.deepEqual(records,[]);assert.equal(error,undefined);
+test('the next page appends once and advances the loaded window',async()=>{
+ let records=[{summary:{session_id:'s-one'}}];let cursor={offset:100};
+ const historyWindow={current:{key:JSON.stringify(historyRequest('', 'all', {}, [])),pages:1}};
+ const bindings={historyWindow,historyCursor:cursor,historyLoading:false,historyRefreshVersion:{current:0},setHistoryLoading(){},historyRequest,historyContext:{current:{query:'',status:'all',titles:{},projects:[]}},setHistory:next=>records=next(records),setHistoryCursor:next=>cursor=next,setError:assert.fail,invoke:async()=>({items:[{summary:{session_id:'s-two'}}],next_cursor:null})};
+ await runCoordinator('loadMoreHistory',bindings)();assert.deepEqual(records.map(r=>r.summary.session_id),['s-one','s-two']);assert.equal(cursor,null);assert.equal(historyWindow.current.pages,2);
 });
 test('startup pending notifications advances stable keys after acknowledgement',async()=>{
  const requests=[];const seen=[];let page=0;
@@ -66,7 +63,7 @@ test('a retained event callback reads the latest search context',async()=>{
  h.context.current.query='中文 😀';await h.refresh();assert.equal(request.query,'中文 😀');
 });
 
-import {historyRequest,capacityLevel} from '../src/history.ts';
+import {historyRequest,readHistoryWindow,capacityLevel} from '../src/history.ts';
 test('history request keeps Unicode aliases, bounded payload and page identity',()=>{
  const titles={'s-old':'中文 😀 renamed','s-other':'Other'};const projects=[{path:'/project',name:'中文 Alias'},{path:'/other',name:'Other'}];
  assert.deepEqual(historyRequest('中文','attention',titles,projects).matched_session_ids,['s-old']);
@@ -127,11 +124,15 @@ test('followup history with no selected terminal completes without hidden metada
 
 test('deletion refresh awaits updated inbox and unread badge; delayed pre-delete responses are ignored',async()=>{
  const counts=[],writes=[],pending=[];const versions={current:0};
- const refreshInbox=runCoordinator('refreshInbox',{inboxVersion:versions,inboxLoading:{current:false},inboxCursor:null,invoke:async()=>new Promise(resolve=>pending.push(resolve)),setInbox:next=>writes.push(typeof next==='function'?next([]):next),setInboxCursor(){},setError:assert.fail});
+ const refreshInbox=runCoordinator('refreshInbox',{
+  inboxVersion:versions,inboxLoading:{current:false},inboxQueryRef:{current:{key:'all',request:{}}},inboxPageRef:{current:null},readHistoryWindow,
+  ownerConnectionAvailable:{current:{available:true,version:1}},terminalMounted:{current:true},
+  invoke:async()=>new Promise(resolve=>pending.push(resolve)),setInboxPage:page=>{writes.push(page.items);counts.push(page.unread_total);},setError:assert.fail,
+ });
  const old=refreshInbox();
- const refresh=runCoordinator('refreshHistory',{sessionId:{current:null},historyRefreshVersion:{current:0},setHistoryLoading(){},historyContext:{current:{query:'',status:'all',titles:{},projects:[]}},historyRequest,invoke:async name=>name==='history_overview'?{unread_receipts:0}:{items:[],next_cursor:null},migrateTerminalMetadata(){},setHistory(){},setHistoryCursor(){},setHistoryOverview:v=>counts.push(v.unread_receipts),refreshInbox,refreshSelectedAgent:async()=>{},setError:assert.fail});
+ const refresh=runCoordinator('refreshHistory',{sessionId:{current:null},historyRefreshVersion:{current:0},historyWindow:{current:{key:'',pages:1}},setHistoryLoading(){},historyContext:{current:{query:'',status:'all',titles:{},projects:[]}},historyRequest,readHistoryWindow,invoke:async name=>name==='history_overview'?{unread_receipts:0}:{items:[],next_cursor:null},migrateTerminalMetadata(){},setHistory(){},setHistoryCursor(){},setHistoryOverview(){},refreshInbox,refreshSelectedAgent:async()=>{},setError:assert.fail});
  let done=false;const deletion=refresh(()=>true).then(()=>done=true);await new Promise(setImmediate);assert.equal(done,false);
- pending[1]({items:[],next_cursor:null});await deletion;
- pending[0]({items:[{session:{summary:{session_id:'deleted'}}}],next_cursor:null});await old;
+ pending[1]({items:[],next_cursor:null,unread_total:0});await deletion;
+ pending[0]({items:[{session:{summary:{session_id:'deleted'}}}],next_cursor:null,unread_total:1});await old;
  assert.deepEqual(counts,[0]);assert.deepEqual(writes,[[]]);assert.equal(done,true);
 });

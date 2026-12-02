@@ -4,13 +4,13 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const START_FAILURE_REASON_BYTES: usize = 128;
@@ -31,7 +31,7 @@ static CAPACITY_LOCK: Mutex<()> = Mutex::new(());
 
 pub(crate) struct HistoryStore {
     pub(crate) root: PathBuf,
-    pub(crate) records: Mutex<Vec<SessionRecord>>,
+    pub(crate) records: Arc<Mutex<Vec<SessionRecord>>>,
     pub(crate) pending_start_failures: Mutex<BTreeMap<String, (String, u64)>>,
     pub(crate) revision: AtomicU64,
     pub(crate) instance: String,
@@ -122,6 +122,44 @@ impl Drop for PendingSessionLog {
     }
 }
 
+fn same_resume_launch(left: &SessionSummary, right: &SessionSummary) -> bool {
+    if left.cwd != right.cwd || left.command != right.command || left.ssh != right.ssh {
+        return false;
+    }
+    match (&left.launch, &right.launch) {
+        (Some(left), Some(right)) => {
+            let mut left = left.clone();
+            let mut right = right.clone();
+            left.prompt = None;
+            right.prompt = None;
+            if left.extra_args != right.extra_args {
+                let (Ok(left_args), Ok(right_args)) = (
+                    crate::parse_agent_args(&left.extra_args),
+                    crate::parse_agent_args(&right.extra_args),
+                ) else {
+                    return false;
+                };
+                if left_args != right_args {
+                    return false;
+                }
+                left.extra_args.clear();
+                right.extra_args.clear();
+            }
+            left == right
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn recorded_native_resume_id(record: &SessionRecord) -> Option<&str> {
+    let launch = record.summary.launch.as_ref()?;
+    record.agent.agent_session_id.as_deref().filter(|id| {
+        !record.agent.generation.is_empty()
+            && crate::valid_record_resume_id(launch, &record.agent.generation, id)
+    })
+}
+
 fn execution_order(record: &SessionRecord) -> (u64, Option<u128>, Option<u64>) {
     let mut parts = record.summary.session_id.split('-').skip(1);
     (
@@ -210,13 +248,23 @@ impl HistoryStore {
         }
         let store = Self {
             root,
-            records: Mutex::new(records),
+            records: Arc::new(Mutex::new(records)),
             pending_start_failures: Mutex::new(BTreeMap::new()),
             revision: AtomicU64::new(0),
             instance: next_session_id(),
             archive_pending: AtomicBool::new(false),
         };
         store.recover_archive()?;
+        // Use the same monotonic clock for receipt arrivals and paginated snapshots.
+        if let Some(last_arrival) = store
+            .lock_records()?
+            .iter()
+            .flat_map(|record| &record.agent.inbox)
+            .map(|entry| entry.arrival_revision)
+            .max()
+        {
+            store.revision.fetch_max(last_arrival, Ordering::AcqRel);
+        }
         Ok(store)
     }
 
@@ -229,7 +277,7 @@ impl HistoryStore {
             return Err("Archive transaction requires recovery; reopen history".into());
         }
         let temp_path = self.root.join("sessions.json.tmp");
-        let data = serde_json::to_vec_pretty(records)
+        let data = serde_json::to_vec(records)
             .map_err(|error| format!("Failed to encode session history: {error}"))?;
         if !fits_hot_history(records, data.len()) {
             return Err(
@@ -271,6 +319,7 @@ impl HistoryStore {
         let records = self.lock_records()?;
         let original = self.get_locked(&records, source)?;
         let conversation = original.conversation_id.as_deref().unwrap_or(source);
+        let native_id = recorded_native_resume_id(&original);
         Ok(records
             .iter()
             .chain(std::iter::once(&original))
@@ -280,11 +329,41 @@ impl HistoryStore {
                     .as_deref()
                     .unwrap_or(&record.summary.session_id)
                     == conversation
+                    && same_resume_launch(&original.summary, &record.summary)
+                    && recorded_native_resume_id(record) == native_id
             })
             .max_by_key(|record| execution_order(record))
             .cloned()
             .unwrap_or(original))
     }
+    #[cfg(unix)]
+    pub(crate) fn record_interactive_launch(
+        &self,
+        session: &str,
+        cwd: &Path,
+        launch: &crate::AgentLaunch,
+        starts_new_conversation: bool,
+    ) -> Result<(), String> {
+        let mut records = self.lock_records()?;
+        let mut next = records.clone();
+        let index = next
+            .iter()
+            .position(|record| record.summary.session_id == session)
+            .ok_or("Terminal history unavailable")?;
+        let record = &mut next[index];
+        record.summary.cwd = cwd.to_string_lossy().into_owned();
+        record.summary.launch = Some(launch.clone());
+        if starts_new_conversation {
+            record.conversation_id = Some(crate::next_session_id());
+        }
+        self.save_locked(&next)?;
+        if next[index].summary.ssh.is_none() {
+            crate::run_changes::note_session_start(&self.instance, &next[index].summary, &next);
+        }
+        *records = next;
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn start_continuation(
         &self,
@@ -348,6 +427,9 @@ impl HistoryStore {
             },
         });
         self.save_locked(&updated)?;
+        if summary.ssh.is_none() {
+            crate::run_changes::note_session_start(&self.instance, summary, &updated);
+        }
         *records = updated;
         Ok(())
     }
@@ -527,7 +609,28 @@ pub(crate) struct PageRequest {
     pub status: String,
     pub matched_session_ids: Vec<String>,
     pub matched_project_paths: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inbox_filter: Option<InboxFilter>,
 }
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct InboxFilter {
+    pub include_read: bool,
+    pub actionable_only: bool,
+    pub project: Option<String>,
+    pub repository_paths: Option<Vec<String>>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct InboxPage {
+    pub revision: String,
+    pub items: Vec<InboxItem>,
+    pub next_cursor: Option<PageCursor>,
+    pub unread_total: usize,
+    #[serde(default)]
+    pub legacy: bool,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct ItemSummary {
     pub session_id: String,
@@ -546,6 +649,8 @@ pub(crate) struct ItemAgent {
 pub(crate) struct HistoryItem {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub previous_runs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related_runs: Vec<String>,
     pub summary: ItemSummary,
     pub status: String,
     pub started_at: u64,
@@ -565,6 +670,8 @@ pub(crate) struct Overview {
     pub unread_receipts: usize,
     pub failed_receipts: usize,
     pub attention_sessions: usize,
+    #[serde(default)]
+    pub approval_sessions: usize,
     pub metadata_bytes: Option<u64>,
     pub latest_deletion: Option<DeletionResult>,
 }
@@ -581,8 +688,7 @@ pub(super) fn current_inbox_receipt(
     receipt: &agent_events::AgentReceipt,
 ) -> bool {
     let agent = &record.agent;
-    if receipt.read
-        || !matches!(record.status.as_str(), "starting" | "running")
+    if !matches!(record.status.as_str(), "starting" | "running")
         || agent.integration != "connected"
         || agent.route_pending
         || agent.generation.is_empty()
@@ -684,6 +790,7 @@ fn item(record: &SessionRecord) -> HistoryItem {
     let launch = record.summary.launch.as_ref();
     HistoryItem {
         previous_runs: vec![],
+        related_runs: vec![],
         summary: ItemSummary {
             session_id: record.summary.session_id.clone(),
             cwd: record.summary.cwd.clone(),
@@ -700,6 +807,117 @@ fn item(record: &SessionRecord) -> HistoryItem {
             unread_count: unread(record),
         },
     }
+}
+
+pub(crate) fn deletion_project_path(path: &str, windows: bool) -> Cow<'_, str> {
+    let key = if windows {
+        path.trim_end_matches(['/', '\\'])
+    } else {
+        path.trim_end_matches('/')
+    };
+    if key.is_empty() {
+        return Cow::Borrowed("/");
+    }
+    if windows
+        && key != path
+        && matches!(key.as_bytes(), [drive, b':'] if drive.is_ascii_alphabetic())
+    {
+        return Cow::Owned(format!("{key}\\"));
+    }
+    Cow::Borrowed(key)
+}
+
+pub(crate) fn deletion_history_items(
+    records: &[SessionRecord],
+    path: &str,
+    windows: bool,
+) -> Vec<HistoryItem> {
+    let key = deletion_project_path(path, windows);
+    records
+        .iter()
+        .filter(|record| deletion_project_path(&record.summary.cwd, windows) == key)
+        .map(item)
+        .collect()
+}
+
+// The filter contains Git-verified worktree roots. Check the nearest repository
+// boundary so a nested checkout or submodule cannot inherit its parent's inbox.
+fn inbox_worktree_member(
+    cwd: &str,
+    roots: &HashSet<PathBuf>,
+    checked: &mut HashMap<PathBuf, bool>,
+    mut boundary: impl FnMut(&Path, &HashSet<PathBuf>) -> Option<bool>,
+) -> bool {
+    let path = Path::new(cwd);
+    if roots.is_empty() || !path.is_absolute() {
+        return false;
+    }
+    let Ok(path) = fs::canonicalize(path) else {
+        return false;
+    };
+    if !path.is_dir() || !roots.iter().any(|root| path.starts_with(root)) {
+        return false;
+    }
+    let mut visited = Vec::new();
+    let member = path
+        .ancestors()
+        .find_map(|directory| {
+            if let Some(&member) = checked.get(directory) {
+                return Some(member);
+            }
+            visited.push(directory);
+            boundary(directory, roots)
+        })
+        .unwrap_or(false);
+    checked.extend(
+        visited
+            .into_iter()
+            .map(|directory| (directory.to_owned(), member)),
+    );
+    member
+}
+
+fn inbox_worktree_boundary(directory: &Path, roots: &HashSet<PathBuf>) -> Option<bool> {
+    if directory.file_name().is_some_and(|name| name == ".git") {
+        return Some(false);
+    }
+    let marker_path = directory.join(".git");
+    match fs::symlink_metadata(&marker_path) {
+        Ok(_) if !roots.contains(directory) => return Some(false),
+        Ok(marker) if marker.is_symlink() => {
+            return Some(
+                fs::metadata(marker_path).is_ok_and(|target| target.is_dir() || target.is_file()),
+            );
+        }
+        Ok(marker) => return Some(marker.is_dir() || marker.is_file()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Some(false),
+    }
+    if directory.join("HEAD").is_file() && directory.join("objects").is_dir() {
+        // A fixture may look like a bare repository. Let Git resolve ambiguous directories.
+        let git = crate::find_executable("git").and_then(|git| {
+            crate::git_context::fixed_git(&git, &std::env::current_dir().ok()?).ok()
+        });
+        let Some(git) = git else { return Some(false) };
+        let Ok(env) = crate::git_context::config_environment() else {
+            return Some(false);
+        };
+        let mut budget = crate::git_context::Budget {
+            deadline: Instant::now() + Duration::from_secs(1),
+            remaining: 4096,
+        };
+        let result = crate::git_context::git_command(
+            &git,
+            directory,
+            &env,
+            &mut budget,
+            &["rev-parse", "--is-inside-work-tree"],
+        );
+        if !result.is_ok_and(|out| out.status.success() && out.stdout.trim_ascii() == b"true") {
+            return Some(false);
+        }
+    }
+    roots.contains(directory).then_some(false)
 }
 
 impl PageRequest {
@@ -735,19 +953,18 @@ impl PageRequest {
         context.hash(&mut hash);
         Ok((size, format!("{:016x}", hash.finish())))
     }
-    fn matches(&self, record: &SessionRecord) -> bool {
+    fn matches(&self, record: &SessionRecord, query: &str) -> bool {
         let status = match self.status.as_str() {
             "active" => matches!(record.status.as_str(), "starting" | "running"),
             "attention" => attention(record) || record.status == "failed",
             "" | "all" => true,
             status => record.status == status,
         };
-        let query = self.query.trim().to_lowercase();
         status
             && (query.is_empty()
-                || record.summary.session_id.to_lowercase().contains(&query)
-                || record.summary.cwd.to_lowercase().contains(&query)
-                || title(record).to_lowercase().contains(&query)
+                || record.summary.session_id.to_lowercase().contains(query)
+                || record.summary.cwd.to_lowercase().contains(query)
+                || title(record).to_lowercase().contains(query)
                 || self
                     .matched_session_ids
                     .contains(&record.summary.session_id)
@@ -784,55 +1001,53 @@ impl HistoryStore {
             return Err("Invalid history cursor offset".into());
         }
         // Restore changes storage order; generated IDs retain the millisecond/counter order.
-        let mut latest: std::collections::HashMap<&str, &SessionRecord> = Default::default();
-        for record in records.iter() {
-            let conversation = record
+        fn conversation(record: &SessionRecord) -> &str {
+            record
                 .conversation_id
                 .as_deref()
-                .unwrap_or(&record.summary.session_id);
-            let head = latest.entry(conversation).or_insert(record);
-            if execution_order(record) >= execution_order(head) {
-                *head = record;
+                .unwrap_or(&record.summary.session_id)
+        }
+        let mut groups: std::collections::HashMap<&str, Vec<&SessionRecord>> = Default::default();
+        let mut matching: std::collections::HashMap<&str, &SessionRecord> = Default::default();
+        let query = request.query.trim().to_lowercase();
+        for record in records.iter() {
+            let group = conversation(record);
+            groups.entry(group).or_default().push(record);
+            if request.matches(record, &query) {
+                let result = matching.entry(group).or_insert(record);
+                if execution_order(record) >= execution_order(result) {
+                    *result = record;
+                }
             }
         }
         let mut items = records
             .iter()
             .rev()
             .filter(|record| {
-                latest[record
-                    .conversation_id
-                    .as_deref()
-                    .unwrap_or(&record.summary.session_id)]
-                .summary
-                .session_id
-                    == record.summary.session_id
+                matching
+                    .get(conversation(record))
+                    .is_some_and(|head| head.summary.session_id == record.summary.session_id)
             })
-            .filter(|record| request.matches(record))
             .skip(offset)
             .take(size + 1)
             .map(|record| {
                 let mut entry = item(record);
-                let conversation = record
-                    .conversation_id
-                    .as_deref()
-                    .unwrap_or(&record.summary.session_id);
-                let mut previous = records
+                let members = groups
+                    .get_mut(conversation(record))
+                    .expect("group indexed from the same records");
+                members.reverse();
+                members.sort_by_key(|other| std::cmp::Reverse(execution_order(other)));
+                let runs = members
                     .iter()
-                    .rev()
-                    .filter(|other| {
-                        other.summary.session_id != record.summary.session_id
-                            && other
-                                .conversation_id
-                                .as_deref()
-                                .unwrap_or(&other.summary.session_id)
-                                == conversation
-                    })
-                    .collect::<Vec<_>>();
-                previous.sort_by_key(|other| std::cmp::Reverse(execution_order(other)));
-                entry.previous_runs = previous
-                    .into_iter()
+                    .filter(|other| other.summary.session_id != record.summary.session_id)
                     .map(|other| other.summary.session_id.clone())
                     .collect();
+                if members[0].summary.session_id == record.summary.session_id {
+                    entry.previous_runs = runs;
+                } else {
+                    // Older clients migrate local metadata using only previous_runs.
+                    entry.related_runs = runs;
+                }
                 entry
             })
             .collect::<Vec<_>>();
@@ -863,6 +1078,15 @@ impl HistoryStore {
                 .filter(|receipt| receipt.delivery == "failed")
                 .count(),
             attention_sessions: records.iter().filter(|r| attention(r)).count(),
+            approval_sessions: records
+                .iter()
+                .filter(|r| {
+                    matches!(
+                        r.status.as_str(),
+                        "starting" | "running" | "needs_attention"
+                    ) && r.agent.phase == "needs_permission"
+                })
+                .count(),
             metadata_bytes: None,
             latest_deletion: self.latest_deletion_receipt()?,
         };
@@ -873,72 +1097,144 @@ impl HistoryStore {
             .map(|m| m.len());
         Ok(result)
     }
-    pub(crate) fn inbox(&self, request: PageRequest) -> Result<HistoryPage<InboxItem>, String> {
-        let (size, context) = request.validate()?;
-        let records = self.lock_records()?;
-        let revision = format!(
-            "{}:{}",
-            self.instance,
-            self.revision.load(Ordering::Acquire)
-        );
-        let offset = request.offset(&revision, &context)?;
-        let mut priority: Vec<_> = records
-            .iter()
-            .rev()
-            .flat_map(|record| {
-                record.agent.inbox.iter().rev().filter_map(move |receipt| {
-                    (matches!(receipt.kind.as_str(), "needs_permission" | "failed")
-                        && current_inbox_receipt(record, receipt))
-                    .then_some((record, receipt))
-                })
-            })
-            .collect();
-        priority.sort_by_key(|(_, receipt)| receipt.kind != "needs_permission");
-        let prioritized: std::collections::HashSet<_> = priority
-            .iter()
-            .map(|(record, receipt)| (record.summary.session_id.as_str(), receipt.id.as_str()))
-            .collect();
-        let ordinary = records
-            .iter()
-            .rev()
-            .flat_map(|record| {
-                record
-                    .agent
-                    .inbox
+    pub(crate) fn inbox(&self, request: PageRequest) -> Result<InboxPage, String> {
+        // Recheck on each page so a new nested checkout still invalidates an older cursor.
+        let mut checked = HashMap::new();
+        self.inbox_with_membership(request, |cwd, roots| {
+            inbox_worktree_member(cwd, roots, &mut checked, inbox_worktree_boundary)
+        })
+    }
+
+    fn inbox_with_membership(
+        &self,
+        request: PageRequest,
+        mut member: impl FnMut(&str, &HashSet<PathBuf>) -> bool,
+    ) -> Result<InboxPage, String> {
+        let (size, mut context) = request.validate()?;
+        let filter = request.inbox_filter.as_ref();
+        let mut checked_revision = None;
+        let repository_members =
+            if let Some(paths) = filter.and_then(|f| f.repository_paths.as_ref()) {
+                let roots = paths.iter().map(PathBuf::from).collect();
+                let records = self.lock_records()?;
+                checked_revision = Some(self.revision.load(Ordering::Acquire));
+                let directories: HashSet<_> = records
                     .iter()
-                    .filter(|entry| !entry.read)
-                    .map(move |receipt| (record, receipt))
+                    .filter(|r| r.summary.ssh.is_none() && !r.agent.inbox.is_empty())
+                    .map(|r| r.summary.cwd.clone())
+                    .collect();
+                drop(records);
+                let members: BTreeSet<_> = directories
+                    .into_iter()
+                    .filter(|cwd| member(cwd, &roots))
+                    .collect();
+                // A new nested checkout can change this page without a history write.
+                let mut hash = std::collections::hash_map::DefaultHasher::new();
+                members.hash(&mut hash);
+                context.push_str(&format!("-{:016x}", hash.finish()));
+                Some(members)
+            } else {
+                None
+            };
+        let records = self.lock_records()?;
+        let current_revision = self.revision.load(Ordering::Acquire);
+        if checked_revision.is_some_and(|checked| checked != current_revision) {
+            return Err("History cursor expired; reload history".into());
+        }
+        let revision = format!("{}:{}", self.instance, current_revision);
+        let offset = request.offset(&revision, &context)?;
+        let mut matching = Vec::new();
+        let mut unread_total = 0;
+        for record in records.iter().rev() {
+            unread_total += unread(record);
+            if let Some(filter) = filter {
+                let cwd = &record.summary.cwd;
+                if let Some(paths) = &repository_members {
+                    if record.summary.ssh.is_some() || !paths.contains(cwd) {
+                        continue;
+                    }
+                } else if let Some(project) = &filter.project {
+                    let project_key = project.trim().trim_end_matches(['/', '\\']);
+                    let cwd_key = cwd.trim().trim_end_matches(['/', '\\']);
+                    if cwd.is_empty() || cwd_key != project_key {
+                        continue;
+                    }
+                }
+            }
+            for receipt in record.agent.inbox.iter().rev() {
+                let current = current_inbox_receipt(record, receipt);
+                let pending = current && receipt.kind == "needs_permission";
+                let failed = current && receipt.kind == "failed";
+                if filter.is_some_and(|filter| filter.actionable_only) && !pending && !failed {
+                    continue;
+                }
+                if receipt.read && !pending && !filter.is_some_and(|filter| filter.include_read) {
+                    continue;
+                }
+                let priority = if pending {
+                    0
+                } else if failed
+                    || !receipt.read && receipt.kind == "failed" && record.status == "failed"
+                {
+                    1
+                } else {
+                    2
+                };
+                matching.push((priority, record, receipt, current));
+            }
+        }
+        matching.sort_by_key(|(priority, _, receipt, _)| {
+            (*priority, std::cmp::Reverse(receipt.arrival_revision))
+        });
+        let mut items: Vec<_> = matching
+            .into_iter()
+            .skip(offset)
+            .take(size + 1)
+            .map(|(_, record, receipt, current)| InboxItem {
+                session: item(record),
+                receipt: receipt.clone(),
+                current,
             })
-            .filter(|(record, receipt)| {
-                !prioritized.contains(&(record.summary.session_id.as_str(), receipt.id.as_str()))
-            });
-        let mut items =
-            priority
-                .into_iter()
-                .map(|(record, receipt)| (record, receipt, true))
-                .chain(ordinary.map(|(record, receipt)| {
-                    (record, receipt, current_inbox_receipt(record, receipt))
-                }))
-                .skip(offset)
-                .take(size + 1)
-                .map(|(record, receipt, current)| InboxItem {
-                    session: item(record),
-                    receipt: receipt.clone(),
-                    current,
-                })
-                .collect::<Vec<_>>();
+            .collect();
         let next_cursor = (items.len() > size).then(|| PageCursor {
             revision: revision.clone(),
             offset: offset + size,
             context,
         });
         items.truncate(size);
-        Ok(HistoryPage {
+        Ok(InboxPage {
             revision,
             items,
             next_cursor,
+            unread_total,
+            legacy: false,
         })
     }
+
+    pub(super) fn read_all_agent_receipts(&self, snapshot: &str) -> Result<usize, String> {
+        let mut records = self.lock_records()?;
+        let (instance, revision) = snapshot.split_once(':').ok_or("Invalid inbox snapshot")?;
+        let cutoff = revision
+            .parse::<u64>()
+            .map_err(|_| "Invalid inbox snapshot")?;
+        if instance != self.instance || cutoff > self.revision.load(Ordering::Acquire) {
+            return Err("Inbox snapshot expired; reload the inbox".into());
+        }
+        let mut next = records.clone();
+        let mut marked = 0;
+        for receipt in next.iter_mut().flat_map(|record| &mut record.agent.inbox) {
+            if !receipt.read && receipt.arrival_revision <= cutoff {
+                receipt.mark_read();
+                marked += 1;
+            }
+        }
+        if marked > 0 {
+            self.save_locked(&next)?;
+            *records = next;
+        }
+        Ok(marked)
+    }
+
     pub(crate) fn next_attention(&self, current: Option<&str>) -> Result<Option<String>, String> {
         let records = self.lock_records()?;
         let priority = |record: &&SessionRecord| {
@@ -1230,8 +1526,19 @@ struct DeleteFile {
 #[serde(deny_unknown_fields)]
 struct DeleteTarget {
     id: String,
-    location: ArchiveLocation,
+    location: DeleteLocation,
     files: Vec<DeleteFile>,
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum DeleteLocation {
+    Archive(ArchiveLocation),
+    Hot(HotDeleteLocation),
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum HotDeleteLocation {
+    Hot,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1543,6 +1850,31 @@ fn delete_path(root: &Path, dir: &Path, id: &str, role: &DeleteRole) -> PathBuf 
         DeleteRole::Frame => root.join(format!("{id}.frame.json")),
     }
 }
+fn validate_orphan_archive_shard(
+    dir: &Path,
+    id: &str,
+    shard: Option<&(File, FileProof)>,
+) -> Result<bool, String> {
+    match fs::symlink_metadata(dir.join(format!("{id}.index.json"))) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return Err("Unsafe deletion file".into()),
+    }
+    let Some((file, stamp)) = shard else {
+        return Ok(false);
+    };
+    if stamp.length > MAX_SESSION_HISTORY_BYTES {
+        return Err("Unsafe deletion file".into());
+    }
+    let orphan: SessionRecord =
+        serde_json::from_reader(file.take(stamp.length + 1)).map_err(|_| "Unsafe deletion file")?;
+    if orphan.summary.session_id != id
+        || !archive_terminal(&orphan)
+        || proof(file, Some(&DeleteRole::Shard))? != *stamp
+    {
+        return Err("Unsafe deletion file".into());
+    }
+    Ok(true)
+}
 fn staged_path(stage: &Path, id: &str, role: &DeleteRole) -> PathBuf {
     stage.join(match role {
         DeleteRole::Shard => format!("{id}.json"),
@@ -1713,22 +2045,35 @@ impl HistoryStore {
         id: &str,
         claims: &std::collections::HashSet<String>,
         active: &std::collections::HashSet<String>,
+        include_hot: bool,
     ) -> Result<(DeleteTarget, u64), String> {
-        if records.iter().any(|r| r.summary.session_id == id) {
-            return Err("Session is not archived".into());
-        }
-        let record = self
-            .archive_record(id)
-            .map_err(|_| "Unknown or unavailable archived session")?;
+        let (record, location) =
+            if let Some(record) = records.iter().find(|r| r.summary.session_id == id) {
+                if !include_hot {
+                    return Err("Session is not archived".into());
+                }
+                (record.clone(), DeleteLocation::Hot(HotDeleteLocation::Hot))
+            } else {
+                let record = self
+                    .archive_record(id)
+                    .map_err(|_| "Unknown or unavailable archived session")?;
+                let location = archive_read(&dir.join(format!("{id}.index.json")), 4096)?;
+                (record, DeleteLocation::Archive(location))
+            };
         eligible(&record, claims, active)?;
         // The owner can exit after writing output and before committing terminal history.
         let recovered = record.status == "needs_attention"
             && record.reason.as_deref() == Some(OWNER_RESTART_REASON);
-        let location: ArchiveLocation = archive_read(&dir.join(format!("{id}.index.json")), 4096)?;
         let mut files = Vec::new();
         for role in [DeleteRole::Shard, DeleteRole::Log, DeleteRole::Frame] {
             let path = delete_path(&self.root, dir, id, &role);
             let data = deletion_file(&path, &role)?;
+            if matches!(location, DeleteLocation::Hot(_))
+                && matches!(role, DeleteRole::Shard)
+                && validate_orphan_archive_shard(dir, id, data.as_ref())?
+            {
+                return Err("Session archive needs preparation".into());
+            }
             if matches!(role, DeleteRole::Frame) && data.is_some() {
                 let frame: super::TerminalFrame =
                     archive_read(&path, 64 * 1024 * 1024).map_err(|_| "Unsafe deletion file")?;
@@ -1769,11 +2114,30 @@ impl HistoryStore {
         active: &std::collections::HashSet<String>,
         validate_only: bool,
     ) -> Result<serde_json::Value, String> {
+        self.preview_deletion(ids, claims, active, validate_only, false)
+    }
+    pub(crate) fn preview_project_deletion(
+        &self,
+        ids: &[String],
+        claims: &std::collections::HashSet<String>,
+        active: &std::collections::HashSet<String>,
+        validate_only: bool,
+    ) -> Result<serde_json::Value, String> {
+        self.preview_deletion(ids, claims, active, validate_only, true)
+    }
+    fn preview_deletion(
+        &self,
+        ids: &[String],
+        claims: &std::collections::HashSet<String>,
+        active: &std::collections::HashSet<String>,
+        validate_only: bool,
+        include_hot: bool,
+    ) -> Result<serde_json::Value, String> {
         if ids.is_empty() || ids.len() > 20 || ids.iter().any(|id| !archive_id(id)) {
             return Err("Invalid deletion selection".into());
         }
         let records = self.lock_records()?;
-        let dir = self.archive_directory(false)?;
+        let dir = self.archive_directory(include_hot)?;
         let (parent_directory, root_directory, archive_directory) =
             self.deletion_directories(&dir)?;
         let root = self.archive_root(&dir)?;
@@ -1783,12 +2147,16 @@ impl HistoryStore {
             if targets.iter().any(|t: &DeleteTarget| t.id == *id) {
                 continue;
             }
-            let (target, time) = self.deletion_target(&records, &dir, id, claims, active)?;
+            let (target, time) =
+                self.deletion_target(&records, &dir, id, claims, active, include_hot)?;
             targets.push(target);
             times.push(time);
         }
         if validate_only {
             return Ok(serde_json::Value::Null);
+        }
+        if include_hot && !dir.join("root.json").exists() {
+            archive_json(&dir.join("root.json"), &root, 4096)?;
         }
         let bytes = targets
             .iter()
@@ -1907,9 +2275,9 @@ impl HistoryStore {
         for target in &p.targets {
             if !archive_id(&target.id)
                 || !seen.insert(&target.id)
-                || target.location.slot >= 100
-                || target.location.page >= 10_000
-                || target.location.page * 100 + target.location.slot >= txn.root.slots
+                || matches!(&target.location, DeleteLocation::Archive(location)
+                    if location.slot >= 100 || location.page >= 10_000
+                        || location.page * 100 + location.slot >= txn.root.slots)
                 || target.files.len() != 3
             {
                 return Err("Invalid deletion transaction".into());
@@ -1923,10 +2291,13 @@ impl HistoryStore {
                 if std::mem::discriminant(&file.role) != std::mem::discriminant(&role)
                     || file.proof.as_ref().is_some_and(|p| p.links != 1)
                     || (matches!(role, DeleteRole::Shard)
-                        && file
-                            .proof
-                            .as_ref()
-                            .is_none_or(|p| p.length > MAX_SESSION_HISTORY_BYTES))
+                        && match target.location {
+                            DeleteLocation::Archive(_) => file
+                                .proof
+                                .as_ref()
+                                .is_none_or(|p| p.length > MAX_SESSION_HISTORY_BYTES),
+                            DeleteLocation::Hot(_) => file.proof.is_some(),
+                        })
                 {
                     return Err("Invalid deletion transaction".into());
                 }
@@ -1973,7 +2344,14 @@ impl HistoryStore {
         let mut held = Vec::new();
         for target in &preview.targets {
             let (current, _) = self
-                .deletion_target(&records, &dir, &target.id, claims, active)
+                .deletion_target(
+                    &records,
+                    &dir,
+                    &target.id,
+                    claims,
+                    active,
+                    matches!(target.location, DeleteLocation::Hot(_)),
+                )
                 .map_err(|e| {
                     if matches!(
                         e.as_str(),
@@ -1986,6 +2364,9 @@ impl HistoryStore {
                         DELETE_EXPIRED.into()
                     }
                 })?;
+            if target.location != current.location {
+                return Err(DELETE_EXPIRED.into());
+            }
             for (expected, current) in target.files.iter().zip(current.files) {
                 if expected.proof != current.proof {
                     return Err(DELETE_EXPIRED.into());
@@ -2000,7 +2381,13 @@ impl HistoryStore {
         }
         root.count = root
             .count
-            .checked_sub(preview.targets.len())
+            .checked_sub(
+                preview
+                    .targets
+                    .iter()
+                    .filter(|target| matches!(target.location, DeleteLocation::Archive(_)))
+                    .count(),
+            )
             .ok_or("Invalid deletion transaction")?;
         root.revision = root
             .revision
@@ -2088,6 +2475,14 @@ impl HistoryStore {
         // Membership removal is committed only after every existing owned source is staged.
         let committed = self.archive_root(dir)?.revision == txn.root.revision;
         for target in &txn.preview.targets {
+            if !committed
+                && matches!(target.location, DeleteLocation::Hot(_))
+                && !records.iter().any(|record| {
+                    record.summary.session_id == target.id && archive_terminal(record)
+                })
+            {
+                return Err(DELETE_EXPIRED.into());
+            }
             for file in &target.files {
                 let from = delete_path(&self.root, dir, &target.id, &file.role);
                 let to = staged_path(&stage, &target.id, &file.role);
@@ -2138,22 +2533,25 @@ impl HistoryStore {
             .filter(|r| !ids.contains(r.summary.session_id.as_str()))
             .cloned()
             .collect::<Vec<_>>();
-        let hot = serde_json::to_vec_pretty(&updated).map_err(|_| DELETE_STORAGE)?;
+        let hot = serde_json::to_vec(&updated).map_err(|_| DELETE_STORAGE)?;
         if hot.len() as u64 > MAX_SESSION_HISTORY_BYTES {
             return Err(DELETE_STORAGE.into());
         }
         for target in &txn.preview.targets {
-            let path = dir.join(format!("page-{}.json", target.location.page));
+            let DeleteLocation::Archive(location) = &target.location else {
+                continue;
+            };
+            let path = dir.join(format!("page-{}.json", location.page));
             let mut page: Vec<Option<ArchiveEntry>> = archive_read(&path, ARCHIVE_PAGE_BYTES)?;
             if page.len() > 100
-                || target.location.slot >= page.len()
-                || page[target.location.slot]
+                || location.slot >= page.len()
+                || page[location.slot]
                     .as_ref()
                     .is_some_and(|e| e.item.summary.session_id != target.id)
             {
                 return Err("Invalid deletion transaction".into());
             }
-            page[target.location.slot] = None;
+            page[location.slot] = None;
             archive_json(&path, &page, ARCHIVE_PAGE_BYTES)?;
             let index = dir.join(format!("{}.index.json", target.id));
             if fs::symlink_metadata(&index).is_ok() {
@@ -2234,7 +2632,7 @@ struct ArchiveRoot {
     count: usize,
     revision: u64,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ArchiveLocation {
     page: usize,
@@ -2509,8 +2907,7 @@ impl HistoryStore {
         if restore {
             updated.push(record.clone());
         }
-        let hot =
-            serde_json::to_vec_pretty(&updated).map_err(|_| "Cannot encode session history")?;
+        let hot = serde_json::to_vec(&updated).map_err(|_| "Cannot encode session history")?;
         if hot.len() as u64 > MAX_SESSION_HISTORY_BYTES
             || (restore && !fits_hot_history(&updated, hot.len()))
         {
@@ -2557,7 +2954,10 @@ impl HistoryStore {
             if root.slots == 1_000_000 {
                 return Err("Archive manifest capacity reached".into());
             }
-            archive_atomic(&dir.join(format!("{id}.json")), &bytes)?;
+            let shard = dir.join(format!("{id}.json"));
+            let existing = deletion_file(&shard, &DeleteRole::Shard)?;
+            validate_orphan_archive_shard(&dir, id, existing.as_ref())?;
+            archive_atomic(&shard, &bytes)?;
             Self::archive_fault("shard_sync", fault)?;
             root.slots += 1;
             root.count += 1;
@@ -2599,8 +2999,7 @@ impl HistoryStore {
         updated: &[SessionRecord],
         fault: &str,
     ) -> Result<(), String> {
-        let hot =
-            serde_json::to_vec_pretty(updated).map_err(|_| "Cannot encode session history")?;
+        let hot = serde_json::to_vec(updated).map_err(|_| "Cannot encode session history")?;
         if hot.len() as u64 > MAX_SESSION_HISTORY_BYTES {
             return Err(
                 "Session history exceeds 32 MiB; archive more sessions before restoring".into(),
@@ -3085,6 +3484,165 @@ mod tests {
         assert_eq!(deleted, ["s-00000"]);
         assert!(history.get("s-00001").is_ok());
     }
+    #[test]
+    fn project_deletion_batch_preserves_unselected_sessions() {
+        let fixture = retention_fixture(17, 1);
+        let history = &fixture.history;
+        let ids: Vec<_> = (0..16).map(|index| format!("s-{index:05}")).collect();
+        let preview = history
+            .preview_archive_deletion(&ids, &Default::default(), &Default::default(), false)
+            .unwrap();
+        let token = preview["preview_id"].as_str().unwrap();
+        for _ in 0..2 {
+            let result = history
+                .delete_result(token, &Default::default(), &Default::default())
+                .unwrap();
+            assert!(result.complete);
+            assert_eq!(result.deleted_ids, ids);
+        }
+        let reopened = HistoryStore::open(history.root.clone()).unwrap();
+        for id in &ids {
+            assert!(reopened.get(id).is_err());
+            assert!(!history.log_path(id).exists());
+            assert!(!history.root.join(format!("{id}.frame.json")).exists());
+        }
+        assert_fixture_intact(&fixture, &["s-00016", "s-00017"]);
+    }
+    #[test]
+    fn deletion_inventory_keeps_each_run_in_its_own_project() {
+        let fixture = retention_fixture(0, 2);
+        let history = &fixture.history;
+        {
+            let mut records = history.records.lock().unwrap();
+            records[0].conversation_id = Some("s-00000".into());
+            records[1].conversation_id = Some("s-00000".into());
+            records[0].summary.cwd = "/project/target".into();
+            records[1].summary.cwd = "/project/other".into();
+        }
+        assert_eq!(history.page(Default::default()).unwrap().items.len(), 1);
+        let rows = deletion_history_items(&history.list().unwrap(), "/project/target/", false);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].summary.session_id, "s-00000");
+        assert_eq!(rows[0].summary.cwd, "/project/target");
+        assert!(rows.iter().all(|row| row.previous_runs.is_empty()));
+        assert_eq!(
+            deletion_project_path("C:/", true),
+            deletion_project_path("C:\\", true)
+        );
+        assert_ne!(
+            deletion_project_path("C:/", true),
+            deletion_project_path("C:", true)
+        );
+        assert_ne!(
+            deletion_project_path("/repo\\", false),
+            deletion_project_path("/repo", false)
+        );
+    }
+    #[test]
+    fn project_deletion_removes_ended_hot_sessions_without_archiving_them() {
+        let fixture = retention_fixture(0, 17);
+        let history = &fixture.history;
+        let ids: Vec<_> = (0..16).map(|index| format!("s-{index:05}")).collect();
+        let none = Default::default();
+        let mut active = std::collections::HashSet::from([ids[0].clone()]);
+        assert_eq!(
+            history
+                .preview_project_deletion(&ids, &none, &active, true)
+                .unwrap_err(),
+            "Session is still finalizing"
+        );
+        active.clear();
+        let preview = history
+            .preview_project_deletion(&ids, &none, &active, false)
+            .unwrap();
+        let token = preview["preview_id"].as_str().unwrap();
+        let result = history.delete_result(token, &none, &none).unwrap();
+        assert!(result.complete);
+        assert_eq!(result.deleted_ids, ids);
+        let recovered = HistoryStore::open(history.root.clone()).unwrap();
+        let root = recovered
+            .archive_root(&history.root.join("archive"))
+            .unwrap();
+        assert_eq!((root.slots, root.count), (0, 0));
+        for id in &ids {
+            assert!(recovered.get(id).is_err());
+            assert!(!history.log_path(id).exists());
+        }
+        assert_fixture_intact(&fixture, &["s-00016"]);
+    }
+    #[test]
+    fn project_deletion_replays_mixed_hot_and_archive_after_interruption() {
+        let fixture = retention_fixture(2, 2);
+        let history = &fixture.history;
+        let ids = ["s-00000".into(), "s-00002".into()];
+        let none = Default::default();
+        let preview = history
+            .preview_project_deletion(&ids, &none, &none, false)
+            .unwrap();
+        let token = preview["preview_id"].as_str().unwrap();
+        assert!(history
+            .delete_with_fault(token, &none, &none, "manifest_sync")
+            .is_err());
+        let recovered = HistoryStore::open(history.root.clone()).unwrap();
+        let result = recovered.delete_result(token, &none, &none).unwrap();
+        assert!(result.complete);
+        assert_eq!(result.deleted_ids, ids);
+        assert_fixture_intact(&fixture, &["s-00001", "s-00003"]);
+    }
+    #[test]
+    fn project_deletion_requests_archival_preparation_for_a_safe_orphan_shard() {
+        let fixture = retention_fixture(0, 1);
+        let history = &fixture.history;
+        let ids = ["s-00000".to_owned()];
+        let none = Default::default();
+        assert_eq!(
+            history
+                .archive_with_fault(&ids[0], "shard_sync")
+                .unwrap_err(),
+            "Injected archive fault: shard_sync"
+        );
+        assert_eq!(
+            history
+                .preview_project_deletion(&ids, &none, &none, true)
+                .unwrap_err(),
+            "Session archive needs preparation"
+        );
+        let shard = history
+            .root
+            .join("archive")
+            .join(format!("{}.json", ids[0]));
+        let original = fs::read(&shard).unwrap();
+        let mut unrelated: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        unrelated["summary"]["session_id"] = "s-unrelated".into();
+        for invalid in [
+            b"broken json".to_vec(),
+            serde_json::to_vec(&unrelated).unwrap(),
+        ] {
+            fs::write(&shard, &invalid).unwrap();
+            assert_eq!(
+                history
+                    .preview_project_deletion(&ids, &none, &none, true)
+                    .unwrap_err(),
+                "Unsafe deletion file"
+            );
+            assert_eq!(fs::read(&shard).unwrap(), invalid);
+            assert_eq!(
+                archive_one(history, &ids[0]).unwrap_err(),
+                "Unsafe deletion file"
+            );
+            assert_eq!(fs::read(&shard).unwrap(), invalid);
+        }
+        fs::write(&shard, original).unwrap();
+        archive_one(history, &ids[0]).unwrap();
+        let preview = history
+            .preview_archive_deletion(&ids, &none, &none, false)
+            .unwrap();
+        let result = history
+            .delete_result(preview["preview_id"].as_str().unwrap(), &none, &none)
+            .unwrap();
+        assert!(result.complete);
+        assert_eq!(result.deleted_ids, ids);
+    }
     fn assert_fixture_intact(fixture: &RetentionFixture, ids: &[&str]) {
         for id in ids {
             assert!(
@@ -3262,6 +3820,7 @@ mod tests {
                 (3, "failed", true),
             ] {
                 records[index].agent.inbox.push(agent_events::AgentReceipt {
+                    arrival_revision: 0,
                     permission_key: None,
                     id: format!("r-{index}"),
                     revision: 1,
@@ -3399,6 +3958,7 @@ mod tests {
                     record.notification_pending = true;
                 } else {
                     record.agent.inbox.push(agent_events::AgentReceipt {
+                        arrival_revision: 0,
                         permission_key: None,
                         id: "r-race".into(),
                         revision: 1,
@@ -4303,6 +4863,7 @@ mod tests {
         for (delivery, read) in [("sent", false), ("pending", true), ("failed", true)] {
             let mut record = original.clone();
             record.agent.inbox.push(agent_events::AgentReceipt {
+                arrival_revision: 0,
                 permission_key: None,
                 id: "receipt".into(),
                 revision: 1,
@@ -5094,6 +5655,188 @@ mod tests {
     }
 
     #[test]
+    fn history_search_returns_an_older_matching_execution_when_the_group_head_does_not_match() {
+        let history = archive_fixture(5);
+        {
+            let mut records = history.records.lock().unwrap();
+            records[0].summary.cwd = "/older-worktree".into();
+            records[1].summary.cwd = "/newer-worktree".into();
+            records[1].conversation_id = Some("s-00000".into());
+            records[0].status = "failed".into();
+            records[2].status = "failed".into();
+            records[3].conversation_id = Some("s-00002".into());
+            records[4].conversation_id = Some("s-00002".into());
+            history.save_locked(&records).unwrap();
+        }
+        for query in ["s-00000", "older-worktree"] {
+            let page = history
+                .page(PageRequest {
+                    query: query.into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(page.items.len(), 1, "{query}");
+            assert_eq!(page.items[0].summary.session_id, "s-00000");
+            assert!(
+                page.items[0].previous_runs.is_empty(),
+                "legacy clients migrate only these IDs"
+            );
+            assert_eq!(page.items[0].related_runs, ["s-00001"]);
+        }
+        let page = history.page(PageRequest::default()).unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert!(page.items.iter().all(|item| item.related_runs.is_empty()));
+        assert_eq!(page.items[0].previous_runs, ["s-00003", "s-00002"]);
+        assert_eq!(page.items[1].previous_runs, ["s-00000"]);
+        let request = PageRequest {
+            page_size: Some(1),
+            status: "failed".into(),
+            ..Default::default()
+        };
+        let first = history.page(request.clone()).unwrap();
+        assert_eq!(first.items[0].summary.session_id, "s-00002");
+        assert_eq!(first.items[0].related_runs, ["s-00004", "s-00003"]);
+        let second = history
+            .page(PageRequest {
+                cursor: first.next_cursor,
+                ..request
+            })
+            .unwrap();
+        assert_eq!(second.items[0].summary.session_id, "s-00000");
+        assert!(second.items[0].previous_runs.is_empty());
+        assert_eq!(second.items[0].related_runs, ["s-00001"]);
+        assert!(second.next_cursor.is_none());
+        fs::remove_dir_all(history.root).unwrap();
+    }
+
+    #[test]
+    fn reopen_ignores_legacy_same_lineage_terminals_that_changed_bindings() {
+        let history = archive_fixture(3);
+        let launch: crate::AgentLaunch = serde_json::from_str(include_str!(
+            "../../tests/fixtures/picked-codex-launch.json"
+        ))
+        .unwrap();
+        {
+            let mut records = history.records.lock().unwrap();
+            for record in records.iter_mut() {
+                record.summary.cwd = history.root.to_string_lossy().into();
+                record.summary.launch = Some(launch.clone());
+                record.conversation_id = Some("s-00000".into());
+            }
+            records[2].started_at = u64::MAX;
+            records[2].summary.launch.as_mut().unwrap().extra_args =
+                "--model from-another-connection".into();
+            history.save_locked(&records).unwrap();
+        }
+        assert_eq!(
+            history
+                .latest_terminal("s-00000")
+                .unwrap()
+                .summary
+                .session_id,
+            "s-00001"
+        );
+        assert_eq!(
+            history
+                .latest_terminal("s-00002")
+                .unwrap()
+                .summary
+                .session_id,
+            "s-00002"
+        );
+        fs::remove_dir_all(history.root).unwrap();
+    }
+
+    #[test]
+    fn reopen_stays_on_original_native_thread_after_a_legacy_same_model_new_run() {
+        let history = archive_fixture(3);
+        let launch: crate::AgentLaunch = serde_json::from_str(include_str!(
+            "../../tests/fixtures/picked-codex-launch.json"
+        ))
+        .unwrap();
+        {
+            let mut records = history.records.lock().unwrap();
+            for record in records.iter_mut() {
+                record.summary.cwd = history.root.to_string_lossy().into();
+                record.summary.launch = Some(launch.clone());
+                record.conversation_id = Some("s-00000".into());
+                record.agent.generation = "fixture".into();
+                record.agent.agent_session_id = Some("00000000-0000-4000-8000-000000000001".into());
+            }
+            records[2].started_at = u64::MAX;
+            records[2].agent.agent_session_id = Some("00000000-0000-4000-8000-000000000002".into());
+            history.save_locked(&records).unwrap();
+        }
+        assert_eq!(
+            history
+                .latest_terminal("s-00000")
+                .unwrap()
+                .summary
+                .session_id,
+            "s-00001"
+        );
+        assert_eq!(
+            history
+                .latest_terminal("s-00002")
+                .unwrap()
+                .summary
+                .session_id,
+            "s-00002"
+        );
+        fs::remove_dir_all(history.root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interactive_new_agent_detaches_even_when_model_and_connection_match() {
+        let history = archive_fixture(2);
+        let launch: crate::AgentLaunch = serde_json::from_str(include_str!(
+            "../../tests/fixtures/picked-codex-launch.json"
+        ))
+        .unwrap();
+        {
+            let mut records = history.records.lock().unwrap();
+            for record in records.iter_mut() {
+                record.summary.cwd = history.root.to_string_lossy().into();
+                record.summary.launch = Some(launch.clone());
+                record.conversation_id = Some("s-00000".into());
+            }
+            history.save_locked(&records).unwrap();
+        }
+        history
+            .record_interactive_launch("s-00001", &history.root, &launch, false)
+            .unwrap();
+        assert_eq!(
+            history
+                .latest_terminal("s-00000")
+                .unwrap()
+                .summary
+                .session_id,
+            "s-00001"
+        );
+        history
+            .record_interactive_launch("s-00001", &history.root, &launch, true)
+            .unwrap();
+        assert_eq!(
+            history
+                .latest_terminal("s-00000")
+                .unwrap()
+                .summary
+                .session_id,
+            "s-00000"
+        );
+        assert_eq!(
+            history
+                .latest_terminal("s-00001")
+                .unwrap()
+                .summary
+                .session_id,
+            "s-00001"
+        );
+        fs::remove_dir_all(history.root).unwrap();
+    }
+
+    #[test]
     fn terminal_reopen_uses_latest_execution_and_never_replays_custom_commands() {
         let history = archive_fixture(3);
         {
@@ -5185,6 +5928,48 @@ mod tests {
             })
             .collect();
         store
+    }
+    #[test]
+    fn hot_history_saves_compact_json_across_concurrent_sessions_and_reopens_legacy_data() {
+        for concurrency in [1, 8, 16] {
+            let legacy = store(1_000);
+            let pretty = serde_json::to_vec_pretty(&*legacy.lock_records().unwrap()).unwrap();
+            fs::write(legacy.records_path(), &pretty).unwrap();
+            let history = HistoryStore::open(legacy.root.clone()).unwrap();
+            let started = Instant::now();
+            std::thread::scope(|scope| {
+                for index in 0..concurrency {
+                    let history = &history;
+                    scope.spawn(move || {
+                        for revision in 1..=2 {
+                            let mut records = history.lock_records().unwrap();
+                            records[index].reason = Some(format!("fixture {revision}"));
+                            history.save_locked(&records).unwrap();
+                        }
+                    });
+                }
+            });
+            let saved = fs::read(history.records_path()).unwrap();
+            let restored = HistoryStore::open(legacy.root.clone()).unwrap();
+            let records = restored.lock_records().unwrap();
+            assert!(records[..concurrency]
+                .iter()
+                .all(|r| r.reason.as_deref() == Some("fixture 2")));
+            let backup = fs::read(legacy.root.join("sessions.json.bak")).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Vec<SessionRecord>>(&backup)
+                    .unwrap()
+                    .len(),
+                1_000
+            );
+            eprintln!(
+                "history fixture: sessions={concurrency}, legacy_bytes={}, saved_bytes={}, backup_bytes={}, elapsed_ms={}",
+                pretty.len(), saved.len(), backup.len(), started.elapsed().as_millis()
+            );
+            assert_eq!(saved, serde_json::to_vec(&*records).unwrap());
+            assert!(saved.len() < pretty.len());
+            fs::remove_dir_all(legacy.root.parent().unwrap()).unwrap();
+        }
     }
     #[test]
     fn history_pages_cover_empty_single_boundaries_and_ten_thousand_without_inbox() {
@@ -5382,12 +6167,13 @@ mod tests {
             let mut records = store.records.lock().unwrap();
             records[0].agent.inbox = (0..101)
                 .map(|index| agent_events::AgentReceipt {
+                    arrival_revision: 0,
                     permission_key: None,
                     id: format!("r-{index}"),
                     revision: 1,
                     turn_id: "turn".into(),
                     kind: "response_finished".into(),
-                    delivery: if index == 100 { "failed" } else { "sent" }.into(),
+                    delivery: if index == 0 { "failed" } else { "sent" }.into(),
                     read: false,
                     error: None,
                 })
@@ -5413,6 +6199,7 @@ mod tests {
             record.agent.integration = "connected".into();
             record.agent.phase = "needs_permission".into();
             record.agent.inbox.push(agent_events::AgentReceipt {
+                arrival_revision: 0,
                 permission_key: None,
                 id: "permission".into(),
                 revision: 1,
@@ -5495,6 +6282,7 @@ mod tests {
             let mut records = history.records.lock().unwrap();
             for record in records.iter_mut() {
                 record.agent.inbox.push(agent_events::AgentReceipt {
+                    arrival_revision: 0,
                     permission_key: None,
                     id: "response".into(),
                     revision: 1,
@@ -5549,6 +6337,7 @@ mod tests {
             records[0].agent.integration = "connected".into();
             records[0].agent.phase = "needs_permission".into();
             records[1].agent.inbox.push(agent_events::AgentReceipt {
+                arrival_revision: 0,
                 permission_key: None,
                 id: "response".into(),
                 revision: 1,
@@ -5567,7 +6356,7 @@ mod tests {
         fs::remove_dir_all(store.root).unwrap();
     }
     #[test]
-    fn inbox_current_receipt_excludes_previous_turn_and_read_current_receipt() {
+    fn inbox_keeps_a_read_pending_approval_and_excludes_previous_turn_from_priority() {
         let store = store(1);
         {
             let mut records = store.records.lock().unwrap();
@@ -5580,6 +6369,7 @@ mod tests {
             record.agent.revision = 2;
             for (turn, revision) in [("old", 1), ("new", 2)] {
                 record.agent.inbox.push(agent_events::AgentReceipt {
+                    arrival_revision: 0,
                     permission_key: None,
                     id: format!("generation:{turn}:PermissionRequest:{revision}"),
                     turn_id: turn.into(),
@@ -5597,14 +6387,18 @@ mod tests {
         assert_eq!(page["items"][1]["current"], false);
         store.records.lock().unwrap()[0].agent.inbox[1].read = true;
         let page = serde_json::to_value(store.inbox(Default::default()).unwrap()).unwrap();
-        assert_eq!(page["items"].as_array().unwrap().len(), 1);
-        assert_eq!(page["items"][0]["current"], false);
+        assert_eq!(page["items"].as_array().unwrap().len(), 2);
+        assert_eq!(page["unread_total"], 1);
+        assert_eq!(page["items"][0]["current"], true);
+        assert_eq!(page["items"][0]["receipt"]["read"], true);
+        assert_eq!(page["items"][1]["current"], false);
         fs::remove_dir_all(store.root).unwrap();
     }
     #[test]
     fn inbox_current_receipt_uses_latest_permission_and_prioritizes_before_paging() {
         let store = store(2);
         let notice = |revision, kind: &str| agent_events::AgentReceipt {
+            arrival_revision: 0,
             permission_key: None,
             id: format!("generation:turn:{kind}:{revision}"),
             turn_id: "turn".into(),
@@ -5645,9 +6439,346 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(last.items.len(), 1);
+        assert_eq!(last.items.len(), 2);
         let value = serde_json::to_value(last).unwrap();
         assert_eq!(value["items"][0]["current"], false);
+        fs::remove_dir_all(store.root).unwrap();
+    }
+    #[test]
+    fn inbox_repository_filter_includes_verified_subdirectories_before_paging() {
+        let store = store(6);
+        let repo = store.root.join("worktree");
+        let nested = repo.join("vendor/other");
+        let sibling = store.root.join("worktree-other");
+        let git_init = |dir: &Path| {
+            fs::create_dir_all(dir).unwrap();
+            assert!(std::process::Command::new("git")
+                .args(["init", "--quiet"])
+                .arg(dir)
+                .status()
+                .unwrap()
+                .success());
+        };
+        git_init(&repo);
+        git_init(&nested);
+        git_init(&sibling);
+        let subdir = repo.join("services/api");
+        fs::create_dir_all(&subdir).unwrap();
+        let paths = [
+            &repo,
+            &subdir,
+            &nested,
+            &sibling,
+            &repo.join("missing"),
+            &repo.join(".git/objects"),
+        ];
+        for (index, record) in store.records.lock().unwrap().iter_mut().enumerate() {
+            record.summary.cwd = paths[index].to_str().unwrap().into();
+            record.agent.inbox.push(agent_events::AgentReceipt {
+                id: format!("receipt-{index}"),
+                revision: 1,
+                arrival_revision: index as u64 + 1,
+                turn_id: "turn".into(),
+                kind: "response_finished".into(),
+                permission_key: None,
+                delivery: "accepted".into(),
+                read: false,
+                error: None,
+            });
+        }
+        let mut request = PageRequest {
+            page_size: Some(1),
+            inbox_filter: Some(InboxFilter {
+                repository_paths: Some(vec![repo.canonicalize().unwrap().to_str().unwrap().into()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let first = store.inbox(request.clone()).unwrap();
+        assert_eq!(first.unread_total, 6);
+        assert_eq!(first.items.len(), 1);
+        assert_eq!(first.items[0].session.summary.cwd, subdir.to_str().unwrap());
+        request.cursor = Some(first.next_cursor.unwrap());
+        let last = store.inbox(request.clone()).unwrap();
+        assert_eq!(last.items[0].session.summary.cwd, repo.to_str().unwrap());
+        assert!(last.next_cursor.is_none());
+        git_init(&subdir);
+        assert!(store
+            .inbox(request.clone())
+            .unwrap_err()
+            .contains("cursor expired"));
+        request.cursor = None;
+        assert_eq!(
+            store.inbox(request).unwrap().items[0].session.summary.cwd,
+            repo.to_str().unwrap()
+        );
+        let fixture = repo.join("fixtures/git-format");
+        fs::create_dir_all(fixture.join("objects")).unwrap();
+        fs::write(fixture.join("HEAD"), "sample fixture").unwrap();
+        let roots = HashSet::from([repo.canonicalize().unwrap()]);
+        assert!(inbox_worktree_member(
+            fixture.to_str().unwrap(),
+            &roots,
+            &mut HashMap::new(),
+            inbox_worktree_boundary
+        ));
+        let bare = repo.join("backup.git");
+        assert!(std::process::Command::new("git")
+            .args(["init", "--quiet", "--bare"])
+            .arg(&bare)
+            .status()
+            .unwrap()
+            .success());
+        assert!(!inbox_worktree_member(
+            bare.join("objects").to_str().unwrap(),
+            &roots,
+            &mut HashMap::new(),
+            inbox_worktree_boundary,
+        ));
+        fs::remove_dir_all(store.root).unwrap();
+    }
+
+    #[test]
+    fn inbox_repository_membership_reuses_nearest_ancestor_probes_per_request() {
+        let store = store(0);
+        let repo = store.root.join("worktree");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let parent = repo.join("services/region/team");
+        let directories: Vec<_> = (0..64)
+            .map(|i| parent.join(format!("project-{i}")))
+            .collect();
+        for cwd in &directories {
+            fs::create_dir_all(cwd).unwrap();
+        }
+        let roots = HashSet::from([repo.canonicalize().unwrap()]);
+        let measure = |reuse: bool| {
+            let timer = Instant::now();
+            let mut checked = HashMap::new();
+            let mut probes = 0;
+            for cwd in &directories {
+                if !reuse {
+                    checked.clear();
+                }
+                assert!(inbox_worktree_member(
+                    cwd.to_str().unwrap(),
+                    &roots,
+                    &mut checked,
+                    |path, roots| {
+                        probes += 1;
+                        inbox_worktree_boundary(path, roots)
+                    }
+                ));
+            }
+            (probes, timer.elapsed())
+        };
+        let (uncached, before) = measure(false);
+        let (cached, after) = measure(true);
+        eprintln!("inbox membership: {uncached} → {cached} probes; {before:?} → {after:?}");
+        assert_eq!(uncached, 64 * 5);
+        assert_eq!(cached, 64 + 4);
+        fs::remove_dir_all(store.root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inbox_repository_includes_verified_checkout_with_linked_git_metadata() {
+        let store = store(0);
+        let repo = store.root.join("worktree");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .arg(&repo)
+            .status()
+            .unwrap()
+            .success());
+        let metadata = store.root.join("git-metadata");
+        fs::rename(repo.join(".git"), &metadata).unwrap();
+        std::os::unix::fs::symlink(&metadata, repo.join(".git")).unwrap();
+        let git = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(["rev-parse", "--show-toplevel"])
+            .output()
+            .unwrap();
+        assert!(git.status.success());
+        let roots = HashSet::from(
+            [PathBuf::from(String::from_utf8(git.stdout).unwrap().trim())
+                .canonicalize()
+                .unwrap()],
+        );
+        let child = repo.join("src");
+        assert!(inbox_worktree_member(
+            child.to_str().unwrap(),
+            &roots,
+            &mut HashMap::new(),
+            inbox_worktree_boundary
+        ));
+        fs::rename(&metadata, store.root.join("moved")).unwrap();
+        assert!(!inbox_worktree_member(
+            child.to_str().unwrap(),
+            &roots,
+            &mut HashMap::new(),
+            inbox_worktree_boundary
+        ));
+        fs::remove_dir_all(store.root).unwrap();
+    }
+
+    #[test]
+    fn inbox_repository_filter_rejects_membership_from_an_older_revision() {
+        let store = store(1);
+        store.records.lock().unwrap()[0]
+            .agent
+            .inbox
+            .push(agent_events::AgentReceipt {
+                id: "first".into(),
+                revision: 1,
+                arrival_revision: 1,
+                turn_id: "turn".into(),
+                kind: "response_finished".into(),
+                permission_key: None,
+                delivery: "accepted".into(),
+                read: false,
+                error: None,
+            });
+        let request = PageRequest {
+            inbox_filter: Some(InboxFilter {
+                repository_paths: Some(vec!["/repo".into()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let result = store.inbox_with_membership(request, |_, _| {
+            let _guard = store
+                .records
+                .try_lock()
+                .expect("repository verification cannot hold the history lock");
+            store.revision.fetch_add(1, Ordering::AcqRel);
+            true
+        });
+        assert!(result.unwrap_err().contains("cursor expired"));
+        fs::remove_dir_all(store.root).unwrap();
+    }
+
+    #[test]
+    fn inbox_filters_before_paging_and_returns_the_global_unread_total() {
+        let store = store(2);
+        {
+            let mut records = store.records.lock().unwrap();
+            records[0].summary.cwd = "/repo".into();
+            records[1].summary.cwd = "/repo-other".into();
+            let notification = |revision| agent_events::AgentReceipt {
+                id: format!("receipt-{revision}"),
+                revision,
+                arrival_revision: 0,
+                turn_id: "turn".into(),
+                kind: "response_finished".into(),
+                permission_key: None,
+                delivery: "accepted".into(),
+                read: false,
+                error: None,
+            };
+            records[0].agent.inbox = vec![notification(1)];
+            records[1].agent.inbox = (1..=100).map(notification).collect();
+        }
+        let page = store
+            .inbox(PageRequest {
+                inbox_filter: Some(InboxFilter {
+                    project: Some("/repo/".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(page.unread_total, 101);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].session.summary.cwd, "/repo");
+        assert!(page.next_cursor.is_none());
+        fs::remove_dir_all(store.root).unwrap();
+    }
+    #[test]
+    fn inbox_bulk_read_uses_a_shared_snapshot_across_pages_and_preserves_new_approvals() {
+        let store = store(2);
+        let event = |kind: &str, turn: Option<&str>| agent_events::AgentEvent {
+            kind: kind.into(),
+            agent_session_id: "native".into(),
+            turn_id: turn.map(str::to_owned),
+            permission_key: (kind == "PermissionRequest").then(|| "approve".to_owned()),
+            source: None,
+        };
+        {
+            let mut records = store.records.lock().unwrap();
+            for record in records.iter_mut() {
+                record.status = "running".into();
+                record.agent.generation = "generation".into();
+                record.agent.apply(&event("SessionStart", None)).unwrap();
+                record
+                    .agent
+                    .apply(&event("UserPromptSubmit", Some("turn")))
+                    .unwrap();
+            }
+            records[0]
+                .agent
+                .apply(&event("PermissionRequest", Some("turn")))
+                .unwrap();
+            records[1].agent.inbox = (1..=100)
+                .map(|revision| agent_events::AgentReceipt {
+                    id: format!("legacy-{revision}"),
+                    revision,
+                    arrival_revision: 0,
+                    turn_id: "old".into(),
+                    kind: "response_finished".into(),
+                    permission_key: None,
+                    delivery: "accepted".into(),
+                    read: false,
+                    error: None,
+                })
+                .collect();
+            store.save_locked(&records).unwrap();
+        }
+        let first = store.inbox(Default::default()).unwrap();
+        let other_window = store.inbox(Default::default()).unwrap();
+        assert_eq!(first.unread_total, 101);
+        assert!(first.next_cursor.is_some());
+        store
+            .ingest_agent(
+                "s-00001",
+                "generation",
+                &event("PermissionRequest", Some("turn")),
+            )
+            .unwrap();
+        let temporary = store.root.join("sessions.json.tmp");
+        fs::create_dir(&temporary).unwrap();
+        assert!(store.read_all_agent_receipts(&first.revision).is_err());
+        assert_eq!(store.inbox(Default::default()).unwrap().unread_total, 102);
+        fs::remove_dir(&temporary).unwrap();
+        assert_eq!(store.read_all_agent_receipts(&first.revision).unwrap(), 101);
+        assert_eq!(
+            store
+                .read_all_agent_receipts(&other_window.revision)
+                .unwrap(),
+            0
+        );
+        let latest = store.inbox(Default::default()).unwrap();
+        assert_eq!(latest.unread_total, 1);
+        assert_eq!(latest.items.len(), 2);
+        assert!(latest.items.iter().all(|item| item.current));
+        assert!(latest.items.iter().any(|item| item.receipt.read));
+        let all = store
+            .inbox(PageRequest {
+                inbox_filter: Some(InboxFilter {
+                    include_read: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(all.items.len(), 100);
+        assert!(all.next_cursor.is_some());
+        assert_eq!(all.unread_total, 1);
+        assert_eq!(store.overview().unwrap().approval_sessions, 2);
+        assert!(store.read_all_agent_receipts("another-owner:1").is_err());
+        let reopened = HistoryStore::open(store.root.clone()).unwrap();
+        assert_eq!(reopened.inbox(Default::default()).unwrap().unread_total, 1);
+        assert!(reopened.read_all_agent_receipts(&first.revision).is_err());
         fs::remove_dir_all(store.root).unwrap();
     }
     #[test]
@@ -5693,7 +6824,10 @@ mod tests {
             .read_current_agent_receipt("s-00000", &pending.id, pending.revision)
             .unwrap();
         let read = store.inbox(Default::default()).unwrap();
-        assert!(!read.items.iter().any(|item| item.receipt.id == pending.id));
+        assert!(read
+            .items
+            .iter()
+            .any(|item| item.receipt.id == pending.id && item.receipt.read && item.current));
         store.records.lock().unwrap()[0]
             .agent
             .apply(&event("TurnComplete", None))
@@ -5715,6 +6849,7 @@ mod tests {
             record.status = "running".into();
             record.agent.inbox = (0..101)
                 .map(|index| agent_events::AgentReceipt {
+                    arrival_revision: 0,
                     permission_key: None,
                     id: format!("r-{index}"),
                     revision: 1,

@@ -5,21 +5,24 @@ export type GitContext = {
   dirty: boolean | null;
   root: string | null;
   common_dir: string | null;
+    worktrees?: string[];
   code?: string;
 };
 const errorCodes = new Set(["git_attributes_unsupported", "git_submodule_unavailable", "git_busy", "git_missing", "git_invalid_path", "git_timeout", "git_output_limit", "git_external_filter", "git_environment", "git_context_changed", "git_query_failed", "git_conversion_unsupported"]);
 export function isGitContext(value: unknown): value is GitContext {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const item = value as Record<string, unknown>;
-  if (Object.keys(item).some(key => !["kind", "branch", "dirty", "root", "common_dir", "code"].includes(key))) return false;
+  if (Object.keys(item).some(key => !["kind", "branch", "dirty", "root", "common_dir", "code", "worktrees"].includes(key))) return false;
   if (item.kind === "unavailable" || item.kind === "not_repository") {
-    return item.branch === null && item.dirty === null && item.root === null && item.common_dir === null &&
+    return item.worktrees===undefined&&item.branch === null && item.dirty === null && item.root === null && item.common_dir === null &&
       (item.kind === "not_repository" ? item.code === undefined : typeof item.code === "string" && errorCodes.has(item.code));
   }
   return (item.kind === "repository" || item.kind === "detached") &&
     (item.kind === "repository" ? typeof item.branch === "string" && item.branch.length > 0 && item.branch.length <= 4096 : item.branch === null) &&
     typeof item.dirty === "boolean" && typeof item.root === "string" && item.root.length > 0 && item.root.length <= 4096 &&
-    typeof item.common_dir === "string" && item.common_dir.length > 0 && item.common_dir.length <= 4096 && item.code === undefined;
+    typeof item.common_dir === "string" && item.common_dir.length > 0 && item.common_dir.length <= 4096 && item.code === undefined &&
+    (item.worktrees===undefined||Array.isArray(item.worktrees)&&item.worktrees.length<=64&&item.worktrees.includes(item.root)&&new Set(item.worktrees).size===item.worktrees.length&&
+     item.worktrees.every(path=>typeof path==="string"&&path.length<=4096&&!/[\x00-\x1f\x7f]/.test(path)&&(path.startsWith("/")||/^[A-Za-z]:[\\/]/.test(path))));
 }
 export function gitContextLabel(value: GitContext,translate:(value:string)=>string=value=>value): string {
   if (value.kind === "unavailable") return translate("Git status unavailable");

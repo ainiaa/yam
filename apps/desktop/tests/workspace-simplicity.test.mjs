@@ -27,7 +27,7 @@ test('search owns a closed status filter while Settings stays directly reachable
  const settings=elements.find(node=>tag(node)==='button'&&node.getText(source).includes('openSettingsSection("appearance")'));
  assert.ok(inside(settings,findClass('sidebar-footer')));assert.equal(inDisclosure(settings),undefined);
  assert.doesNotMatch(findClass('sidebar').getText(source),/<time\b/);
- assert.match(findClass('session-title').getText(source),/interactive.*starting.*running.*needs_attention.*<small/);
+ assert.match(findClass('session-title').getText(source),/interactive.*starting.*needs_attention.*running.*needs_permission[\s\S]*?<small/);
  assert.ok(elements.some(node=>tag(node)==='button'&&node.getText(source).includes('openCommandPalette')&&inDisclosure(node)),'session finder remains reachable');
 });
 
@@ -53,27 +53,45 @@ test('header shows one primary status and keeps launch connection and process de
 });
 
 test('view controls switch the same conversation surface and project actions select their intended panel',()=>{
- const calls=[],bindings={gitContextLabel,currentAgent:undefined,session:{session_id:'s',cwd:'/repo',launch:{adapter:'claude',mode:'interactive'}},setLayoutMenuHost(){},conversationOpen:false,showConversation:value=>calls.push(['view',value]),openTerminalFind:()=>calls.push(['find']),scrollView:{ready:true},Search:'search',visibleGitContext:{kind:'repository',root:'/repo',branch:'main',dirty:true},isMainWindow:true,gitProjectPath:'/repo',openMainSettings:()=>calls.push(['main']),setProjectToolsTab:value=>calls.push(['tab',value]),setProjectToolsPath:value=>calls.push(['root',value]),setProjectToolsOpen:value=>calls.push(['open',value])};
+ const calls=[],bindings={gitContextLabel,currentAgent:undefined,session:{session_id:'s',cwd:'/repo',launch:{adapter:'claude',mode:'interactive'}},setLayoutMenuHost(){},conversationOpen:false,conversationVisible:false,hasConversationView:true,selectSessionView:value=>calls.push(['view',value]),openTerminalFind:()=>calls.push(['find']),scrollView:{ready:true},Search:'search',MessageSquare:'message-icon',TerminalSquare:'terminal-icon',visibleGitContext:{kind:'repository',root:'/repo',branch:'main',dirty:true},isMainWindow:true,gitProjectPath:'/repo',openMainSettings:()=>calls.push(['main']),setProjectToolsTab:value=>calls.push(['tab',value]),setProjectToolsPath:value=>calls.push(['root',value]),setProjectToolsOpen:value=>calls.push(['open',value])};
  const view=render(findClass('workspace-viewbar'),bindings),buttons=nodes(view).filter(node=>node.type==='button');
- buttons.find(node=>node.props.children.includes('Terminal')).props.onClick();buttons.find(node=>node.props.children.includes('Conversation')).props.onClick();
+ const terminal=buttons.find(node=>node.props.children.includes('Terminal mode')),conversation=buttons.find(node=>node.props.children.includes('Conversation mode'));
+ assert.ok(terminal&&conversation);assert.equal(terminal.props['aria-pressed'],true);assert.equal(conversation.props['aria-pressed'],false);
+ terminal.props.onClick();conversation.props.onClick();
+ const active=nodes(render(findClass('workspace-viewbar'),{...bindings,conversationVisible:true,openConversationFind(){}}));
+ assert.equal(active.find(node=>node.props?.children.includes('Conversation mode')&&node.type==='button').props['aria-pressed'],true);
  assert.deepEqual(calls.splice(0),[['view',false],['view',true]]);
  const actions=render(findClass('workspace-actions'),bindings);
  for(const label of ['Files','Changes'])nodes(actions).find(node=>node.type==='button'&&node.props.children.includes(label)).props.onClick();
  assert.deepEqual(calls,[['tab','files'],['root','/repo'],['open',true],['tab','changes'],['root','/repo'],['open',true]]);
  assert.equal(nodes(render(findClass('workspace-actions'),{...bindings,session:null,visibleGitContext:null})).filter(node=>node.type==='button').length,0);
- const unavailable=render(findClass('workspace-viewbar'),{...bindings,scrollView:null});assert.equal(nodes(unavailable).find(node=>node.props['aria-label']==='Find in terminal').props.disabled,true);
+ const unavailable=render(findClass('workspace-viewbar'),{...bindings,hasConversationView:false,scrollView:null});assert.ok(!nodes(unavailable).some(node=>node.props.children.includes('Conversation mode')));assert.equal(nodes(unavailable).find(node=>node.props['aria-label']==='Find in terminal').props.disabled,true);
 });
 
-test('persistent status bar keeps directory and memory visible for empty, active and ended sessions',()=>{
+test('persistent status bar keeps the engine and directory visible for empty, active and ended sessions',()=>{
  const footer=findClass('workspace-footer');assert.equal(tag(footer),'footer');
  assert.ok(!ts.isBinaryExpression(footer.parent),'footer must not depend on scroll or shared sessions');
  for(const session of [null,{cwd:'/repo',status:'running'},{cwd:'/repo',status:'stopped'}]){
-  const tree=render(footer,{session,currentProject:null,history:[],engineStatus:{label:'Local engine ready',ready:true},health:{status:'ready'},visibleGitContext:null,showScrollControl:false,memory:null,memoryLabel:()=> 'YAM 120 MiB',MemoryUsage:'memory-usage-fixture',Folder:'folder',GitBranch:'branch'});
-  assert.ok(nodes(tree).some(node=>node.type==='memory-usage-fixture'));
+  const tree=render(footer,{session,currentProject:null,history:[],engineStatus:{label:'Local engine ready',ready:true},health:{status:'ready'},visibleGitContext:null,showScrollControl:false,preferenceSyncWarning:false,memory:null,memoryLabel:()=> 'YAM 120 MiB',MemoryUsage:'memory-usage-fixture',Folder:'folder',GitBranch:'branch'});
+  assert.ok(nodes(tree).some(node=>node.props.children.includes('Local engine ready')));
+  assert.ok(!nodes(tree).some(node=>node.type==='memory-usage-fixture'));
   if(session)assert.ok(nodes(tree).some(node=>node.props.title==='/repo'));
  }
  const menu=elements.find(node=>hasClass(node,'toolbar-more-actions')&&node.getText(source).includes('Session details'));
  assert.match(menu.getText(source),/previewSelectedTerminalFile/);
+});
+
+test('window sync failure uses a dismissible status bar notice',()=>{
+ const warnings=[];
+ const tree=render(findClass('workspace-footer'),{
+  session:null,currentProject:null,history:[],engineStatus:{label:'Local engine ready',ready:true},
+  visibleGitContext:null,showScrollControl:false,preferenceSyncWarning:true,
+  setPreferenceSyncWarning:value=>warnings.push(value),Folder:'folder',GitBranch:'branch',X:'close',
+ });
+ assert.ok(nodes(tree).some(node=>node.props.role==='status'&&node.props.children.includes('Window preferences out of sync')));
+ assert.ok(!nodes(tree).some(node=>node.props.role==='alert'));
+ nodes(tree).find(node=>node.props['aria-label']==='Dismiss window sync notice').props.onClick();
+ assert.deepEqual(warnings,[false]);
 });
 
 test('project and workspace menus use consistent icon rows and separate dangerous actions',()=>{

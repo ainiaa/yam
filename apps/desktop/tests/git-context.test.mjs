@@ -12,6 +12,47 @@ test("T12 context validates finite states and never labels an unavailable result
  assert.equal(git.gitContextLabel({...clean,dirty:true}),"fixture · dirty");
  assert.match(git.gitContextLabel({kind:"unavailable",code:"git_timeout",branch:null,dirty:null,root:null,common_dir:null}),/unavailable/i);
 });
+test('opt-in Git context validates bounded worktree roots and still accepts the legacy response',()=>{
+ assert.equal(git.isGitContext({...clean,worktrees:['/one/api','/two/linked']}),true);
+ assert.equal(git.isGitContext(clean),true);
+ for(const worktrees of [[],['relative'],['/two'],['/one/api','/one/api'],['/one/api', '/bad\nentry']])assert.equal(git.isGitContext({...clean,worktrees}),false);
+});
+test('repository evidence is checked again for new sessions at an already seen directory',async()=>{
+ const fs=await import('node:fs/promises'),{default:ts}=await import('typescript');
+ const tree=ts.createSourceFile('App.tsx',await fs.readFile(new URL('../src/App.tsx',import.meta.url),'utf8'),ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
+ const declarations=[];
+ function visit(node){
+  if(ts.isVariableDeclaration(node)&&ts.isIdentifier(node.name)&&['inboxRepositorySessions','inboxRepositoryScope','inboxRepositoryResult'].includes(node.name.text))declarations.push(`const ${node.getText(tree)};`);
+  ts.forEachChild(node,visit);
+ }
+ visit(tree);
+ const code=ts.transpileModule(declarations.join('\n'),{compilerOptions:{target:ts.ScriptTarget.ESNext}}).outputText;
+ const bindings={inboxOpen:true,inboxRepositoryOnly:true,visibleGitContext:clean,gitProjectPath:clean.root,gitOwner:'owner-a',inboxRepositoryRefresh:0,ownerConnectionAvailable:{current:{available:true}}};
+ const evaluate=new Function(...Object.keys(bindings),'history','inboxRepository',`${code};return {scope:inboxRepositoryScope,result:inboxRepositoryResult};`).bind(null,...Object.values(bindings));
+ const notice=session_id=>({summary:{session_id,cwd:'/two/linked'}});
+ const original=evaluate([notice('original')],null);
+ const saved={scope:original.scope,paths:['/two/linked']};
+ assert.equal(evaluate([notice('original')],saved).result,saved);
+ assert.equal(evaluate([notice('original'),notice('new')],saved).result,null);
+});
+test('an open repository filter rechecks membership on a bounded timer and cancels on close',async()=>{
+ const fs=await import('node:fs/promises'),{default:ts}=await import('typescript');
+ const tree=ts.createSourceFile('App.tsx',await fs.readFile(new URL('../src/App.tsx',import.meta.url),'utf8'),ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
+ let effect;
+ function visit(node){
+  if(ts.isCallExpression(node)&&node.expression.getText(tree)==='useEffect'&&node.arguments[0]?.getText(tree).includes('void loadInboxRepository('))effect=node.arguments[0].getText(tree);
+  ts.forEachChild(node,visit);
+ }
+ visit(tree);assert.ok(effect);
+ const code=ts.transpileModule(`const effect=${effect};`,{compilerOptions:{target:ts.ScriptTarget.ESNext}}).outputText;
+ let callback,cleared=0,refresh=0,active;
+ const bindings={visibleGitContext:clean,gitProjectPath:clean.root,setInboxRepository(){},loadInboxRepository:(_scope,_path,_common,current)=>{active=current;},setInboxRepositoryRefresh:update=>refresh=update(refresh),setTimeout:(fn,delay)=>{assert.equal(delay,30_000);callback=fn;return 1;},clearTimeout:id=>{assert.equal(id,1);cleared++;}};
+ const setup=new Function(...Object.keys(bindings),'inboxOpen','inboxRepositoryScope',`${code};return effect();`).bind(null,...Object.values(bindings));
+ setup(false,null);assert.equal(callback,undefined);
+ const cleanup=setup(true,'scope');
+ assert.equal(active(),true);assert.equal(typeof callback,'function');callback();assert.equal(refresh,1);
+ cleanup();assert.equal(active(),false);assert.equal(cleared,1);
+});
 test("T12 polling waits five seconds and updates only changed values",async()=>{
  const poll=new git.GitContextPolling(),updates=[],calls=[];poll.select("/one/api","owner-a");
  const request=async p=>{calls.push(p);return clean;};

@@ -5,7 +5,9 @@ test('installer definitions are explicit official commands and reject unknown pr
  assert.ok(fs.existsSync(file),'CLI installer definitions exist');const {cliInstaller}=await import(file.href);
  assert.match(cliInstaller('codex').command,/https:\/\/chatgpt.com\/codex\/install.sh/);
  assert.match(cliInstaller('claude').command,/https:\/\/claude.ai\/install.sh/);
- for(const id of ['codex','claude'])assert.match(cliInstaller(id).command,/pipefail/);
+ assert.equal(cliInstaller('agy').name,'Google Antigravity CLI (agy)');
+ assert.ok(cliInstaller('agy').command.includes('https://antigravity.google/cli/install.sh'));
+ for(const id of ['codex','claude','agy'])assert.match(cliInstaller(id).command,/pipefail/);
  assert.equal(cliInstaller('shell'),undefined);assert.equal(cliInstaller('custom; touch /tmp/unsafe'),undefined);assert.equal(cliInstaller('__proto__'),undefined);
 });
 test('npm-only installers declare the Node.js prerequisite on fresh machines',async()=>{
@@ -20,7 +22,8 @@ test('missing programs remain selectable, while incompatible providers stay prot
  const disabled=target.openingElement.attributes.properties.find(a=>a.name?.getText(ast)==='disabled').initializer.expression.getText(ast);
  const evaluate=new Function('adapter','formLaunch','supportsProvider','starting','adapterInstalling',`return ${disabled}`);
  assert.equal(!!evaluate({id:'codex',available:false},{provider:null},()=>true,false,false),false);
- assert.equal(!!evaluate({id:'codex',available:true},{provider:{}},()=>false,false,false),true);
+ assert.equal(!!evaluate({id:'codex',available:true},{provider:{}},()=>false,false,false),false);
+ assert.match(app,/!supportsProvider\(adapter,current\)/);
 });
 test('install action rechecks and never reinstalls an already discovered CLI',async()=>{
  const starts=[],installing=[];const base={cliInstallPending:{current:false},formAdapter:'codex',cliInstaller:()=>({name:'Codex CLI',command:'official-test-install'}),refreshAdapters:async()=>[{id:'codex',available:true}],setAdapterInstalling:v=>installing.push(v),startSession:async p=>starts.push(p),setError:()=>{},saveSessionName:()=>{},setSessionTitles:()=>{},localStorage:{},t:s=>s};

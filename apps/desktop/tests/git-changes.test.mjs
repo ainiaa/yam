@@ -18,6 +18,19 @@ test("F3 actual App exposes a read-only Git changes entry bound to current direc
   assert.equal(attrs.get("path"), "{projectToolsPath}");
   assert.equal(attrs.get("owner"), "{gitOwner}");
   assert.equal(attrs.get("sessionId"), "{session&&!session.ssh?session.session_id:null}");
+  assert.equal(attrs.get("key"), undefined);
+  assert.equal(attrs.get("openRequest"), "{inboxGitReview?.version}");
+  const waiting = tree.statements.flatMap(function find(node) {
+    return ts.isVariableDeclaration(node) && node.name.getText(tree)==='waitingForInboxGitContext'
+      ? [node.initializer.getText(tree)] : node.getChildren(tree).flatMap(find);
+  })[0];
+  assert.ok(waiting);
+  const ready = new Function('inboxGitReview','session','visibleGitContext','return !('+waiting+')');
+  const inboxReview={sessionId:'s-one'},selection={session_id:'s-one'};
+  assert.equal(ready(inboxReview,selection,null),false);
+  assert.equal(ready(inboxReview,selection,{root:'/worktrees/one'}),true);
+  assert.equal(ready(inboxReview,{session_id:'s-other'},null),true);
+  assert.equal(ready(null,null,null),true);
 });
 
 import * as git from "../src/git-context.ts";
@@ -119,6 +132,45 @@ test("F3 actual component opens list and selected-side request then cancels on c
  assert.equal(h.calls.at(-1)[0],"cancel_git_changes");
  h.pending[1].resolve(result(h.pending[1].args,{patch:{path:"file.txt",side:"staged",kind:"text",text:"+old"}}));await new Promise(r=>setImmediate(r));h.render();
  assert.ok(!JSON.stringify(h.slots).includes("+old"));h.unmount();
+});
+
+test('an inbox review immediately lists the selected worktree and anchors feedback to its session',async()=>{
+ const h=await componentHarness(),comments=[],path='/worktrees/one',sessionId='s-one';
+ const props={path,owner:1,sessionId,openRequest:1,onReview:target=>comments.push(target)};
+ h.render({...props,active:false});
+ h.buttons().find(button=>button.children.includes('Uncommitted changes')).props.onClick();
+ assert.equal(h.calls.length,0);
+ h.render(props);
+ const list=h.pending[0];
+ assert.equal(list?.args.path,path);
+ assert.equal(list.args.baseline,undefined);
+ list.resolve(result(list.args,{root:path}));await new Promise(setImmediate);h.render();
+ h.buttons().find(button=>button.props['aria-label']==='Worktree changes for file.txt').props.onClick();
+ const patch=h.pending.at(-1),text='@@ -1 +1 @@\n-before\n+after\n';
+ assert.equal(patch.args.path,path);
+ patch.resolve(result(patch.args,{root:path,patch:{path:'file.txt',side:'worktree',kind:'text',text}}));
+ await new Promise(setImmediate);h.render();
+ h.all().find(node=>node.tag==='GitPatchView').props.onReviewLine('new',1);
+ assert.deepEqual(comments,[{sessionId,absolutePath:`${path}/file.txt`,line:1,side:'new',basis:'worktree',reviewPatch:{root:path,baselineId:null,text}}]);
+ h.unmount();
+});
+
+test('inbox switches keep the old Git query draining and execute only the latest worktree',async()=>{
+ const h=await componentHarness();
+ const props={path:'/worktrees/one',owner:1,sessionId:'s-one',openRequest:1};
+ h.render(props);
+ const old=h.pending[0];assert.ok(old);
+ h.render({...props,path:'/worktrees/two',sessionId:'s-two',openRequest:2});
+ h.render({...props,path:'/worktrees/three',sessionId:'s-three',openRequest:3});
+ assert.equal(h.pending.length,1);
+ assert.equal(h.calls.filter(([command])=>command==='cancel_git_changes').length,1);
+ old.resolve(result(old.args,{rows:[{...row,path:'old.txt'}]}));
+ await new Promise(setImmediate);h.render();
+ const latest=h.pending[1];assert.equal(latest.args.path,'/worktrees/three');
+ latest.resolve(result(latest.args,{rows:[{...row,path:'latest.txt'}]}));
+ await new Promise(setImmediate);const view=JSON.stringify(h.render());
+ assert.match(view,/latest\.txt/);assert.doesNotMatch(view,/old\.txt/);
+ h.unmount();
 });
 
 async function patchHarness(patch,callbacks={}) {

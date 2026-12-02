@@ -11,6 +11,7 @@ function localDraftStorage():Storage|null{try{return window.localStorage;}catch{
 function fileError(code:string):string {
  switch(code){
   case "file_platform_unavailable":return t("Local file browsing and editing are not supported on this platform. Use an external editor for this project.");
+  case "file_outside_root":return t("This file is outside the selected session project. Open it from the local file list instead.");
   case "file_changed":return t("The file changed on disk. Your draft is kept. Reload to review the latest version.");
   case "file_too_large":return t("This editor supports text files up to 1 MiB.");
   case "files_directory_too_large":return t("This directory has more than 2000 entries. Choose a smaller directory.");
@@ -21,7 +22,12 @@ function fileError(code:string):string {
  }
 }
 
-export function ProjectFiles({sessionId,root,active,invoke=nativeInvoke,request}:{sessionId:string|null;root:string;active:boolean;invoke?:FilesInvoke;request?:ProjectFileRequest|null}) {
+export function ProjectFiles({sessionId,root:sessionDirectory,active,invoke:call=nativeInvoke,request}:{sessionId:string|null;root:string;active:boolean;invoke?:FilesInvoke;request?:ProjectFileRequest|null}) {
+ // A round can outlive a directory alias. Keep both disk operations and saved
+ // editor drafts bound to the physical directory captured by that round.
+ const expectedRoot=request?.sessionId===sessionId?request?.expectedRoot:undefined;
+ const root=expectedRoot??sessionDirectory;
+ const invoke:FilesInvoke=(name,args)=>call(name,expectedRoot?{...args,expected_root:expectedRoot}:args);
  const controller=useRef(new ProjectFilesController(localDraftStorage())),mounted=useRef(false);
  const [,refresh]=useState(0),[discard,setDiscard]=useState(""),[clearCache,setClearCache]=useState("");
  const rootElement=useRef<HTMLElement|null>(null),focusIntent=useRef<Element|null>(null),focusRequest=useRef(0);
@@ -47,14 +53,14 @@ export function ProjectFiles({sessionId,root,active,invoke=nativeInvoke,request}
   const check=()=>{if(active&&sessionId&&!disposed)run(()=>c.checkDisk(invoke));};
   if(active&&typeof window!=="undefined")window.addEventListener("focus",check);
   return()=>{disposed=true;stop();mounted.current=false;c.cancel();if(typeof window!=="undefined")window.removeEventListener("focus",check);};
- },[sessionId,root,active,invoke]);
+ },[sessionId,root,active,call,expectedRoot]);
  useEffect(()=>{
   if(!active||!request||!Number.isSafeInteger(request.id)||request.id<=handled.current)return;
   handled.current=request.id;
   if(request.sessionId!==sessionId||c.scope!==scope||relativeProjectFile(root,`${root.replace(/\/+$/,"")}/${request.path}`)!==request.path||request.line!==null&&(!Number.isSafeInteger(request.line)||request.line<1))return;
   const target=request;focusRequest.current++;focusIntent.current=typeof document!=='undefined'?document.activeElement:null;setDiscard("");setClearCache("");
   run(async()=>{await c.open(invoke,target.path);if(handled.current!==target.id||c.scope!==scope||c.selected!==target.path||!c.document)return;await c.checkDisk(invoke);if(handled.current===target.id&&c.scope===scope&&c.selected===target.path)setLocation(target.line===null?null:{scope,path:target.path,id:target.id,line:target.line});});
- },[request,sessionId,root,active,invoke]);
+ },[request,sessionId,root,active,call,expectedRoot]);
  const editorKey=JSON.stringify([scope,selected]);
  let memory=editorMemory.current.get(editorKey);
  if(doc&&!memory){memory={};editorMemory.current.set(editorKey,memory);if(editorMemory.current.size>16)editorMemory.current.delete(editorMemory.current.keys().next().value!);}

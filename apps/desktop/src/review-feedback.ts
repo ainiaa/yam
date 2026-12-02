@@ -4,24 +4,29 @@ import {relativeProjectFile,type FilesInvoke} from './project-files.ts';
 import {findDiffLine,parseUnifiedDiff,type ReviewPatch} from './git-diff-navigation.ts';
 import {isGitChanges} from './git-context.ts';
 import {RunChangesController} from './run-changes.ts';
-export type ReviewOrigin={sessionId:string;cwd:string;generation:string;nativeSessionId:string};
-type ReviewAnchor={root:string;baselineId:string|null;fingerprint:string;context:string;position:string};
+export type ReviewOrigin={sessionId:string;cwd:string;generation:string;nativeSessionId:string;adapter?:string};
+type ReviewAnchor={root:string;baselineId:string|null;receiptId?:string;fingerprint:string;context:string;position:string};
 export type ReviewLocation={sessionId:string;path:string;line:number|null;side:'old'|'new';basis:'staged'|'worktree'|'round';anchor?:ReviewAnchor};
 export type ReviewRecord={summary:{session_id:string;cwd:string;ssh?:unknown;launch?:{adapter:string;mode:string}|null};status:string;agent?:{generation?:string;agent_session_id:string|null;integration:string;phase:string}};
 const id=(value:unknown):value is string=>typeof value==='string'&&/^[A-Za-z0-9_.:-]{1,256}$/.test(value);
 const validReviewLine = (line: number): boolean => Number.isSafeInteger(line) && line >= 1 && line <= 1048576;
+const terminalReviewAdapters = ['codex','claude','gemini','opencode','pi'];
+const draftAdapters = [...terminalReviewAdapters,'omp','dsh','agy'];
 export function reviewOrigin(record?:ReviewRecord|null):ReviewOrigin|null {
  const summary=record?.summary,agent=record?.agent;
- if(!summary||summary.ssh!=null||!['codex','claude','gemini','opencode','pi'].includes(summary.launch?.adapter??'')||summary.launch?.mode!=='interactive'||!id(summary.session_id)||!id(agent?.generation)||!id(agent?.agent_session_id)||typeof summary.cwd!=='string'||!summary.cwd.startsWith('/')||/[\p{Cc}\u202a-\u202e\u2066-\u2069]/u.test(summary.cwd)||summary.cwd.length>4096)return null;
- return{sessionId:summary.session_id,cwd:summary.cwd,generation:agent.generation,nativeSessionId:agent.agent_session_id};
+ if(!summary||summary.ssh!=null||!draftAdapters.includes(summary.launch?.adapter??'')||summary.launch?.mode!=='interactive'||!id(summary.session_id)||!id(agent?.generation)||!id(agent?.agent_session_id)||typeof summary.cwd!=='string'||!summary.cwd.startsWith('/')||/[\p{Cc}\u202a-\u202e\u2066-\u2069]/u.test(summary.cwd)||summary.cwd.length>4096)return null;
+ return{sessionId:summary.session_id,cwd:summary.cwd,generation:agent.generation,nativeSessionId:agent.agent_session_id,adapter:summary.launch.adapter};
 }
-export function sameReviewOrigin(a:ReviewOrigin|null,b:ReviewOrigin|null):boolean{return !!a&&!!b&&a.sessionId===b.sessionId&&a.cwd===b.cwd&&a.generation===b.generation&&a.nativeSessionId===b.nativeSessionId;}
-export function reviewReady(record:ReviewRecord|null|undefined,origin:ReviewOrigin|null):boolean{return !!record&&sameReviewOrigin(reviewOrigin(record),origin)&&record.status==='running'&&record.agent?.integration==='connected'&&['idle','response_finished'].includes(record.agent.phase);}
+export function sameReviewOrigin(a:ReviewOrigin|null,b:ReviewOrigin|null):boolean{return !!a&&!!b&&a.sessionId===b.sessionId&&a.cwd===b.cwd&&a.generation===b.generation&&a.nativeSessionId===b.nativeSessionId&&a.adapter===b.adapter;}
+export function reviewReady(record:ReviewRecord|null|undefined,origin:ReviewOrigin|null):boolean{return !!record&&terminalReviewAdapters.includes(record.summary.launch?.adapter??'')&&sameReviewOrigin(reviewOrigin(record),origin)&&record.status==='running'&&record.agent?.integration==='connected'&&['idle','response_finished'].includes(record.agent.phase);}
 export function formatReviewFeedback(origin:ReviewOrigin,location:ReviewLocation,text:string):string {
  if(location.sessionId!==origin.sessionId||relativeProjectFile(origin.cwd,`${origin.cwd.replace(/\/+$/,'')}/${location.path}`)!==location.path||!['old','new'].includes(location.side)||!['staged','worktree','round'].includes(location.basis)||location.line!==null&&!validReviewLine(location.line)||typeof text!=='string')throw 'review_invalid_feedback';
  const body=text.replace(/\r\n?/g,'\n').trim();
  if(!body||new TextEncoder().encode(body).length>16384||/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/.test(body))throw 'review_invalid_feedback';
- const formatted=`Code review feedback (file location is snapshot context):\nPath: ${JSON.stringify(location.path)}\nComparison: ${location.basis}\n${location.side}-side line: ${location.line??'file-level'}\nComment:\n${body}`;
+ const receiptId=location.anchor?.receiptId;
+ if(receiptId!==undefined&&(location.basis!=='round'||!validReceipt(receiptId)))throw 'review_invalid_feedback';
+ const notification=receiptId?`\nNotification: ${receiptId}`:'';
+ const formatted=`Code review feedback (file location is snapshot context):\nPath: ${JSON.stringify(location.path)}\nComparison: ${location.basis}${notification}\n${location.side}-side line: ${location.line??'file-level'}\nComment:\n${body}`;
  try{return inspectTerminalPaste(formatted).text;}catch{throw 'review_invalid_feedback';}
 }
 export async function deliverReviewFeedback(origin:ReviewOrigin,location:ReviewLocation,text:string,current:()=>Promise<ReviewRecord>,paste:(text:string)=>Promise<void>):Promise<void>{
@@ -30,7 +35,7 @@ export async function deliverReviewFeedback(origin:ReviewOrigin,location:ReviewL
  if(!reviewReady(record,origin))throw 'review_target_unavailable';await paste(formatted);
 }
 
-export type ReviewComment={location:ReviewLocation;text:string};
+export type ReviewComment={location:ReviewLocation;text:string;resolved?:boolean};
 export function combineReviewComments(origin:ReviewOrigin,comments:ReviewComment[]):string {
  if(!Array.isArray(comments)||comments.length<1||comments.length>20)throw 'review_invalid_feedback';
  const body=comments.map(item=>formatReviewFeedback(origin,item.location,item.text)).join('\n\n');
@@ -48,28 +53,44 @@ async function reviewFingerprint(text: string): Promise<string> {
   return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
 }
 const reviewContext = (text: string): string => text.replace(/[\p{Cc}\u202a-\u202e\u2066-\u2069]/gu, '�').slice(0, 512);
-const reviewPosition = (location: ReviewLocation): string =>
-  JSON.stringify([location.path,location.basis,location.side,location.line]);
+const validReceipt = (value:unknown):value is string => typeof value==='string' && /^[a-zA-Z0-9_.:-]{1,512}$/.test(value);
+const reviewPosition = (location:ReviewLocation, receiptId?:string):string =>
+  JSON.stringify([location.path,location.basis,location.side,location.line,...(receiptId?[receiptId]:[])]);
 
 export async function createReviewAnchor(location: ReviewLocation, patch: ReviewPatch): Promise<ReviewAnchor> {
-  if (location.line === null || !validReviewLine(location.line)) throw 'review_location_unavailable';
+  const {root,baselineId,receiptId}=patch;
+  if (receiptId!==undefined && (location.basis!=='round' || !validReceipt(receiptId) || !baselineId)) throw 'review_location_unavailable';
+  const identity={root,baselineId,...(receiptId?{receiptId}:{}),position:reviewPosition(location,receiptId)};
+  if (location.line===null && receiptId) return {...identity,context:'',fingerprint:await reviewFingerprint(location.path)};
+  if (location.line===null || !validReviewLine(location.line)) throw 'review_location_unavailable';
   const document = parseUnifiedDiff(patch.text);
   const index = document ? findDiffLine(document, location.side, location.line) : -1;
   if (!document || index < 0) throw 'review_location_unavailable';
   const context = reviewContext(document.rows[index].text);
-  return {root: patch.root, baselineId: patch.baselineId, fingerprint: await reviewFingerprint(patch.text), context, position: reviewPosition(location)};
+  return {...identity,fingerprint:await reviewFingerprint(patch.text),context};
 }
 
 type ReviewPatchResult = {status: 'current'; text: string; fingerprint: string} | {status: 'stale' | 'unavailable'};
 async function readReviewPatch(origin: ReviewOrigin, location: ReviewLocation, anchor: ReviewAnchor, invoke: FilesInvoke): Promise<ReviewPatchResult> {
   const absolutePath = `${origin.cwd.replace(/\/$/, '')}/${location.path}`;
-  const path = relativeProjectFile(anchor.root, absolutePath);
+  // Round paths are relative to the session directory. Snapshot IDs and canonical
+  // roots below verify their identity even if the session was opened via a symlink.
+  const path = relativeProjectFile(location.basis === 'round' ? origin.cwd : anchor.root, absolutePath);
   if (!path) return {status: 'stale'};
   try {
     let text: string;
     if (location.basis === 'round') {
       const controller = new RunChangesController();
-      controller.select(origin.sessionId, origin.cwd);
+      controller.select(origin.sessionId,origin.cwd,0,anchor.receiptId);
+      if (anchor.receiptId) {
+        // A notification already froze both ends of this comparison.
+        await controller.compare(invoke,location.line===null?null:path);
+        if (controller.error || !controller.report) return {status:'unavailable'};
+        if (controller.baseline?.id!==anchor.baselineId || controller.baseline.root!==anchor.root ||
+            !controller.report.rows.some(row=>row.path===path)) return {status:'stale'};
+        text=controller.report.patch?.text??'';
+        return {status:'current',text,fingerprint:await reviewFingerprint(location.line===null?location.path:text)};
+      }
       await controller.load(invoke);
       if (controller.error) return {status: 'unavailable'};
       if (controller.baseline?.id !== anchor.baselineId || controller.baseline?.root !== anchor.root) return {status: 'stale'};
@@ -96,10 +117,12 @@ export async function checkReviewLocations(origin: ReviewOrigin, locations: Revi
   if (!stillCurrent()) return results;
   locations.forEach((location,index) => {
     if (location.sessionId !== origin.sessionId) return;
-    if (location.line === null) {results[index] = 'current'; return;}
     const anchor = location.anchor;
-    if (!anchor || !validReviewLine(location.line) || anchor.position !== reviewPosition(location)) {results[index] = 'stale'; return;}
-    const key = JSON.stringify([location.path, location.basis, anchor.root, anchor.baselineId]);
+    if (location.line===null && !anchor) {results[index]='current';return;}
+    if (!anchor || (anchor.receiptId!==undefined && (location.basis!=='round' || !validReceipt(anchor.receiptId))) ||
+        (location.line===null ? !anchor.receiptId : !validReviewLine(location.line)) ||
+        anchor.position!==reviewPosition(location,anchor.receiptId)) {results[index]='stale';return;}
+    const key=JSON.stringify([location.path,location.basis,anchor.root,anchor.baselineId,anchor.receiptId,location.line===null]);
     const group = groups.get(key) ?? [];
     group.push({index,location,anchor});
     groups.set(key,group);
@@ -112,7 +135,8 @@ export async function checkReviewLocations(origin: ReviewOrigin, locations: Revi
     const document = result.status === 'current' ? parseUnifiedDiff(result.text) : null;
     for (const {index,location,anchor} of group) {
       if (result.status !== 'current') {results[index] = result.status; continue;}
-      const row = document && location.line !== null ? findDiffLine(document,location.side,location.line) : -1;
+      if (location.line===null) {results[index]=result.fingerprint===anchor.fingerprint?'current':'stale';continue;}
+      const row = document ? findDiffLine(document,location.side,location.line) : -1;
       results[index] = document && row >= 0 && result.fingerprint === anchor.fingerprint &&
         reviewContext(document.rows[row].text) === anchor.context ? 'current' : 'stale';
     }
@@ -122,18 +146,24 @@ export async function checkReviewLocations(origin: ReviewOrigin, locations: Revi
 
 export const REVIEW_DRAFT_KEY = 'yam.reviewFeedback.v1';
 export type ReviewDraft = {origin: ReviewOrigin | null; location: ReviewLocation | null; text: string; comments: ReviewComment[]};
-export type ReviewStorage = Pick<Storage, 'getItem' | 'setItem'>;
-export type ReviewStorageProblem = 'corrupt' | 'unavailable' | null;
+export type ReviewStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
+export type ReviewStorageProblem = 'corrupt' | 'unavailable' | 'conflict' | null;
+type ReviewVersion = {raw:string|null;source?:{key:string;raw:string}};
+export type StoredReviewDraft = {draft:ReviewDraft; problem:ReviewStorageProblem; version:ReviewVersion|null;legacyUnbound?:boolean};
+export function reviewDraftKey(origin:ReviewOrigin|null,worktree?:string):string {
+  return 'yam.reviewFeedback.v2.' + JSON.stringify(origin ? [origin.cwd,origin.adapter,origin.nativeSessionId] : worktree ? [worktree] : null);
+}
 export function emptyReviewDraft(): ReviewDraft {
   return {origin: null, location: null, text: '', comments: []};
 }
 
 function validSavedLocation(origin: ReviewOrigin, location: ReviewLocation): boolean {
   formatReviewFeedback(origin, location, 'validation');
-  if (location.line === null) return location.anchor === undefined;
   const anchor = location.anchor;
-  return !!anchor && safeRoot(anchor.root) && /^[a-f0-9]{64}$/.test(anchor.fingerprint)
-    && typeof anchor.context === 'string' && anchor.context.length > 0 && anchor.context.length <= 512
+  if (location.line===null && !anchor) return true;
+  return !!anchor && (anchor.receiptId===undefined || (location.basis==='round' && validReceipt(anchor.receiptId))) &&
+    (location.line!==null || !!anchor.receiptId) && safeRoot(anchor.root) && /^[a-f0-9]{64}$/.test(anchor.fingerprint)
+    && typeof anchor.context==='string' && (location.line===null ? anchor.context==='' : anchor.context.length>0 && anchor.context.length<=512)
     && typeof anchor.position === 'string' && anchor.position.length > 0 && anchor.position.length <= 8192
     && (location.basis === 'round' ? typeof anchor.baselineId === 'string' && /^[a-zA-Z0-9-]{1,128}$/.test(anchor.baselineId) : anchor.baselineId === null);
 }
@@ -144,31 +174,138 @@ function validateReviewDraft(draft: ReviewDraft): void {
   if (origin === null) {
     if (location !== null || comments.length) throw 'review_storage_invalid';
   } else {
-    if (!id(origin.sessionId) || !id(origin.generation) || !id(origin.nativeSessionId) || !safeRoot(origin.cwd)
+    if ((origin.adapter!==undefined && !draftAdapters.includes(origin.adapter)) || !id(origin.sessionId) || !id(origin.generation) || !id(origin.nativeSessionId) || !safeRoot(origin.cwd)
       || (location !== null && !validSavedLocation(origin, location))) throw 'review_storage_invalid';
     for (const comment of comments) {
-      if (!validSavedLocation(origin, comment.location)) throw 'review_storage_invalid';
+      if ((comment.resolved !== undefined && typeof comment.resolved !== 'boolean') || !validSavedLocation(origin, comment.location)) throw 'review_storage_invalid';
       formatReviewFeedback(origin, comment.location, comment.text);
     }
   }
 }
 
-export function loadReviewDraft(storage?: ReviewStorage): {draft: ReviewDraft; problem: ReviewStorageProblem} {
-  let raw: string | null;
-  try { raw = (storage ?? globalThis.localStorage).getItem(REVIEW_DRAFT_KEY); }
-  catch { return {draft: emptyReviewDraft(), problem: 'unavailable'}; }
-  if (raw === null) return {draft: emptyReviewDraft(), problem: null};
-  try {
-    if (raw.length > 131072 || encoder.encode(raw).length > 131072) throw 'review_storage_limit';
-    const draft: ReviewDraft = JSON.parse(raw);
-    validateReviewDraft(draft);
-    return {draft, problem: null};
-  } catch { return {draft: emptyReviewDraft(), problem: 'corrupt'}; }
+export function loadReviewDraft(storage?:ReviewStorage, origin:ReviewOrigin|null=null, worktree?:string, claimLegacy=false):StoredReviewDraft {
+  const key = reviewDraftKey(origin,worktree);
+  const keys = [key,REVIEW_DRAFT_KEY];
+  if (origin) keys.push(reviewDraftKey(null,worktree));
+  if (worktree) keys.push(reviewDraftKey(null));
+  let legacy:StoredReviewDraft|undefined;
+  for (const candidate of keys) {
+    let raw:string|null;
+    try { raw=(storage ?? globalThis.localStorage).getItem(candidate); }
+    catch { return {draft:emptyReviewDraft(),problem:'unavailable',version:null}; }
+    if (raw===null) continue;
+    const version = candidate===key ? {raw} : {raw:null,source:{key:candidate,raw}};
+    try {
+      if (raw.length>131072 || encoder.encode(raw).length>131072) throw 'review_storage_limit';
+      const draft:ReviewDraft=JSON.parse(raw);
+      validateReviewDraft(draft);
+      if (worktree && (candidate===REVIEW_DRAFT_KEY||candidate===reviewDraftKey(null)) && !draft.origin) {
+        if (draft.text) legacy??={draft,problem:null,version};
+        continue;
+      }
+      if (candidate===REVIEW_DRAFT_KEY && draft.origin && !draft.origin.adapter && origin &&
+          origin.sessionId===draft.origin.sessionId && origin.nativeSessionId===draft.origin.nativeSessionId && origin.cwd===draft.origin.cwd) {
+        // Older drafts did not record the adapter; the original YAM session identifies it.
+        draft.origin={...draft.origin,adapter:origin.adapter};
+      }
+      if (reviewDraftKey(draft.origin,worktree)!==key) {
+        if (candidate===key) throw 'review_storage_invalid';
+        if (draft.origin!==null || !draft.text) continue;
+      }
+      return {draft,problem:null,version};
+    } catch {
+      if (!worktree||candidate===key||candidate===reviewDraftKey(null,worktree))
+        return {draft:emptyReviewDraft(),problem:'corrupt',version};
+    }
+  }
+  if (legacy && claimLegacy) return legacy;
+  return {draft:emptyReviewDraft(),problem:null,version:{raw:null},...(legacy?{legacyUnbound:true}:{})};
 }
 
-export function saveReviewDraft(draft: ReviewDraft, storage?: ReviewStorage): void {
+export function reviewDraftUnchanged(origin:ReviewOrigin|null, version:ReviewVersion, storage?:ReviewStorage, worktree?:string):boolean {
+  storage ??= globalThis.localStorage;
+  return storage.getItem(reviewDraftKey(origin,worktree))===version.raw &&
+    (!version.source || storage.getItem(version.source.key)===version.source.raw);
+}
+
+export function saveReviewDraft(draft:ReviewDraft, storage?:ReviewStorage, origin=draft.origin, expected?:ReviewVersion, worktree?:string):ReviewVersion {
   validateReviewDraft(draft);
+  const key = reviewDraftKey(origin,worktree);
+  if (draft.origin && reviewDraftKey(draft.origin)!==key) throw 'review_storage_invalid';
   const raw = JSON.stringify(draft);
-  if (encoder.encode(raw).length > 131072) throw 'review_storage_limit';
-  (storage ?? globalThis.localStorage).setItem(REVIEW_DRAFT_KEY, raw);
+  if (encoder.encode(raw).length>131072) throw 'review_storage_limit';
+  storage ??= globalThis.localStorage;
+  if (expected && !reviewDraftUnchanged(origin,expected,storage,worktree)) throw 'review_storage_conflict';
+  storage.setItem(key,raw);
+  // Remove the old slot only after a verified replacement. Failed cleanup leaves both copies readable.
+  if (expected?.source) {
+    try {
+      if (storage.getItem(expected.source.key)===expected.source.raw) storage.removeItem(expected.source.key);
+    } catch { /* The scoped copy is already durable and takes precedence. */ }
+  }
+  return {raw};
+}
+
+// Compare, migrate and write the actual draft in one IndexedDB transaction.
+function withBrowserReviewDraft<T>(origin:ReviewOrigin|null, action:(storage:ReviewStorage)=>T,
+ factory?:IDBFactory, legacy?:ReviewStorage,worktree?:string):Promise<T> {
+ return new Promise((resolve,reject)=>{
+  const database=(factory??globalThis.indexedDB).open('yam-review-drafts',1);
+  let blocked=false;
+  database.onerror=()=>reject('review_storage_unavailable');
+  database.onblocked=()=>{blocked=true;reject('review_storage_unavailable');};
+  database.onupgradeneeded=()=>database.result.createObjectStore('drafts');
+  database.onsuccess=()=>{
+   const connection=database.result;
+   if(blocked){connection.close();return;}
+   try{
+    const transaction=connection.transaction('drafts','readwrite');
+    const store=transaction.objectStore('drafts');
+    const keys=new Set([reviewDraftKey(origin,worktree),REVIEW_DRAFT_KEY,reviewDraftKey(null),reviewDraftKey(null,worktree)]);
+    const snapshot=new Map<string,string|null>();
+    let result:T;
+    transaction.oncomplete=()=>{connection.close();resolve(result);};
+    transaction.onabort=()=>{connection.close();reject('review_storage_unavailable');};
+    for(const key of keys){
+     const read=store.get(key);
+     read.onsuccess=()=>{
+      try{
+       // null is a migration tombstone. The old Local Storage record can remain
+       // available to a previous build without being imported repeatedly.
+       snapshot.set(key,read.result===undefined?(legacy??globalThis.localStorage).getItem(key):read.result);
+       if(snapshot.size!==keys.size)return;
+       result=action({
+        getItem:key=>snapshot.get(key)??null,
+        setItem:(key,value)=>{store.put(value,key);snapshot.set(key,value);},
+        removeItem:key=>{store.put(null,key);snapshot.set(key,null);},
+       });
+      }catch(reason){reject(reason);transaction.abort();}
+     };
+    }
+   }catch(reason){connection.close();reject(reason);}
+  };
+ });
+}
+
+export function loadBrowserReviewDraft(origin:ReviewOrigin|null,factory?:IDBFactory,legacy?:ReviewStorage,worktree?:string){
+ return withBrowserReviewDraft(origin,storage=>loadReviewDraft(storage,origin,worktree),factory,legacy,worktree).catch(
+  ():StoredReviewDraft=>({draft:emptyReviewDraft(),problem:'unavailable',version:null}));
+}
+export function saveBrowserReviewDraft(draft:ReviewDraft,origin:ReviewOrigin|null,expected:ReviewVersion,factory?:IDBFactory,legacy?:ReviewStorage,worktree?:string){
+ return withBrowserReviewDraft(origin,storage=>saveReviewDraft(draft,storage,origin,expected,worktree),factory,legacy,worktree);
+}
+export function browserReviewDraftUnchanged(origin:ReviewOrigin|null,version:ReviewVersion,worktree?:string){
+ return withBrowserReviewDraft(origin,storage=>reviewDraftUnchanged(origin,version,storage,worktree),undefined,undefined,worktree);
+}
+
+export function claimLegacyReviewDraft(origin:ReviewOrigin|null,worktree:string,storage?:ReviewStorage){
+ const claim=(storage:ReviewStorage):StoredReviewDraft=>{
+  const loaded=loadReviewDraft(storage,origin,worktree,true);
+  if (loaded.problem||loaded.draft.origin||!loaded.draft.text||
+      ![REVIEW_DRAFT_KEY,reviewDraftKey(null)].includes(loaded.version?.source?.key??'')) throw 'review_storage_conflict';
+  const draft={...loaded.draft,origin};
+  return {draft,problem:null,version:saveReviewDraft(draft,storage,origin,loaded.version??undefined,worktree)};
+ };
+ return storage?Promise.resolve().then(()=>claim(storage)):
+  withBrowserReviewDraft(origin,claim,undefined,undefined,worktree);
 }

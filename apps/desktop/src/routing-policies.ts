@@ -1,5 +1,5 @@
 // Author: Jeff.Liu.
-import {buildPiArgs,disablePiRouting,hasPiLaunchRouting,hasPiRoutingSelection,isPiRoutingOff,parsePiDraft,portablePiRoutingPolicy,restorePiSetup,validatePiDraft,type PiRoutingPolicy,type PiDraft,type PiModel} from './pi-routing.ts';
+import {buildNativeModelArgs,buildPiArgs,disablePiRouting,hasPiLaunchRouting,hasPiRoutingSelection,isPiRoutingOff,parsePiDraft,piSetupMapping,portablePiRoutingPolicy,restorePiSetup,validatePiDraft,type PiRoutingPolicy,type PiDraft,type PiModel} from './pi-routing.ts';
 import {readCodexPolicy,validateCodexModelCatalog,type CodexPolicy} from '../src-tauri/pi/codex-route-config.mjs';
 import {defaultTierRules} from '../src-tauri/pi/task-rules.mjs';
 import {readRoutingPolicy as readOmpRoutingPolicy} from '../../../extensions/omp-chatgpt/routing-policy.mjs';
@@ -46,6 +46,8 @@ export function validateCodexDraft(raw:string,models?:PiModel[],checkedConnectio
 
 export const routingPolicyStorageKey='yam.routingPolicies.v1';
 export const launchRoutingPolicy='launch-config';
+export const ompLocalRoutingChoice='@omp-local';
+const ompLocalPolicy='{}';
 const migratedId='previous-pi';
 const maxPolicies=16,maxStorageBytes=1024*1024;
 export type RoutingPolicy={id:string;name:string;adapter:'pi'|'codex';setup:string};
@@ -116,12 +118,24 @@ export function compatibleRoutingPolicies(rows:RoutingPolicy[],adapter:string){
  return supportsDesktopRouting(adapter)?rows.filter(row=>row.adapter===adapter):[];
 }
 
-export function initialRoutingPolicy(adapter:string,args:string,rows:RoutingPolicy[]=[]){
- if(adapter==='omp')return compatibleRoutingPolicies(rows,adapter)[0]?.id??'';
+export function initialRoutingPolicy(adapter:string,args:string,rows:RoutingPolicy[]=[],omp?:OmpRoutingLaunch|null){
+ if(adapter==='omp'){
+  if(omp?.policy===ompLocalPolicy)return ompLocalRoutingChoice;
+  return omp?.policy?launchRoutingPolicy:'';
+ }
  if(adapter!=='pi'||isPiRoutingOff(args))return '';
  if(hasPiLaunchRouting(args))return launchRoutingPolicy;
  const migrated=rows.find(row=>row.id===migratedId&&row.adapter==='pi');
  return migrated&&restorePiSetup(args,migrated.setup)?migrated.id:'';
+}
+
+export function launchRoutingIssue(adapter:string,choice:string,rows:RoutingPolicy[],codexAvailable:boolean,hasLaunchPolicy:boolean):string|null{
+ if(!choice)return null;
+ if(!supportsDesktopRouting(adapter)||adapter==='codex'&&!codexAvailable)return 'This CLI cannot use YAM routing here. Choose Direct or switch CLI.';
+ if(choice===launchRoutingPolicy&&hasLaunchPolicy||choice===ompLocalRoutingChoice&&adapter==='omp')return null;
+ if(compatibleRoutingPolicies(rows,adapter).some(row=>row.id===choice))return null;
+ if(choice===launchRoutingPolicy||choice===ompLocalRoutingChoice||rows.some(row=>row.id===choice))return 'This strategy is incompatible with the selected CLI. Choose Direct or switch CLI.';
+ return 'Saved strategy unavailable';
 }
 
 export function routingPolicyArgs(adapter:string,args:string,choice:string,rows:RoutingPolicy[]):string|null{
@@ -145,8 +159,22 @@ export function codexRoutingLaunch(choice:string,rows:RoutingPolicy[]):CodexRout
 }
 
 export type OmpRoutingLaunch={policy:string|null;auth?:'yam'|'pi'};
+export type LaunchRoutingSnapshot={adapter:'omp';route:OmpRoutingLaunch}|{adapter:'pi';setup:string}|{adapter:'codex';route:CodexRoutingLaunch};
+export function captureLaunchRoutingSnapshot(adapter:string,args:string,omp?:OmpRoutingLaunch|null,codex?:CodexRoutingLaunch|null):LaunchRoutingSnapshot|null{
+ if(adapter==='codex'&&codex)return {adapter,route:{...codex}};
+ if(adapter==='omp'&&omp?.policy&&compatibleOmpPolicy(omp.policy))return {adapter,route:{...omp}};
+ if(adapter==='pi'&&hasPiLaunchRouting(args)){
+  try{return {adapter,setup:JSON.stringify(piSetupMapping(parsePiDraft(args),args))};}catch{return null;}
+ }
+ return null;
+}
+export function ompRoutingArgs(args:string,route?:OmpRoutingLaunch|null){
+ if(!route?.policy)return args;
+ try{return buildNativeModelArgs('omp',args,{model:'',effort:''});}catch{return null;}
+}
 export function ompRoutingLaunch(choice:string,rows:RoutingPolicy[],auth?:'yam'|'pi'):OmpRoutingLaunch|null{
  if(!choice)return {policy:null,...auth?{auth}:{}};
+ if(choice===ompLocalRoutingChoice)return {policy:ompLocalPolicy,...auth?{auth}:{}};
  const row=compatibleRoutingPolicies(rows,'omp').find(row=>row.id===choice);
  return row&&portablePiRoutingPolicy(row.setup)?{policy:row.setup,...auth?{auth}:{}}:null;
 }

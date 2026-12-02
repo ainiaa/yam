@@ -151,7 +151,11 @@ export async function openCodexThread({executable,env,cwd,model,connection,resum
   if(catalogOnly){
    try{
     const account=await request('account/read',{refreshToken:false},signal);
-    if(connection.billing==='subscription'&&account?.account?.type!=='chatgpt')throw Error('Sign in to this Codex connection with ChatGPT');
+    if(connection.billing==='subscription'&&account?.account?.type!=='chatgpt'){
+     if(account?.account===null||account?.account?.type==='apiKey')
+      throw Object.assign(Error('Sign in to this Codex connection with ChatGPT'),{code:'codex_chatgpt_login_required'});
+     throw Error('Codex did not confirm a ChatGPT account');
+    }
     let cursor=null;const models=[];
     do{
      const page=await request('model/list',{includeHidden:false,limit:100,cursor},signal);

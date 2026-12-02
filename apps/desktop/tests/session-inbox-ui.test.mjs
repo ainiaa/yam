@@ -1,68 +1,64 @@
-// Author: Jeff.Liu.
+// Jeff.Liu. Inbox rows and actions exercise the production components without launching the desktop app.
 import {readFileSync} from 'node:fs';
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import ts from 'typescript';
-import * as history from '../src/history.ts';
+import React from 'react';
+import {renderToStaticMarkup} from 'react-dom/server';
+import {captureAttention} from '../src/attention-actions.ts';
 
-const source=ts.createSourceFile('SessionInbox.tsx',readFileSync(new URL('../src/SessionInbox.tsx',import.meta.url),'utf8'),ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
-const declaration=source.statements.find(node=>ts.isFunctionDeclaration(node)&&node.name?.text==='SessionInbox');
-const {outputText}=ts.transpileModule(declaration.getText(source).replace(/^export /,''),{compilerOptions:{jsx:ts.JsxEmit.React}});
-const React={Fragment:'fragment',createElement:(type,props,...children)=>({type,props,children})};
-const SessionInbox=new Function('React','t','groupInbox','AttentionCard',outputText+';return SessionInbox;')(
- React,value=>value,history.groupInbox,'AttentionCard');
-const nodes=node=>node&&typeof node==='object'?[node,...(node.children??[]).flat(Infinity).flatMap(nodes)]:[];
-const receipt=(kind,revision,turn_id='turn')=>({id:kind+revision,kind,revision,turn_id,read:false});
-const item=(id,entry,phase=entry.kind,status='running')=>({session:{summary:{session_id:id},status,agent:{phase,integration:'connected',unread_count:1}},receipt:entry});
+function component(name, bindings) {
+ const source = ts.createSourceFile(name+'.tsx',readFileSync(new URL('../src/'+name+'.tsx',import.meta.url),'utf8'),ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
+ const declaration = source.statements.find(node=>ts.isFunctionDeclaration(node)&&node.name?.text===name);
+ const {outputText} = ts.transpileModule(declaration.getText(source).replace(/^export /,''),{compilerOptions:{jsx:ts.JsxEmit.React}});
+ return new Function('React','t',...Object.keys(bindings),outputText+';return '+name)(React,value=>value,...Object.values(bindings));
+}
+const Icon=()=>null;
+const AttentionCard=component('AttentionCard',{captureAttention,ChevronRight:Icon,Check:Icon});
+const SessionInbox=component('SessionInbox',{AttentionCard});
+const fixture=(id,kind,current=false,read=false,revision=1)=>({
+ session:{summary:{session_id:id,title:id,cwd:'/worktree/'+id},status:'running'},
+ receipt:{id:id+'-'+revision,turn_id:'turn',revision,kind,read,error:null},current,
+});
+const elements=element=>React.isValidElement(element)
+ ? [element,...React.Children.toArray(element.props.children).flatMap(elements)] : [];
+const noAction=()=>assert.fail('rendering the inbox does not perform an action');
 
-test('inbox shows waiting and failed sessions first while preserving click provenance',()=>{
- const entries=[item('completed',receipt('response_finished',10)),item('old',receipt('needs_permission',6,'old'),'needs_permission'),
-  item('failed',receipt('failed',8),'failed','failed'),{...item('waiting',receipt('needs_permission',2)),current:true}];
+test('the list shows every loaded notification directly and keeps an approval visible after reading',()=>{
+ const items=[
+  fixture('alpha','response_finished'),fixture('alpha','response_finished',false,true,2),
+  fixture('waiting','needs_permission',true,true),fixture('historical','needs_permission'),
+ ];
+ const markup=renderToStaticMarkup(React.createElement(SessionInbox,{items,titleFor:s=>s.title,onOpen:noAction,onMarkRead:noAction}));
+ assert.equal((markup.match(/class="inbox-notice"/g)||[]).length,4);
+ assert.equal((markup.match(/data-unread="true"/g)||[]).length,2);
+ assert.ok(markup.indexOf('Pending approvals')<markup.indexOf('Notifications'));
+ assert.doesNotMatch(markup,/<details/);
+ assert.match(markup,/\/worktree\/alpha/);
+ assert.doesNotMatch(markup,/>Approve<|>Reject</);
+});
+
+test('opening a row passes the exact receipt identity and owner proof',()=>{
+ const pending=fixture('waiting','needs_permission',true,true);
+ const old=fixture('waiting','needs_permission',false,false,2);
  const calls=[];
- const tree=nodes(SessionInbox({items:entries,titleFor:summary=>summary.session_id,selectedId:null,onOpen:(...args)=>calls.push(args),onMarkRead(){}}));
- assert.deepEqual(tree.filter(node=>node.props?.className==='inbox-session-group').map(node=>node.props['aria-label']),['waiting','failed','completed','old']);
- assert.ok(tree.some(node=>node.children?.includes('Needs your attention')));
- const waiting=tree.find(node=>node.type==='AttentionCard'&&node.props.title==='waiting');
- waiting.props.onOpen();
- assert.deepEqual(calls[0],[entries[3].session,entries[3].receipt,undefined,true]);
+ const rows=elements(SessionInbox({items:[old,pending],titleFor:s=>s.title,onOpen:(...args)=>calls.push(args),onMarkRead:noAction})).filter(node=>node.type===AttentionCard);
+ assert.equal(rows.length,2);
+ rows.forEach(row=>elements(AttentionCard(row.props)).find(node=>node.props.className==='inbox-notice-open').props.onClick());
+ assert.deepEqual(calls,[[pending.session,pending.receipt,true],[old.session,old.receipt,false]]);
 });
 
-test('selected live identity supersedes a stale summary and promotes only the current receipt',()=>{
- const current=receipt('needs_permission',2),historical=receipt('failed',3,'older');
- const waiting=item('waiting',current),older=item('waiting',historical);
- const agent={phase:'needs_permission',generation:'g',turn_id:'turn',revision:3,integration:'connected',inbox:[current,historical]};
- const args={items:[older,waiting],titleFor:summary=>summary.session_id,selectedId:'waiting',onOpen(){},onMarkRead(){}};
- const selected=nodes(SessionInbox({...args,currentAgent:agent}));
- assert.equal(selected.find(node=>node.type==='AttentionCard').props.entry,current);
- const working=nodes(SessionInbox({...args,currentAgent:{...agent,phase:'working'}}));
- assert.ok(!working.some(node=>node.children?.includes('Needs your attention')));
- assert.equal(working.find(node=>node.type==='AttentionCard').props.entry,historical);
-});
-
-test('a read newer approval prevents the older approval in the same turn from becoming current',()=>{
- const old=receipt('needs_permission',1),current={...receipt('needs_permission',2),read:true};
- const waiting=item('waiting',old);
- const agent={phase:'needs_permission',generation:'g',turn_id:'turn',revision:2,integration:'connected',inbox:[old,current]};
- const [group]=history.groupInbox([waiting],'waiting',agent);
- assert.equal(group.priority,2);
-});
-
-test('an active earlier approval keeps priority after another same-turn approval resolves',()=>{
- const active={...receipt('needs_permission',1),permission_key:'active'};
- const resolved={...receipt('needs_permission',2),permission_key:'resolved'};
- const entries=[{...item('waiting',resolved),current:false},{...item('waiting',active),current:true}];
- const agent={phase:'needs_permission',generation:'g',turn_id:'turn',revision:3,integration:'connected',
-  permission_keys:['active'],inbox:[active,resolved]};
- const [group]=history.groupInbox(entries,'waiting',agent);
- assert.equal(group.priority,0);
- assert.equal(group.receipts[0],active);
-});
-
-test('owner-confirmed completion keeps click proof in the ordinary section',()=>{
- const complete={...item('completed',receipt('response_finished',1)),current:true};
+test('single read and review are independent actions for the exact row',()=>{
+ const response=fixture('completed','response_finished');
+ const approval=fixture('approval','needs_permission',true);
  const calls=[];
- const tree=nodes(SessionInbox({items:[complete],titleFor:summary=>summary.session_id,selectedId:null,onOpen:(...args)=>calls.push(args),onMarkRead(){}}));
- assert.ok(tree.some(node=>node.children?.includes('Other unread rounds')));
- tree.find(node=>node.type==='AttentionCard').props.onOpen();
- assert.equal(calls[0][3],true);
+ const rows=elements(SessionInbox({
+  items:[response,approval],titleFor:s=>s.title,onOpen:noAction,
+  onMarkRead:(...args)=>calls.push(['read',...args]),onReviewChanges:(...args)=>calls.push(['review',...args]),
+ })).filter(node=>node.type===AttentionCard);
+ assert.equal(rows[0].props.onReviewChanges,undefined);
+ const buttons=elements(AttentionCard(rows[1].props)).filter(node=>node.type==='button');
+ buttons.find(node=>node.props['aria-label']==='Mark as read').props.onClick();
+ buttons.find(node=>node.props.children==='Review task changes').props.onClick();
+ assert.deepEqual(calls,[['read',response.session,response.receipt,false],['review',response.session,response.receipt,false]]);
 });

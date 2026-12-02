@@ -32,7 +32,9 @@ const chromeSkip = process.env.YAM_TEST_HEADLESS_CHROME !== '1'
   : !existsSync(chrome) && 'Set CHROME_BIN to an installed Chromium browser';
 const source = ts.createSourceFile('App.tsx', readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 let header, sidebar, creation, viewbar;
+const sidebarActions=[];
 function visit(node) {
+  if(ts.isFunctionDeclaration(node)&&["sidebarWorkflowButton","sidebarWorkflowAction"].includes(node.name?.text))sidebarActions.push(node.getText(source));
   if(ts.isVariableDeclaration(node)&&node.name.getText(source)==="newSessionButton")creation=node.initializer;
   if (ts.isJsxElement(node) && node.openingElement.getText(source) === '<header className="topbar">') header = node;
   if (ts.isJsxElement(node) && node.openingElement.tagName.getText(source) === "aside") sidebar = node;
@@ -59,14 +61,14 @@ function layoutElement() {
 }
 const piConnection={integration:'connected',cli_path:'/Users/example-user/.npm-global/bin/pi',agent_session_id:'c349ad0b-9961-410c-aba5-61d4bea0458e',cli_version:'1.4.0'};
 function markup(interactive, collapsed, longPath, stopped=false, pi=false, terminalAvailability=null, moving=false, records=null) {
-  const bindings = {React, SessionConnection, installedPiVersion:pi?'1.5.0':null, ...Object.fromEntries(Object.entries(icons).filter(([name]) => /^[A-Z]/.test(name))), gitProjectPath:'/work',sidebarOpen: !collapsed, currentProject: {name: 'YAM'},
-    adapters:[{id:'codex',label:'Codex'},{id:'pi',label:'Pi'}],sidebarSessions,searchInput:{current:null},historyQuery:'',statusFilter:'all',unreadTotal:0,inboxOpen:false,shortcutError:null,history:[],historyCursor:null,historyLoading:false,capacityOpen:false,capacity:null,capacityError:null,capacityBusy:false,scanCapacity(){},jumpToAttention(){},addProject(){},endProjectDrag(){},
+  const bindings = {React, t:(value,args={})=>value.replace(/\{\{(\w+)\}\}/g,(match,key)=>args[key]??match), SessionConnection, installedPiVersion:pi?'1.5.0':null, ...Object.fromEntries(Object.entries(icons).filter(([name]) => /^[A-Z]/.test(name))), gitProjectPath:'/work',sidebarOpen: !collapsed, currentProject: {name: 'YAM'},
+    adapters:[{id:'codex',label:'Codex'},{id:'pi',label:'Pi'}],sidebarSessions,searchInput:{current:null},historyQuery:'',statusFilter:'all',unreadTotal:0,inboxOpen:false,inboxEntry:{current:null},compactInboxEntry:{current:null},showInbox(){},shortcutError:null,history:[],historyCursor:null,historyLoading:false,historyResultsCurrent:true,handleHistorySearchKey(){},SessionCliIcon:()=>null,taskMonitor:{current:null},taskMonitorPending:false,awaitingApprovalCount:0,hasSessionRouting:false,capacityOpen:false,capacity:null,capacityError:null,capacityBusy:false,scanCapacity(){},jumpToAttention(){},addProject(){},endProjectDrag(){},
     visibleProjects:[{path:'/work',name:'Project',sessions:records??[{summary:{session_id:'fixture',mode:'command'},status:'stopped',started_at:0}]}],projectKey:path=>path,collapsedProjects:new Set(),normalizedQuery:'',projectColor:()=>'',canRenameProject:()=>true,canMoveProject:()=>false,canArchiveSession,pinnedSessions:[],
     session: {session_id: 'fixture', cwd:'/work', launch: pi ? {mode:'interactive',adapter:'pi'} : interactive ? {mode: 'interactive',adapter:'codex'} : null},
-    setLayoutMenuHost(){},conversationOpen:false,showConversation(){},openTerminalFind(){},
+    setLayoutMenuHost(){},hasConversationView:interactive||pi,conversationVisible:false,conversationOpen:false,showConversation(){},openTerminalFind(){},
     starting:false, titleFor: () => 'Codex interactive session', visibleGitContext: longPath ? {kind: 'repository', branch: 'feature/' + 'long-branch-'.repeat(30), dirty: true, root: '/work/' + 'long-directory/'.repeat(30), common_dir: '/repo/.git'} : {kind: 'unavailable'},
     gitContextLabel, isRunning: !stopped, currentAgent: pi ? piConnection : {integration: 'connecting'}, agentLabel,
-    agentPhase:"idle",sessionStatus: stopped?'stopped':'running', statusLabels: {running:'Running',stopped:'Stopped'}, notificationsPaused: false,
+    agentPhase:"idle",sessionStatus: stopped?'stopped':'running', statusLabels: {running:'Running',stopped:'Stopped',starting:'Starting',failed:'Failed'}, notificationsPaused: false,
     historyOverview: {failed_receipts: 1,attention_sessions:0,total:1,active:1}, canNavigateReportedPrompt: () => false,
     shortcutMac: true, fileBusy: false, filePreview: null, canMoveTerminalTab: () => false,
     moveBusy: false, movePending: false, isMainWindow: true, stopAllBusy:false,reconnecting:false,reconnectBackground(){},
@@ -77,7 +79,7 @@ function markup(interactive, collapsed, longPath, stopped=false, pi=false, termi
   const creationCode=transpile('return ('+creation.getText(source)+');');
   bindings.newSessionButton=componentFunction(...Object.keys(bindings),creationCode)(...Object.values(bindings));
   const element = componentFunction(...Object.keys(bindings), code)(...Object.values(bindings));
-  const asideCode=transpile('return ('+sidebar.getText(source)+');');
+  const asideCode=transpile(sidebarActions.join('\n')+'\nreturn ('+sidebar.getText(source)+');');
   const aside=componentFunction(...Object.keys(bindings),asideCode)(...Object.values(bindings));
   const viewCode=transpile('return ('+viewbar.getText(source)+');');
   const view=componentFunction(...Object.keys(bindings),viewCode)(...Object.values(bindings));
@@ -257,12 +259,13 @@ test('the workspace Git lookup follows the actual local session directory and ex
 
 test('sidebar shows the current Agent phase in text and keeps ended phases historical',()=>{
  const render=(status,phase='working',integration='connected')=>markup(true,false,false,false,false,null,false,[{summary:{session_id:'fixture',mode:'interactive',adapter:'codex'},status,agent:{phase,integration,unread_count:2},started_at:0}]);
- for(const [status,phase,label] of [['running','working','Working'],['starting','idle','Ready'],['running','needs_permission','Permission required'],['needs_attention','needs_attention','Response ready · may continue'],['running','unknown','Round status unknown']]){
-  const html=render(status,phase);assert.match(html,new RegExp('<small[^>]*>Codex · '+label+'</small>'));assert.match(html,/2 unread/);
+ for(const [status,phase,label] of [['running','working','Working'],['starting','idle','Starting'],['running','needs_permission','Permission required'],['needs_attention','needs_attention','Response ready · may continue']]){
+  const html=render(status,phase);assert.match(html,new RegExp('<small[^>]*>'+label+'</small>'));assert.match(html,/2 unread/);
  }
- assert.match(render('running','working','connecting'),/<small[^>]*>Codex · Awaiting trusted hook<\/small>/);
- assert.match(render('running','working','unavailable'),/<small[^>]*>Codex · Integration unavailable<\/small>/);
- for(const status of ['stopped','failed','succeeded'])assert.doesNotMatch(render(status),/<small[^>]*>Codex · Working<\/small>/);
+ assert.match(render('running','working','connecting'),/<small[^>]*>Awaiting trusted hook<\/small>/);
+ assert.match(render('running','working','unavailable'),/<small[^>]*>Integration unavailable<\/small>/);
+ assert.doesNotMatch(render('running','unknown'),/<small[^>]*>Round status unknown<\/small>/);
+ for(const status of ['stopped','failed','succeeded'])assert.doesNotMatch(render(status),/<small[^>]*>Working<\/small>/);
 });
 
 test('both native windows admit a 720 by 600 side-by-side workspace',()=>{

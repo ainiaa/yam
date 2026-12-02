@@ -55,7 +55,7 @@ impl PreparedStorage {
             root.join("providers").join(&launch.adapter),
             home.to_path_buf(),
         ];
-        let paths = if launch.adapter == "claude" {
+        let paths = if matches!(launch.adapter.as_str(), "claude" | "agy") {
             vec![home.join("yam-connection.json")]
         } else {
             directories.push(home.join(".gemini"));
@@ -257,6 +257,13 @@ pub(crate) fn prepare(
                     );
                 }
             }
+        } else if launch.adapter == "agy" {
+            vars.insert("HOME".into(), home.to_string_lossy().into_owned());
+            if cfg!(windows) {
+                vars.insert("USERPROFILE".into(), home.to_string_lossy().into_owned());
+            }
+            vars.insert("GEMINI_API_KEY".into(), key);
+            vars.insert("GOOGLE_GEMINI_BASE_URL".into(), provider.base_url.clone());
         } else {
             let config = home.join(".gemini");
             crate::background::private_root(&config)?;
@@ -630,6 +637,7 @@ pub(crate) fn conflicting_env(name: &str) -> bool {
                 | "CLAUDE_CODE_USE_VERTEX"
                 | "CLAUDE_CODE_USE_FOUNDRY"
                 | "GEMINI_CLI_HOME"
+                | "AGY_ADC_AUTH"
                 | "GEMINI_API_KEY"
                 | "GOOGLE_API_KEY"
                 | "GOOGLE_APPLICATION_CREDENTIALS"
@@ -1133,6 +1141,14 @@ pub(crate) fn validate_launch_args(
 
 impl ProviderConfig {
     pub(crate) fn command_overrides(&self, adapter: &str) -> Result<Vec<String>, String> {
+        if adapter == "agy" {
+            return Ok(vec![
+                "--settings".into(),
+                r#"{"modelProvider":"gemini"}"#.into(),
+                "--model".into(),
+                self.model.clone(),
+            ]);
+        }
         if adapter != "codex" {
             return Ok(vec!["--model".into(), self.model.clone()]);
         }
@@ -1161,7 +1177,7 @@ impl ProviderConfig {
             "codex" => adapter == "codex",
             "deepseek" => matches!(adapter, "codex" | "claude"),
             "claude" => adapter == "claude",
-            "gemini" => matches!(adapter, "gemini" | "claude"),
+            "gemini" => matches!(adapter, "agy" | "gemini" | "claude"),
             "custom" => matches!(adapter, "codex" | "claude" | "gemini"),
             _ => false,
         } || self.model.is_empty()
@@ -1199,6 +1215,18 @@ impl ProviderConfig {
             }
         }
         let args = crate::parse_agent_args(extra_args)?;
+        if adapter == "agy"
+            && ((!args.is_empty() && args != ["--yam-chat"])
+                || !self.model.starts_with(|c: char| c.is_ascii_alphanumeric())
+                || !self
+                    .model
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)))
+        {
+            return Err(
+                "Choose the Antigravity API model and source in the connection settings".into(),
+            );
+        }
         validate_launch_args(adapter, &args, true)?;
         Ok(())
     }
@@ -1215,6 +1243,59 @@ mod tests {
     }
     fn launch(provider: Value) -> AgentLaunch {
         serde_json::from_value(json!({"adapter":"codex","mode":"interactive","extra_args":"","prompt":null,"provider":provider})).unwrap()
+    }
+
+    #[test]
+    fn agy_gemini_api_binds_endpoint_key_home_and_cli_settings() {
+        let fixture = Fixture::new();
+        let mut launch = launch(json!({"id":"gemini","model":"gemini-4-neon-high",
+            "base_url":"https://gateway.example","api_key_env":"TEST_GATEWAY_KEY"}));
+        launch.adapter = "agy".into();
+        assert!(super::prepare(&fixture.0, &launch, &|_| None).is_err());
+        for arg in [
+            "--settings override",
+            "--model different",
+            "--yam-chat --model other",
+        ] {
+            assert!(launch
+                .provider
+                .as_ref()
+                .unwrap()
+                .validate("agy", arg)
+                .is_err());
+        }
+        for arg in ["", "--yam-chat"] {
+            launch.extra_args = arg.into();
+            let command = agent_command(Path::new("agy"), &launch).unwrap();
+            let argv: Vec<_> = command
+                .get_argv()
+                .iter()
+                .map(|a| a.to_str().unwrap())
+                .collect();
+            assert_eq!(
+                argv,
+                [
+                    "agy",
+                    "--settings",
+                    r#"{"modelProvider":"gemini"}"#,
+                    "--model",
+                    "gemini-4-neon-high"
+                ]
+            );
+            let environment = super::prepare(&fixture.0, &launch, &|name| {
+                (name == "TEST_GATEWAY_KEY").then(|| "only-fixture-value".into())
+            })
+            .unwrap();
+            assert_eq!(environment.vars["GEMINI_API_KEY"], "only-fixture-value");
+            assert_eq!(
+                environment.vars["GOOGLE_GEMINI_BASE_URL"],
+                "https://gateway.example"
+            );
+            let home = environment.home.unwrap();
+            assert_eq!(Path::new(&environment.vars["HOME"]), home);
+            let saved = std::fs::read_to_string(home.join("yam-connection.json")).unwrap();
+            assert!(!saved.contains("only-fixture-value"));
+        }
     }
 
     #[test]

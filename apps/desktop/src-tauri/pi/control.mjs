@@ -1,4 +1,4 @@
-// Author: Jeff.Liu. This channel carries controls and public status, never conversation contents.
+// Author: Jeff.Liu. Conversation text is returned only to an authenticated request.
 import {createServer} from 'node:net';
 import {randomBytes,timingSafeEqual} from 'node:crypto';
 import {writeFileSync,renameSync,unlinkSync} from 'node:fs';
@@ -22,7 +22,11 @@ export async function serveControls(path,generation,snapshot,control,catalog) {
     if(Object.keys(request).some(k=>!['token','generation','revision','action','data'].includes(k)))throw Error('Invalid Pi control request');
     socket.setTimeout(20000,()=>socket.destroy());
     if(request.action==='catalog')socket.end(JSON.stringify({ok:true,state:snapshot(),models:catalog()}));
-    else {await control(request);socket.end(JSON.stringify({ok:true,state:snapshot()}));}
+    else {
+     const result=await control(request);
+     const conversation=['conversation-state','conversation-send','conversation-interrupt','conversation-config','conversation-approval'].includes(request.action);
+     socket.end(JSON.stringify(conversation?{ok:true,conversation:result,state:snapshot()}:{ok:true,state:snapshot()}));
+    }
    }catch(e){socket.end(JSON.stringify({ok:false,error:String(e.message).slice(0,1000)}));}
   });
  });

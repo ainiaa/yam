@@ -65,38 +65,39 @@ export function GitPatchView({patch,description,onEditLine,onReviewLine}: {patch
   </div>;
 }
 
-export function GitChanges({path, owner, sessionId = null,active=true,onOpenFile,onReview}: {path: string; owner: number; active?:boolean; sessionId?:string|null;onOpenFile?:(target:DiffTarget)=>void;onReview?:(target:DiffTarget)=>void}) {
-  const [open, setOpen] = useState(false);
-  const [comparison,setComparison]=useState<{path:string;owner:number;baseline:string}|null>(null);
+export function GitChanges({path, owner, sessionId = null,active=true,openRequest,onOpenFile,onReview}: {path: string; owner: number; active?:boolean; openRequest?:number; sessionId?:string|null;onOpenFile?:(target:DiffTarget)=>void;onReview?:(target:DiffTarget)=>void}) {
+  const [panel,setPanel]=useState({open:openRequest!==undefined,request:openRequest});
+  const open=panel.open||panel.request!==openRequest;
+  const [comparison,setComparison]=useState<{scope:string;baseline:string}|null>(null);
   const [baselineDraft,setBaselineDraft]=useState("");
-  const baseline=comparison?.path===path&&comparison.owner===owner?comparison.baseline:undefined;
-  const previewScope=JSON.stringify([path,owner,sessionId,open,baseline]);
+  const scope=JSON.stringify([path,owner,openRequest]);
+  const baseline=comparison?.scope===scope?comparison.baseline:undefined;
+  const previewScope=JSON.stringify([scope,sessionId,open,baseline]);
   const [preview,setPreview]=useState<{scope:string;id:number;target?:PreviewTarget}|null>(null);
   const previewSequence=useRef(0);
   useEffect(()=>{setPreview(null);},[previewScope]);
-  const [snapshot, setState] = useState<(GitChangesState & {path: string; owner: number;baseline?:string}) | null>(null);
+  const [snapshot, setState] = useState<(GitChangesState & {scope:string;baseline?:string}) | null>(null);
   // Hide stale data during render, before passive effects can cancel the old query.
-  const state = open && snapshot?.path === path && snapshot.owner === owner&&snapshot.baseline===baseline ? snapshot : null;
+  const state = open&&snapshot?.scope===scope&&snapshot.baseline===baseline?snapshot:null;
   const controller = useRef(new GitChangesController());
-  const context = useRef({path, owner, open,sessionId,baseline});
-  context.current = {path, owner, open,sessionId,baseline};
+  const context = useRef({scope,open,sessionId,baseline,active});
+  context.current = {scope,open,sessionId,baseline,active};
   const load = useCallback((selection?: {path: string; side: "staged" | "worktree"|"committed"}, root?: string,background=false) => {
-    const directory = path, currentOwner = owner;
-    if(baseline===""||context.current.baseline!==baseline||context.current.path!==directory||context.current.owner!==currentOwner||!context.current.open)return Promise.resolve();
+    if(baseline===""||context.current.baseline!==baseline||context.current.scope!==scope||!context.current.active||!context.current.open)return Promise.resolve();
     return controller.current.load(
       (args: GitChangesRequest) => invoke("get_git_changes", args),
       token => invoke("cancel_git_changes", {query_token: token}),
       next => {
         const current = context.current;
-        if (current.open && current.path === directory && current.owner === currentOwner&&current.baseline===baseline&&!(background&&next.kind==="loading")) setState({...next, path: directory, owner: currentOwner,baseline});
+        if(current.open&&current.active&&current.scope===scope&&current.baseline===baseline&&!(background&&next.kind==="loading"))setState({...next,scope,baseline});
       },
       selection,
       root,
     );
-  }, [path, owner,baseline]);
-  function selectComparison(next:string|undefined){if(next===baseline){void load();return;}context.current.baseline=next;controller.current.cancel();setState(null);setPreview(null);setComparison(next===undefined?null:{path,owner,baseline:next});}
+  }, [scope,baseline]);
+  function selectComparison(next:string|undefined){if(next===baseline){void load();return;}context.current.baseline=next;controller.current.cancel();setState(null);setPreview(null);setComparison(next===undefined?null:{scope,baseline:next});}
   useEffect(() => {
-    context.current = {path, owner, open,sessionId,baseline};
+    context.current = {...context.current,scope,open,sessionId,baseline};
     controller.current.select(path, String(owner),baseline);
     setState(null);
     return () => {
@@ -117,7 +118,7 @@ export function GitChanges({path, owner, sessionId = null,active=true,onOpenFile
     controller.current.cancel();
     setState(null);
     setPreview(null);
-    setOpen(false);
+    setPanel({open:false,request:openRequest});
   };
   const value = state?.kind === "ready" ? state.value : null;
   const refreshState=useRef(state);refreshState.current=state;
@@ -130,7 +131,7 @@ export function GitChanges({path, owner, sessionId = null,active=true,onOpenFile
     });
   },[open,active,load]);
   function act(file:string,line:number|null,side:"old"|"new",basis:"staged"|"worktree",action:((target:DiffTarget)=>void)|undefined,reviewPatch?:ReviewPatch){
-    const current=context.current;if(!action||!value?.root||!sessionId||!current.open||current.path!==path||current.owner!==owner||current.sessionId!==sessionId||current.baseline!==baseline)return;
+    const current=context.current;if(!action||!value?.root||!sessionId||!current.open||current.scope!==scope||current.sessionId!==sessionId||current.baseline!==baseline)return;
     action({sessionId,absolutePath:`${value.root.replace(/\/$/,"")}/${file}`,line,side,basis,...(reviewPatch?{reviewPatch}:{})});
   }
   function reviewLine(side:"old"|"new",line:number) {
@@ -140,7 +141,7 @@ export function GitChanges({path, owner, sessionId = null,active=true,onOpenFile
     }
   }
   return <section className="git-changes">
-    {!open ? <button type="button" onClick={() => setOpen(true)} disabled={!path}>{t("Git changes")}</button> : <>
+    {!open ? <button type="button" onClick={()=>setPanel({open:true,request:openRequest})} disabled={!path}>{t("Git changes")}</button> : <>
       <div className="git-changes-heading">
         <h3>{t("Git changes")}</h3><button type="button" onClick={close}>{t("Close Git changes")}</button>
       </div>
@@ -170,7 +171,7 @@ export function GitChanges({path, owner, sessionId = null,active=true,onOpenFile
           {sessionId&&onOpenFile&&<button type="button" disabled={row.unsupported} onClick={()=>act(row.path,null,"new","worktree",onOpenFile)}>{t("Edit current file")}</button>}
           {baseline===undefined&&sessionId&&onReview&&<button type="button" onClick={()=>act(row.path,null,"new","worktree",onReview)}>{t("Review this file")}</button>}
           <button type="button" aria-label={t("Preview current file {{value0}}", {value0:row.path})} disabled={row.unsupported} onClick={()=>{
-            const current=context.current;if(!current.open||current.path!==path||current.owner!==owner||current.sessionId!==sessionId||current.baseline!==baseline)return;
+            const current=context.current;if(!current.open||current.scope!==scope||current.sessionId!==sessionId||current.baseline!==baseline)return;
             setPreview({scope:previewScope,id:++previewSequence.current,target:sessionId&&value.root?{sessionId,path:`${value.root.replace(/\/$/,"")}/${row.path}`}:undefined});
           }}>{t("Preview current file")}</button>
         </li>)}</ul>

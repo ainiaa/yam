@@ -1,0 +1,12 @@
+# Author: Jeff.Liu
+startup:
+  quiet: true
+statusLine:
+  preset: custom
+  separator: pipe
+  contextLine: off
+  sessionAccent: false
+  transparent: true
+  compactThinkingLevel: false
+  leftSegments: [vim, model, mode, path]
+  rightSegments: [context_pct]

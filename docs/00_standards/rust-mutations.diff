@@ -1,26 +1,26 @@
 --- a/src/agent_events.rs
 +++ b/src/agent_events.rs
-@@ -498 +498 @@
+@@ -544 +544 @@
 -__YAM_MUTATION_SCOPE__
 +        if entry.revision != revision {
-@@ -638 +638 @@
+@@ -691 +691 @@
 -__YAM_MUTATION_SCOPE__
 +        if record.agent.generation != generation
-@@ -639 +639 @@
+@@ -692 +692 @@
 -__YAM_MUTATION_SCOPE__
 +            || !["starting", "running"].contains(&record.status.as_str())
-@@ -756 +756 @@
+@@ -912 +912 @@
 -__YAM_MUTATION_SCOPE__
 +            if entry.revision != revision {
-@@ -806 +806 @@
+@@ -962 +962 @@
 -__YAM_MUTATION_SCOPE__
 +                            && e.revision == expected.revision
-@@ -807 +807 @@
+@@ -963 +963 @@
 -__YAM_MUTATION_SCOPE__
 +                            && !e.read
-@@ -902 +902 @@
+@@ -1058 +1058 @@
 -__YAM_MUTATION_SCOPE__
 +                    .is_some_and(|(next, _)| now < *next)
-@@ -952 +952 @@
+@@ -1108 +1108 @@
 -__YAM_MUTATION_SCOPE__
 +        if !paused {

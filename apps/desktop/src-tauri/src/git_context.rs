@@ -18,6 +18,8 @@ pub(crate) struct GitContext {
     dirty: Option<bool>,
     root: Option<String>,
     common_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worktrees: Option<Vec<String>>,
 }
 #[cfg(test)]
 thread_local! {
@@ -559,6 +561,68 @@ struct QueryOutput<'a> {
     changes: Option<(&'a str, Option<(&'a str, &'a str)>)>,
     baseline: Option<&'a str>,
     inventory: Option<&'a mut TrackedInventory>,
+    worktrees: bool,
+}
+
+fn verified_worktree_roots(
+    root: &Path,
+    common: &str,
+    git: &Path,
+    env: &[(std::ffi::OsString, std::ffi::OsString)],
+    budget: &mut Budget,
+) -> Result<Vec<String>, String> {
+    let output = git_command(
+        git,
+        root,
+        env,
+        budget,
+        &["worktree", "list", "--porcelain", "-z"],
+    )?;
+    if !output.status.success() {
+        return Err("git_query_failed".into());
+    }
+    let list = std::str::from_utf8(&output.stdout).map_err(|_| "git_query_failed")?;
+    let root_text = root.to_str().ok_or("git_invalid_path")?;
+    let mut roots = vec![root_text.to_owned()];
+    for entry in list.split("\0\0").take(64) {
+        let Some(path) = entry
+            .split('\0')
+            .next()
+            .and_then(|field| field.strip_prefix("worktree "))
+        else {
+            continue;
+        };
+        if path.len() > 4096
+            || path.chars().any(char::is_control)
+            || roots.iter().any(|value| value == path)
+            || !Path::new(path).is_absolute()
+        {
+            continue;
+        }
+        // A stale registration can point to a directory now owned by another repository.
+        let actual = git_command(
+            git,
+            Path::new(path),
+            env,
+            budget,
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--show-toplevel",
+                "--git-common-dir",
+            ],
+        );
+        if actual
+            .and_then(checked_text)
+            .is_ok_and(|text| text.lines().eq([path, common]))
+        {
+            roots.push(path.to_owned());
+            if roots.len() == 64 {
+                break;
+            }
+        }
+    }
+    Ok(roots)
 }
 fn query_snapshot_changes(
     path: &Path,
@@ -573,6 +637,7 @@ fn query_snapshot_changes(
         changes,
         inventory,
         baseline,
+        worktrees,
     } = output;
     check_cancel(cancel)?;
     let _query = QUERY_GATE.try_lock().map_err(|_| "git_busy")?;
@@ -649,6 +714,7 @@ fn query_snapshot_changes(
                 dirty: None,
                 root: None,
                 common_dir: None,
+                worktrees: None,
             },
             None,
             changes.map(|(token, _)| GitChanges {
@@ -1287,6 +1353,17 @@ fn query_snapshot_changes(
                 .collect(),
         };
     }
+    let worktrees = if worktrees {
+        Some(verified_worktree_roots(
+            &root,
+            parts[1],
+            git,
+            &env,
+            &mut budget,
+        )?)
+    } else {
+        None
+    };
     Ok((
         GitContext {
             kind: if branch.is_some() {
@@ -1299,6 +1376,7 @@ fn query_snapshot_changes(
             dirty: Some(!status.stdout.is_empty() || !staged.stdout.is_empty()),
             root: Some(parts[0].into()),
             common_dir: Some(parts[1].into()),
+            worktrees,
         },
         snapshot,
         change_result,
@@ -1320,6 +1398,26 @@ pub(crate) fn query(path: &Path) -> Result<GitContext, String> {
     let git = crate::find_executable("git").ok_or("git_missing")?;
     let resolver_cwd = std::env::current_dir().map_err(|_| "git_missing")?;
     query_resolved_git(path, &git, &resolver_cwd)
+}
+pub(crate) fn query_with_worktrees(path: &Path, include: bool) -> Result<GitContext, String> {
+    if !include {
+        return query(path);
+    }
+    let git = crate::find_executable("git").ok_or("git_missing")?;
+    let fixed = fixed_git(&git, &std::env::current_dir().map_err(|_| "git_missing")?)?;
+    query_snapshot_changes(
+        path,
+        &fixed,
+        config_environment()?,
+        || {},
+        false,
+        QueryOutput {
+            worktrees: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .map(|(context, _, _)| context)
 }
 fn query_resolved_git(path: &Path, git: &Path, resolver_cwd: &Path) -> Result<GitContext, String> {
     let fixed = fixed_git(git, resolver_cwd)?;
@@ -1703,6 +1801,33 @@ mod tests {
         assert_eq!(value.branch.as_deref(), Some("linked-fixture"));
         assert_eq!(value.root.as_deref(), linked.to_str());
         assert_eq!(value.common_dir, query(&repo.0).unwrap().common_dir);
+    }
+    #[test]
+    fn inbox_repository_worktrees_exclude_replaced_registration_and_ordinary_status_omits_them() {
+        let _serial = serial_query_test();
+        let repo = Repo::new();
+        repo.commit();
+        let linked = repo.0.join("linked");
+        let stale = repo.0.join("stale");
+        for (branch, path) in [("linked-branch", &linked), ("stale-branch", &stale)] {
+            repo.git(&["worktree", "add", "-b", branch, path.to_str().unwrap()]);
+        }
+        fs::remove_dir_all(&stale).unwrap();
+        fs::create_dir(&stale).unwrap();
+        assert!(Command::new("git")
+            .current_dir(&stale)
+            .args(["init", "-b", "foreign"])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let ordinary = serde_json::to_value(query(&linked).unwrap()).unwrap();
+        assert!(ordinary.get("worktrees").is_none());
+        let scoped = query_with_worktrees(&linked, true).unwrap();
+        let roots = scoped.worktrees.unwrap();
+        assert!(roots.contains(&repo.0.to_string_lossy().into_owned()));
+        assert!(roots.contains(&linked.to_string_lossy().into_owned()));
+        assert!(!roots.contains(&stale.to_string_lossy().into_owned()));
     }
     #[test]
     fn t12_missing_git_fixed_error() {
@@ -2238,6 +2363,7 @@ mod tests {
                 changes: Some(("ignore-test", Some(("file.txt", "worktree")))),
                 baseline: None,
                 inventory: Some(&mut inventory),
+                worktrees: false,
             },
             None,
         )

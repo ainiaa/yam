@@ -4,11 +4,12 @@ import {openUrl} from '@tauri-apps/plugin-opener';
 import {Select} from './Select';
 import type {SettingsNavigationRenderer} from './SettingsNavigation';
 import {t} from './i18n';
-import {codexQuickSetupConfig,codexRoutingConfig,codexRoutingDraft,buildCodexRoutingConfig,validateCodexDraft,compatibleRoutingPolicies,launchRoutingPolicy,routingPolicyPayload,supportsDesktopRouting,type LiveRoutingPolicy,type RoutingPolicy} from './routing-policies';
+import {piUsesNativeCodexQuota} from './subscription-quota';
+import {codexQuickSetupConfig,codexRoutingConfig,codexRoutingDraft,buildCodexRoutingConfig,validateCodexDraft,compatibleRoutingPolicies,launchRoutingIssue,launchRoutingPolicy,ompLocalRoutingChoice,routingPolicyPayload,type LiveRoutingPolicy,type RoutingPolicy} from './routing-policies';
 import {defaultRules,defaultTierRules,validateRules,rulesVersion,workflowRoles,type TaskRules,type TaskRule,type ClassificationRule,type ExecutionRule,type CollaborationWorkflow,type WorkflowCandidate} from '../src-tauri/pi/task-rules.mjs';
 import {modelPresentation} from '../src-tauri/pi/model-label.mjs';
 import {connectionDetails,isProviderConfig} from './provider-config';
-import {buildNativeModelArgs,parseNativeModelDefaults,buildPiArgs,hasPiRoutingSelection,knownClassifierBilling,maxPiBackupModels,parsePiDraft,piExecutionTiers,piLevels,piModelCatalogSource,piSetupMapping,piSetupStorageKey,portablePiRoutingPolicy,piSubscriptionCatalog,piSubscriptionOnly,probePiSetupModel,restorePiSetup,selectPiSetupModel,validatePiDraft,verifyPiSetup,type NativeFailure,type PiDraft,type PiModel,type PiRouteMatches,type PiRoutePreview,type PiRoutingState,type PiSessionRoutingMode,type PiSnapshot} from './pi-routing';
+import {buildNativeModelArgs,parseNativeModelDefaults,buildPiArgs,hasPiRoutingSelection,knownClassifierBilling,maxPiBackupModels,parsePiDraft,piExecutionTiers,piLevels,piModelCatalogSource,piSetupExtraProbes,piSetupMapping,piSetupStorageKey,portablePiRoutingPolicy,piSubscriptionCatalog,piSubscriptionOnly,probePiSetupModel,restorePiSetup,selectPiSetupModel,validatePiDraft,verifyPiSetup,type NativeFailure,type PiDraft,type PiModel,type PiRouteMatches,type PiRoutePreview,type PiRoutingState,type PiSessionRoutingMode,type PiSnapshot} from './pi-routing';
 type Invoke=<T>(command:string,args?:Record<string,unknown>)=>Promise<T>;
 type CodexConnections=ReturnType<typeof codexRoutingConfig>['connections'];
 type RoutingModelMetadata=Pick<PiModel,'source'|'billing'|'legacy_alias'>;
@@ -44,14 +45,16 @@ function routePreviewText(preview:PiRoutePreview,modelLabel:(key:string)=>string
   `${t('Classification time')}: ${preview.latencyMs} ms · ${t('Model-reported cost')}: ${preview.cost??t('Unknown cost')}`,
   t('Policy preview only. Model capabilities, capacity and cache can change the final selection.')].filter(Boolean).join('\n');
 }
-function routingModelOptions(models:PiModel[],connections?:CodexConnections|null){
- const groups=new Map<string,{model:PiModel;label:string}[]>();
+type RoutingModelOption=RoutingModelMetadata&Pick<PiModel,'key'|'name'>&{disabled?:boolean};
+function routingModelOptions(models:readonly RoutingModelOption[],connections?:CodexConnections|null){
+ const groups=new Map<string,{model:RoutingModelOption;label:string}[]>();
  for(const model of models){
   const {source,label}=routingModelPresentation(model.key,model,connections),rows=groups.get(source)??[];
   rows.push({model,label});groups.set(source,rows);
  }
- return Array.from(groups,([source,rows])=><optgroup key={source} label={source}>{rows.map(({model,label})=><option key={model.key} value={model.key} data-search={`${model.name} ${model.key}`}>{label}</option>)}</optgroup>);
+ return Array.from(groups,([source,rows])=><optgroup key={source} label={source}>{rows.map(({model,label})=><option key={model.key} value={model.key} disabled={model.disabled} data-search={`${model.name} ${model.key}`}>{label}</option>)}</optgroup>);
 }
+export {routingModelOptions,routingModelPresentation};
 function codexConnectionLabels(connections:CodexConnections,models:PiModel[]=[]){
  const labels=Object.entries(connections).map(([key,connection])=>{
   const gateway='gateway' in connection,native='native' in connection;
@@ -166,6 +169,7 @@ export function PiRoutingConfig({args,cwd,invoke,onChange,onValidity,onSaved,ins
  const setupChoices=setupSourceModels.filter(model=>model.levels.includes('high'));
  const setupSelection=setupChoices.some(model=>model.key===setupModel)?setupModel:'';
  const configured=!!draft&&hasPiRoutingSelection(draft);
+ const extraProbes=!configured&&setupSelection?piSetupExtraProbes(setupSelection,setupChoices):[];
  const argsRef=useRef(args);argsRef.current=args;
  useEffect(()=>{if(!visible||onSaved)return;try{const restored=restorePiSetup(args,localStorage.getItem(piSetupStorageKey));if(restored)onChange(restored);}catch{}},[visible]);
  useEffect(()=>{const dialog=root.current?.closest('dialog');if(!dialog){setVisible(true);return;}const read=()=>setVisible(dialog.open);read();const observer=new MutationObserver(read);observer.observe(dialog,{attributes:true,attributeFilter:['open']});return()=>observer.disconnect();},[]);
@@ -211,16 +215,20 @@ export function PiRoutingConfig({args,cwd,invoke,onChange,onValidity,onSaved,ins
   }catch{if(current===version.current&&scopeRef.current===scope)setSetupStatus(adapter==='codex'?'Could not discover Codex models. Check the background version, connection and official CLI login.':'Could not discover Pi models. Check Pi installation and login, then scan again.');}
   finally{if(current===version.current)setBusy(false);}
  }
- async function verifySetup(){
+ async function verifySetup(approvedTierModels?:readonly string[]){
   if(!draft||!setupSelection||busy||setupDefaultDirectory||!scanned)return;const current=++version.current,original=args;setBusy(true);setSetupStatus('');
   try{
-   const probeArgs=adapter==='codex'?'':args,probe=adapter==='codex'?async <T,>(_name:string,params?:Record<string,unknown>)=>await invokeCatalog(params??{}) as T:invoke;
+   const probeArgs=adapter==='codex'?'':args;
+   const probe=async <T,>(name:string,params?:Record<string,unknown>)=>{
+    if(current!==version.current||argsRef.current!==original||scopeRef.current!==scope)throw Error('Model verification cancelled');
+    return adapter==='codex'?await invokeCatalog(params??{}) as T:invoke<T>(name,params);
+   };
    if(configured){
     await probePiSetupModel(probeArgs,cwd,setupSelection,probe,setupGateway,adapter);
     if(current===version.current&&argsRef.current===original&&scopeRef.current===scope)setSetupStatus('Model verified. Your routing roles and reasoning are unchanged.');
     return;
    }
-   const result=await verifyPiSetup(probeArgs,cwd,setupSelection,probe,setupGateway,adapter);
+   const result=await verifyPiSetup(probeArgs,cwd,setupSelection,probe,setupGateway,adapter,approvedTierModels);
    if(current!==version.current||argsRef.current!==original||scopeRef.current!==scope)return;
    setSetupStatusScope(JSON.stringify([cwd,result.mapping.gateway,adapter,adapter==='codex'?codexRoutingConfig(args).connections:null]));
    const raw=JSON.stringify(result.mapping);
@@ -252,6 +260,8 @@ export function PiRoutingConfig({args,cwd,invoke,onChange,onValidity,onSaved,ins
    {!onSaved&&<button type="button" disabled={busy} onClick={applySavedSetup}>{t('Use saved routing policy')}</button>}
    {scanned&&setupSourceModels.length>0&&<p className="settings-help">{setupChoices.length?t('Quick setup shows {{available}} of {{total}} models with high reasoning.',{available:setupChoices.length,total:setupSourceModels.length}):t('No discovered model supports high reasoning. Choose compatible models or adjust execution rules.')}</p>}
    {scanned&&setupChoices.length>0&&<><RoutingModelPicker label={t('Model to verify')} models={setupChoices} value={setupSelection} connections={connections} disabled={busy} onChange={e=>setSetupModel(e.target.value)} onBrowse={()=>setSetupModel('')}/><button type="button" disabled={busy||!setupSelection||setupDefaultDirectory} onClick={()=>void verifySetup()}>{t(configured?'Verify model':'Verify and initialize routing roles')}</button></>}
+   {scanned&&extraProbes.length>0&&<><p className="settings-help">{t('Optional tier probes use your subscription quota. Additional models: {{models}}',{models:extraProbes.join(', ')})}</p>
+    <button type="button" disabled={busy||setupDefaultDirectory} onClick={()=>void verifySetup(extraProbes)}>{t('Verify listed models and initialize tiers')}</button></>}
    {setupStatus&&setupStatusScope===scope&&(!onSaved||setupStatus!=='Routing roles saved on this device.')&&<p role="status">{t(setupStatus)}</p>}
    {setupScope===scope&&setupGatewayWarning&&(gateway!==null||gateways.includes('magpie'))&&<p className="settings-help" role="status">{t('Magpie gateway model catalog unavailable. Check the gateway; Pi native models remain available.')}</p>}
    {setupScope===scope&&setupDefaultDirectory&&<p className="settings-help" role="status">{t(adapter==='codex'?'The project directory is unavailable. Models were scanned using the local Codex configuration.':'The project directory is unavailable. Models were scanned using the local Pi configuration.')} {t('Choose an existing project directory to verify a model.')}</p>}
@@ -339,54 +349,66 @@ export function LaunchConfigurationSummary({launch,label,routingName,routingConf
     parts.push(t('Routing channels: {{channels}}',{channels:channels.join(' + ')||t('Configured channels')}));
    }else parts.push(t(piSubscriptionOnly(launch.extra_args)?'Subscription only':'Configured channels'));
   }else if(launch.adapter!=='shell'&&launch.adapter!=='custom'){
-   const selection=launch.adapter==='codex'||launch.adapter==='pi'?parseNativeModelDefaults(launch.adapter,launch.extra_args):null;
-   const model=isProviderConfig(launch.provider)?launch.provider.model:selection?.model;
-   if(model)parts.push(t('Fixed model: {{model}} · {{effort}}',{model,effort:selection?.effort||t('Use CLI defaults')}));
-   else if(selection)parts.push(selection.effort?t('Default reasoning: {{effort}}',{effort:selection.effort}):t('Use CLI defaults'));
+   const selection=launch.adapter==='codex'||launch.adapter==='pi'||launch.adapter==='omp'||launch.adapter==='agy'?parseNativeModelDefaults(launch.adapter,launch.extra_args):null;
    const connection=connectionDetails(launch);
+   const model=isProviderConfig(launch.provider)?connection.model:selection?.model;
+   if(model==='Model selected by CLI configuration')parts.push(t(model));
+   else if(model)parts.push(t('Fixed model: {{model}} · {{effort}}',{model,effort:selection?.effort||t('Use CLI defaults')}));
+   else if(selection)parts.push(selection.effort?t('Default reasoning: {{effort}}',{effort:selection.effort}):t('Use CLI defaults'));
    parts.push(t(isProviderConfig(launch.provider)&&['localhost','127.0.0.1','[::1]'].includes(new URL(launch.provider.base_url).hostname)?'Local gateway':connection.source));
   }
  }catch{parts.splice(1,parts.length,t('Launch configuration needs attention'));}
  return <p className="settings-help launch-configuration-summary" role="status" aria-label={t('Effective launch configuration')}>{parts.join(' · ')}</p>;
 }
 
-export function NativeModelDefaults({adapter,args,cwd,invoke,onChange,modelLocked=false}:{adapter:'pi'|'codex';args:string;cwd:string;invoke:Invoke;onChange:(args:string)=>void;modelLocked?:boolean}){
+export function NativeModelDefaults({adapter,args,cwd,invoke,onChange,modelLocked=false}:{adapter:'pi'|'codex'|'omp';args:string;cwd:string;invoke:Invoke;onChange:(args:string)=>void;modelLocked?:boolean}){
  const [models,setModels]=useState<PiModel[]>([]),[error,setError]=useState('');
  let selection={model:'',effort:''},issue='';try{selection=parseNativeModelDefaults(adapter,args);}catch(error){issue=String(error);}
  useEffect(()=>{
-  let stopped=false;setModels([]);setError('');
+  let stopped=false;setError('');
+  if(adapter==='omp')return;
   void invoke<{models:PiModel[]}>(adapter==='codex'?'codex_routing_catalog':'pi_routing_catalog',adapter==='codex'?{cwd,config:JSON.stringify(codexRoutingConfig(''))}:{cwd,gateway:null})
    .then(result=>{if(!stopped)setModels(adapter==='pi'?result.models.filter(model=>!/^yam(?:-codex|-gateway)?\//.test(model.key)):result.models);}).catch(error=>{if(!stopped)setError(String(error));});
   return()=>{stopped=true;};
  },[adapter,cwd,invoke]);
  const key=adapter==='codex'&&selection.model?`yam-codex/${selection.model}`:selection.model;
- function change(fields:Partial<typeof selection>){try{onChange(buildNativeModelArgs(adapter,args,{...selection,...fields}));}catch(error){setError(String(error));}}
- return <fieldset className="pi-routing-config"><legend>{t('Model when routing is off')}</legend>
-  <p className="settings-help">{t('Tasks use this model and reasoning directly. No classification or routing rules are applied.')}</p>
-  {!modelLocked&&<RoutingModelPicker label={t('Default model')} models={models} value={key} emptyLabel="Use CLI defaults" onChange={event=>change({model:adapter==='codex'?event.target.value.replace(/^yam-codex\//,''):event.target.value})}/>}
+ const choices=models.filter(model=>!model.legacy_alias);
+ function change(fields:Partial<typeof selection>){try{onChange(buildNativeModelArgs(adapter,args,{...selection,...fields},modelLocked));setError('');}catch(error){setError(String(error));}}
+ return <div role="group" aria-label={t('Model and reasoning')} className="launch-model-defaults">
+  {!modelLocked&&<label><span>{t('Default model')}</span>
+   {adapter==='omp'?<input value={selection.model} maxLength={512} placeholder="yam-chatgpt/gpt-6-luna" spellCheck={false} disabled={!!issue} onChange={event=>change({model:event.currentTarget.value.trim()})}/>
+    :<Select aria-label={t('Default model')} searchLabel={t('Search models')} value={key} disabled={!!issue} onChange={event=>change({model:adapter==='codex'?event.target.value.replace(/^yam-codex\//,''):event.target.value})}>
+     <option value="">{t('Use CLI defaults')}</option>
+     {key&&!choices.some(model=>model.key===key)&&<option value={key} disabled>{selection.model}</option>}
+     {routingModelOptions(choices)}
+    </Select>}
+  </label>}
   <label><span>{t('Default reasoning')}</span><Select aria-label={t('Default reasoning')} value={selection.effort} onChange={event=>change({effort:event.target.value})} disabled={!!issue}>
    <option value="">{t('Use CLI defaults')}</option>{['off','minimal',...piLevels].map(level=><option key={level} value={level}>{level}</option>)}
   </Select></label>
   {(issue||error)&&<p role="status">{issue||error}</p>}
- </fieldset>;
+ </div>;
 }
 
-export function RoutingPolicyChoice({adapter,policies,choice,launchPolicy,invalid,onChange,onManage,codexAvailable=true}:{adapter:string;policies:RoutingPolicy[];choice:string;launchPolicy:boolean;invalid:boolean;onChange:(id:string)=>void;onManage:()=>void;codexAvailable?:boolean}){
- const supported=supportsDesktopRouting(adapter)&&(adapter!=='codex'||codexAvailable),available=supported?compatibleRoutingPolicies(policies,adapter):[],selected=available.find(row=>row.id===choice);
+export function RoutingPolicyChoice({adapter,policies,choice,launchPolicy,codexAvailable=true,issue,onChange,onManage}:{adapter:string;policies:RoutingPolicy[];choice:string;launchPolicy:boolean;codexAvailable?:boolean;issue:string|null;onChange:(id:string)=>void;onManage:()=>void}){
+ const selected=policies.find(row=>row.id===choice);
+ const local=choice===ompLocalRoutingChoice;
  const policy=selected?.adapter==='pi'?portablePiRoutingPolicy(selected.setup):null;
- return <div className="dialog-fields">
-  <label><span>{t('Routing strategy')}</span><Select aria-label={t('Routing strategy')} value={choice} disabled={!supported} onChange={event=>onChange(event.target.value)}>
-   <option value="">{t('Do not enable routing')}</option>
-   {supported&&(launchPolicy||choice===launchRoutingPolicy)&&<option value={launchRoutingPolicy}>{t('Current launch policy')}</option>}
-   {available.map(row=><option key={row.id} value={row.id}>{row.name==='Previous Pi policy'?t(row.name):row.name}</option>)}
-   {supported&&choice&&choice!==launchRoutingPolicy&&!selected&&<option value={choice} disabled>{t('Saved strategy unavailable')}</option>}
-  </Select></label>
-  {!supported&&<p className="settings-help">{t('Automatic routing is not yet available for this CLI in the desktop app.')}</p>}
-  {policy&&<p className="settings-help">{t('{{count}} classifier candidates · {{tiers}} execution tiers',{count:1+(policy.classifierFallbacks?.length??0),tiers:policy.medium?3:2})}</p>}
-  {available.length>0&&!choice&&<p className="settings-help">{t('Choose a saved strategy to enable automatic routing.')}</p>}
-  {supported&&adapter==='codex'&&(selected||choice===launchRoutingPolicy?<p className="settings-help">{t('This strategy starts a YAM-managed Codex terminal.')}</p>:!available.length&&<p className="settings-help">{t('Save a Codex strategy in settings to use it here.')}</p>)}
-  {invalid&&<p role="alert">{t('Choose a valid routing strategy or disable routing.')}</p>}
-  <button type="button" onClick={onManage}>{t('Manage routing strategies')}</button>
+ const unavailable=(id:string)=>!!launchRoutingIssue(adapter,id,policies,codexAvailable,launchPolicy);
+ const localUnavailable=unavailable(ompLocalRoutingChoice);
+ return <div className="routing-policy-choice">
+  <div className="directory-field-heading"><span>{t('Routing strategy')}</span><button className="directory-browse" type="button" onClick={onManage}>{t('Manage routing strategies')}</button></div>
+  <Select aria-label={t('Routing strategy')} aria-invalid={!!issue||undefined} value={choice} onChange={event=>onChange(event.target.value)}>
+   <option value="">{t('Direct (no automatic routing)')}</option>
+   <option value={ompLocalRoutingChoice} disabled={localUnavailable}>{t(localUnavailable?'Local gateway routing (Magpie, OMP only)':'Local gateway routing (Magpie)')}</option>
+   {(launchPolicy||choice===launchRoutingPolicy)&&<option value={launchRoutingPolicy} disabled={unavailable(launchRoutingPolicy)}>{t('Current launch policy')}</option>}
+   {policies.map(row=>{
+    const disabled=unavailable(row.id),name=row.name==='Previous Pi policy'?t(row.name):row.name;
+    return <option key={row.id} value={row.id} disabled={disabled}>{disabled?t('{{name}} (unavailable for this CLI)',{name}):name}</option>;
+   })}
+   {choice&&choice!==launchRoutingPolicy&&!selected&&!local&&<option value={choice} disabled>{t('Saved strategy unavailable')}</option>}
+  </Select>
+  {issue?<div className="routing-choice-recovery"><p role="alert">{t(issue)}</p>{choice&&<button type="button" onClick={()=>onChange('')}>{t('Switch to direct')}</button>}</div>:local&&adapter==='omp'?<p className="settings-help">{t('ChatGPT classifies requests. Larger tasks use your local Magpie gateway at {{address}}.',{address:'127.0.0.1:3425'})}</p>:policy&&<p className="settings-help">{t('{{count}} classifier candidates · {{tiers}} execution tiers',{count:1+(policy.classifierFallbacks?.length??0),tiers:policy.medium?3:2})}</p>}
  </div>;
 }
 
@@ -465,7 +487,8 @@ export function LiveRoutingControls({mode,policies,models,disabled,onSwitch}:{mo
  </div>;
 }
 
-export function PiRoutingBar({sessionId,generation,cliVersion,installedPiVersion,active,available,invoke,policies=[]}:{sessionId:string;generation:string;cliVersion?:string|null;installedPiVersion?:string|null;active:boolean;available:boolean;invoke:Invoke;policies?:RoutingPolicy[]}){
+export type PiConversationCatalog={scope:string;models:readonly (RoutingModelMetadata&Pick<PiModel,'key'>)[];nativeCodexQuota:boolean};
+export function PiRoutingBar({sessionId,generation,cliVersion,installedPiVersion,active,available,invoke,policies=[],catalogScope,onConversationCatalog}:{sessionId:string;generation:string;cliVersion?:string|null;installedPiVersion?:string|null;active:boolean;available:boolean;invoke:Invoke;policies?:RoutingPolicy[];catalogScope?:string;onConversationCatalog?:(catalog:PiConversationCatalog)=>void}){
  const [state,setState]=useState<PiRoutingState|null>(null),[models,setModels]=useState<PiModel[]>([]);
  const [error,setError]=useState<string|null>(null),[readError,setReadError]=useState<string|null>(null),[busy,setBusy]=useState(false);
  const [expanded,setExpanded]=useState(false),[catalogError,setCatalogError]=useState<string|null>(null);
@@ -495,6 +518,10 @@ export function PiRoutingBar({sessionId,generation,cliVersion,installedPiVersion
   return()=>{stopped=true;};
  },[!!state,active,available,sessionId,generation,invoke,state?.mode?.policyId,state?.mode?.enabled,state?.config.gateway]);
  useEffect(()=>{setRecoveryOpen(false);setRecoveryConfirmation(null);setRecoveryMessage(false);setControlFailure(null);setStateRefreshed(false);},[sessionId,generation]);
+ const nativeCodexQuota=available&&active&&!readError&&piUsesNativeCodexQuota(state);
+ useEffect(()=>{
+  if(catalogScope)onConversationCatalog?.({scope:catalogScope,models:available&&active?models.map(({key,source,billing,legacy_alias})=>({key,source,billing,legacy_alias})):[],nativeCodexQuota});
+ },[models,catalogScope,active,available,nativeCodexQuota,onConversationCatalog]);
  async function refreshState(){
   if(serial.current)return;const scope=controlScope.current;serial.current=true;readEpoch.current++;setBusy(true);setStateRefreshed(false);
   try{
@@ -539,12 +566,16 @@ export function PiRoutingBar({sessionId,generation,cliVersion,installedPiVersion
  const executionStages={discovering:'Checking native login…',preparing:'Preparing context…',starting:'Starting native CLI…',executing:'Native task running',completed:'Native task completed',failed:'Execution failed',aborted:'Task interrupted'};
  const handoffReasons={'verified-prefix':'Verified context prefix','prefix-unverified':'Context checkpoint unavailable or changed','new-task':'New task requested','identity-changed':'Native identity changed','new-session':'New native session'};
  const selected=live&&state?.phase==='selected'?state.target:null;
- function modelLabel(key:string){
+ function modelLabel(key:string,compact=false){
+  if(key==='yam-local/greeting')return t('Local reply');
   const observed=state?.actual?.model===key?state.actual:null;
   const metadata=observed?.source||observed?.billing&&observed.billing!=='unknown'?observed:models.find(model=>model.key===key);
-  return metadata||piModelCatalogSource(key)!=='pi'||key.startsWith('yam-codex/')?routingModelPresentation(key,metadata).label:key;
+  if(!metadata&&piModelCatalogSource(key)==='pi'&&!key.startsWith('yam-codex/'))return key;
+  const presentation=routingModelPresentation(key,metadata);
+  return compact?presentation.modelId:presentation.label;
  }
- const actualModel=state?.actual?modelLabel(state.actual.model):'';
+ const actualModel=state?.actual?modelLabel(state.actual.model,true):'';
+ const localReply=state?.actual?.model==='yam-local/greeting';
  const currentDecision=live&&state?.phase!=='classifying'?state?.decision:null;
  const collaborating=!!currentDecision?.workflow&&currentDecision.workflow!=='single';
  const receipt=state?.workflowReceipt;
@@ -558,15 +589,13 @@ export function PiRoutingBar({sessionId,generation,cliVersion,installedPiVersion
  return <section className="pi-routing-bar" aria-label={t('Pi automatic routing')}>
   <div className="pi-routing-status"><strong>{t('Pi routing')}</strong>
    {routingOff&&<span>{t('Routing is off')}</span>}{(!available||!state||!active||state.phase==='error'||state.phase==='classifying')&&<span role="status">{!available?t('Background unavailable'):!state?t(active?'Waiting for Pi routing state…':'Routing state unavailable'):!active?t('Session ended'):t(state.phase==='classifying'?'Choosing a model…':'Routing needs attention')}</span>}
-   {state&&!collaborating&&<span className="pi-routing-model" role="status" title={selected?t('Selected for this turn; waiting for a native model response'):t('Recorded by the native Pi assistant message')}>{selected?t('Selected for this turn: {{value0}} · {{value1}}',{value0:modelLabel(selected.model),value1:selected.effort}):state.actual?t(live&&state.phase==='working'?'Actual model: {{value0}} · {{value1}}':'Latest reply used: {{value0}} · {{value1}}',{value0:actualModel,value1:state.actual.effort==='unknown'?t('Reasoning not confirmed'):state.actual.effort}):t('No native model response recorded yet')}</span>}
-   {!collaborating&&!selected&&state?.actual?.source==='pi-native'&&<span>{t(state.actual.billing==='subscription'?'Pi native subscription':'Pi native API')}</span>}
+   {state&&!collaborating&&<span className="pi-routing-model" role="status" title={selected?modelLabel(selected.model):state.actual?modelLabel(state.actual.model):undefined}>{selected?t('Selected for this turn: {{value0}} · {{value1}}',{value0:modelLabel(selected.model,true),value1:selected.effort}):localReply?actualModel:state.actual?t(live&&state.phase==='working'?'Actual model: {{value0}} · {{value1}}':'Latest reply used: {{value0}} · {{value1}}',{value0:actualModel,value1:state.actual.effort==='unknown'?t('Reasoning not confirmed'):state.actual.effort}):t('No native model response recorded yet')}</span>}
    {collaborating&&<span className="pi-routing-model" role="status">{currentReceipt?`${currentReceipt.name} · ${t(currentReceipt.status)}`:t('Preparing collaboration…')}{runningRole&&` · ${workflowRoleLabel(runningRole[0])}`}{runningCandidate&&` · ${modelLabel(runningCandidate.model)} · ${runningCandidate.effort}`}</span>}
-   {execution&&<span role="status">{t(executionStages[execution.stage])}</span>}
-   {!routingOff&&<button type="button" aria-expanded={expanded} aria-controls={`pi-routing-controls-${sessionId}`} onClick={()=>setExpanded(value=>!value)}>{t('Adjust routing')}</button>}
+   {execution&&execution.stage!=='completed'&&(working||execution.stage==='failed'||execution.stage==='aborted')&&<span role="status">{t(executionStages[execution.stage])}</span>}
+   {state&&<button type="button" aria-expanded={expanded} aria-controls={`pi-routing-controls-${sessionId}`} onClick={()=>setExpanded(value=>!value)}>{t('Adjust routing')}</button>}
    {recovery&&<button type="button" disabled={!active||!available||busy} aria-expanded={recoveryOpen} onClick={()=>{setRecoveryOpen(true);void control('native-recovery');}}>{t('View recovery information')}</button>}
    {!routingOff&&(error||readError||catalogError||state?.error||state?.gatewayError)&&<button type="button" disabled={disabled} onClick={()=>void control('retry')}>{busy?t('Applying…'):t('Refresh connection')}</button>}
   </div>
-  {state?.mode&&<LiveRoutingControls mode={state.mode} policies={policies} models={models} disabled={!active||!available||busy||!!controlFailure&&!stateRefreshed} onSwitch={data=>void control('mode',data)}/>}
   {recoveryMessage&&<p role="status">{t('Task block cleared. Describe the next work explicitly; no task was resent.')}</p>}
   {failure&&<div className="settings-help" role="status">
    <p>{t(failureReasons[failure.category]??failureReasons.unknown)} · {t(failureStages[failure.stage]??failureStages.execution)}</p>
@@ -587,10 +616,14 @@ export function PiRoutingBar({sessionId,generation,cliVersion,installedPiVersion
     <button type="button" disabled={disabled||!!readError||recoveryStale||!recovery.needsInspection} onClick={()=>{if(!recoveryStale)void control('native-reset',{receiptId:recoveryConfirmation.receiptId,confirmed:true},recoveryConfirmation.revision);}}>{t('I checked the old task; clear the block')}</button>
    </section>}
   </div>}
+  <div id={`pi-routing-controls-${sessionId}`} className="pi-routing-panel" hidden={!expanded}>
+  {state?.mode&&<LiveRoutingControls mode={state.mode} policies={policies} models={models} disabled={!active||!available||busy||!!controlFailure&&!stateRefreshed} onSwitch={data=>void control('mode',data)}/>}
   <details key={receipt?.id??'route'} className="pi-routing-advanced" aria-label={t('Routing and collaboration details')}>
    <summary>{t(!currentDecision&&receipt?'Previous collaboration receipt':'Routing and collaboration details')}</summary>
    <p className="settings-help">{installedPiVersion?t('Local Pi {{version}}',{version:installedPiVersion}):t('Local Pi version unknown')}{cliVersion&&cliVersion!==installedPiVersion&&` · ${t('Session launched with Pi {{version}}',{version:cliVersion})}`}</p>
    {state&&!routingOff&&<p className="settings-help">{t('Automatic model')}</p>}
+   {state?.actual&&<p className="settings-help">{t('Latest reply used: {{value0}} · {{value1}}',{value0:modelLabel(state.actual.model),value1:state.actual.effort==='unknown'?t('Reasoning unconfirmed'):state.actual.effort})}</p>}
+   {(selected?.model??state?.actual?.model)?.startsWith('yam-codex/')&&<p className="settings-help">{t('Execution engine: {{value0}}',{value0:'Codex CLI'})}</p>}
    {classification&&<p className="settings-help">{classification}{currentDecision?.classificationRule&&` · ${t('Classification rule')} ${currentDecision.classificationRule}`}{currentDecision?.executionRule&&` · ${t('Execution rule')} ${currentDecision.executionRule}`}</p>}
    {currentDecision&&<p className="settings-help">{t('Matched task rule')}: {t(currentDecision.rule)} · {currentDecision.ruleVersion}
     {currentDecision.planned&&` · ${t('Planned route')}: ${t(currentDecision.planned.model)} · ${currentDecision.planned.effort}`}
@@ -606,7 +639,7 @@ export function PiRoutingBar({sessionId,generation,cliVersion,installedPiVersion
     {receipt.error&&<p>{t(receipt.error)}</p>}
    </section>}
   </details>
-  {state&&<><div id={`pi-routing-controls-${sessionId}`} className="pi-routing-controls" hidden={!expanded}>
+  {state&&!routingOff&&<div className="pi-routing-controls">
    <button type="button" disabled={disabled} onClick={()=>void control('retry')}>{busy?t('Applying…'):t('Refresh connection')}</button>
    {state.rules&&<PiTaskRules rules={state.rules} disabled={disabled} models={roleModels} onApply={async rules=>{if(!await control('rules',rules))throw Error(t('Control result is unconfirmed. It may have been applied.'));}} onPreview={async(text,rules)=>{const next=await control('preview',{text,rules}),p=next?.preview;if(!p)throw Error(t('Task rule preview failed'));return routePreviewText(p,modelLabel);}}/>}
    {state.decision&&<p className="settings-help">{t('Matched task rule')}: {t(state.decision.rule)} · {state.decision.ruleVersion}<br/>{state.decision.classificationSource&&<>{t('Classification source')}: {state.decision.classificationSource==='local'?t('Local routing rules'):state.decision.classificationSource} · </>}{t('Classification time')}: {state.decision.classificationMs} ms · {t('Model-reported cost so far')}: {state.decision.totalCost??t(state.actual?.billing==='subscription'?'Subscription usage; API cost unavailable':'Unknown cost')}</p>}
@@ -623,7 +656,9 @@ export function PiRoutingBar({sessionId,generation,cliVersion,installedPiVersion
     {execution.failure==='context-budget'&&<p role="status">{t('Context was not sent. Use /compact in Pi or split the task, then explicitly retry. No task was replayed.')}</p>}
    </div>}
    <div className="pi-routing-details"><p>{t(routingOff?'Use CLI defaults':'Reasoning follows execution rules')}</p><p>{state.config.gateway?t('Gateway: {{value0}}',{value0:state.config.gateway}):t('Existing Pi configuration')}</p>{state.target&&<p>{t('Selected for this turn: {{value0}} · {{value1}}',{value0:modelLabel(state.target.model),value1:state.target.effort})}<br/>{state.target.reason}</p>}{state.actual?<p title={t('Recorded by the native Pi assistant message')}>{t('Latest reply used: {{value0}} · {{value1}}',{value0:actualModel,value1:state.actual.effort==='unknown'?t('Reasoning not confirmed'):state.actual.effort})}</p>:<p>{t('No native model response recorded yet')}</p>}<p className="settings-help">{t('Refreshing never resends a task. Review the terminal before explicitly retrying work.')}</p></div>
+  </div>}
   </div>
+  {state&&<>
   {state.gatewayError&&<p className="settings-help" role="status">{t(state.gatewayError)}</p>}
   {state.pendingInput&&<p className="settings-help" role="status">{t('Unsent input is preserved in the Pi terminal.')}</p>}
   {(error||readError||catalogError||state.error)&&<p className="pi-routing-error" role="alert">{t(error??readError??catalogError??state.error!)}</p>}</>}

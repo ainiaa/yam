@@ -188,10 +188,12 @@ def disposable_workspace(root, output, campaign):
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, target)
     # OMP embeds these sibling sources with include_str! during native compilation.
-    for source in (root / "extensions/omp-chatgpt").glob("*.mjs"):
-        target = workspace / "extensions/omp-chatgpt" / source.name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, target)
+    extension = Path("extensions/omp-chatgpt")
+    for pattern in ("*.mjs", "*.yml"):
+        for source in (root / extension).glob(pattern):
+            target = workspace / extension / source.name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
     if (package / "Cargo.lock").is_file():
         shutil.copy2(package / "Cargo.lock", workspace / "Cargo.lock")
     (workspace / "Cargo.toml").write_text(

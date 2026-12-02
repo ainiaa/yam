@@ -43,7 +43,7 @@ test('a hung refresh expires the displayed total without waiting for the next po
  now=10101;expire();assert.equal(values.at(-1),null);assert.equal(call,2);stop();
 });
 
- test('memory stays visible in the persistent status bar with or without a selected session',async()=>{
+ test('memory is available in performance settings with or without a selected session',async()=>{
  const {readFileSync}=await import('node:fs');const ts=(await import('typescript')).default;
  const text=readFileSync(new URL('../src/App.tsx',import.meta.url),'utf8');
  const tree=ts.createSourceFile('App.tsx',text,ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
@@ -52,13 +52,15 @@ test('a hung refresh expires the displayed total without waiting for the next po
   ts.forEachChild(node,child=>visit(child,[...ancestors,node]));
  }visit(tree);assert.ok(memory);
  assert.ok(!parents.some(node=>ts.isJsxElement(node)&&node.openingElement.getText(tree).includes('session-diagnostics')));
- assert.ok(parents.some(node=>ts.isJsxElement(node)&&node.openingElement.getText(tree).includes('workspace-footer')));
+ assert.ok(parents.some(node=>ts.isJsxSelfClosingElement(node)&&node.tagName.getText(tree)==='DataSettings'));
+ assert.ok(parents.some(node=>ts.isJsxAttribute(node)&&node.name.getText(tree)==='performanceMemory'));
+ assert.match(readFileSync(new URL('../src/DataSettings.tsx',import.meta.url),'utf8'),/data-settings-section="performance"[^>]*>[\s\S]*?props\.performanceMemory/);
  assert.ok(!parents.some(node=>ts.isJsxElement(node)&&node.openingElement.getText(tree).includes('diagnostics-details')));
  assert.ok(!parents.some(node=>ts.isBinaryExpression(node)&&node.left.getText(tree)==='session'&&node.operatorToken.kind===ts.SyntaxKind.AmpersandAmpersandToken),'diagnostics survives empty selection');
  });
 
 // Author: Jeff.Liu. Sampling must update the status leaf, never the workspace state owner.
-test('memory sampling owns state in the footer leaf instead of rerendering the workspace',async()=>{
+test('memory sampling owns state in the performance leaf instead of rerendering the workspace',async()=>{
  const {readFileSync}=await import('node:fs');const ts=(await import('typescript')).default;
  const text=readFileSync(new URL('../src/App.tsx',import.meta.url),'utf8'),tree=ts.createSourceFile('App.tsx',text,ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
  const functions=new Map();let footer;
@@ -67,7 +69,7 @@ test('memory sampling owns state in the footer leaf instead of rerendering the w
  assert.ok(ts.isSourceFile(functions.get('MemoryUsage').parent),'stable component identity preserves the polling effect across parent renders');
  const {t,setLocale,i18n}=await import('../src/i18n.ts');setLocale('en');
  assert.doesNotMatch(functions.get('App').getText(tree),/startMemoryPolling\(/,'periodic sampling must not update the App state');
- assert.match(footer.getText(tree),/<MemoryUsage\s*\//,'memory remains in the persistent footer');
+ assert.doesNotMatch(footer.getText(tree),/<MemoryUsage\s*\//);
  const effects=[],calls=[];let value=null,stop=0,scope;
  const React={createElement:(type,props,...children)=>({type,props:{...props,children}})};
  const render=new Function('React','useState','useEffect','startMemoryPolling','invoke','memoryLabel','t','useTranslation','i18n',ts.transpile(functions.get('MemoryUsage').getText(tree),{target:ts.ScriptTarget.ES2022,jsx:ts.JsxEmit.React})+';return MemoryUsage')(React,()=>[value,next=>value=next],(fn,deps)=>{assert.deepEqual(deps,[]);effects.push(fn);},(read,publish,visible)=>{scope={read,publish,visible};return()=>stop++;},async name=>{calls.push(name);return {application_bytes:1048576,workload_bytes:0,metric:'RSS',sampled_at:Date.now()};},memoryLabel,t,(_,{i18n:instance})=>assert.equal(instance,i18n),i18n);

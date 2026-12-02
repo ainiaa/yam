@@ -113,21 +113,49 @@ fn nvm_default_bin(root: &Path) -> Option<PathBuf> {
 }
 
 pub(crate) fn find_on_path(name: &str, path: &OsStr) -> Option<PathBuf> {
-    for directory in std::env::split_paths(path) {
-        let candidate = directory.join(name);
-        if executable(&candidate) {
-            return Some(candidate);
-        }
-        #[cfg(windows)]
-        for extension in [".exe", ".cmd", ".bat"] {
-            let candidate = directory.join(format!("{name}{extension}"));
-            if executable(&candidate) {
-                return Some(candidate);
+    executable_candidates(name, path).next()
+}
+
+fn executable_candidates<'a>(name: &'a str, path: &'a OsStr) -> impl Iterator<Item = PathBuf> + 'a {
+    #[cfg(windows)]
+    let extensions = [".exe", ".cmd", ".bat", ""];
+    #[cfg(not(windows))]
+    let extensions = [""];
+    std::env::split_paths(path)
+        .flat_map(move |directory| {
+            extensions
+                .into_iter()
+                .map(move |extension| directory.join(format!("{name}{extension}")))
+        })
+        .filter(|candidate| executable(candidate))
+}
+
+fn opencode_v2(path: &OsStr) -> Option<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    let candidates = ["opencode", "opencode2"]
+        .into_iter()
+        .flat_map(|name| executable_candidates(name, path));
+    #[cfg(windows)]
+    let candidates = candidates.map(|candidate| {
+        if candidate
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+        {
+            if let Some(directory) = candidate.parent() {
+                return directory.join("node_modules/@opencode/cli/bin/opencode.exe");
             }
         }
-    }
-    None
+        candidate
+    });
+    let mut candidates = candidates;
+    candidates.find(|candidate| {
+        candidate
+            .canonicalize()
+            .is_ok_and(|identity| seen.insert(identity))
+            && super::agent_bridge::opencode_v2_version(candidate).is_some()
+    })
 }
+
 fn executable(path: &Path) -> bool {
     if !path.is_file() {
         return false;
@@ -144,6 +172,9 @@ fn executable(path: &Path) -> bool {
     }
 }
 pub(crate) fn find(name: &str, path: &OsStr, home: Option<&Path>) -> Option<PathBuf> {
+    if name == "opencode" {
+        return opencode_v2(path);
+    }
     if let Some(found) = find_on_path(name, path) {
         return Some(found);
     }

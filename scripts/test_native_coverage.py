@@ -160,31 +160,55 @@ print('test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered ou
 
     def test_compile_once_and_report_only_after_audited_groups_pass(self):
         with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory).resolve()
+            cache = package / "target/coverage"
+            deps = cache / "debug/deps"
+            deps.mkdir(parents=True)
+            binary = deps / "unit-tests"
+            binary.write_bytes(b"current executable")
+            (deps / "old-library.dylib").write_bytes(b"stale executable")
+            (cache / "package-stale.profraw").write_bytes(b"stale profile")
             commands = []
+
             def command(argv, **kwargs):
                 commands.append(argv)
-                self.assertEqual(kwargs["cwd"], Path(directory).resolve())
-                self.assertEqual(kwargs["env"]["CARGO_TARGET_DIR"], kwargs["env"]["CARGO_LLVM_COV_TARGET_DIR"])
+                self.assertEqual(kwargs["cwd"], package)
+                env = kwargs["env"]
+                self.assertEqual(env["CARGO_TARGET_DIR"], env["CARGO_LLVM_COV_TARGET_DIR"])
                 if argv[:3] == ["cargo", "llvm-cov", "show-env"]:
-                    output = "LLVM_PROFILE_FILE='/tmp/coverage-%p.profraw'\n"
+                    output = f"LLVM_PROFILE_FILE='{cache}/package-%p.profraw'\n"
                 elif argv[:2] == ["cargo", "test"]:
-                    output = json.dumps({"reason": "compiler-artifact", "profile": {"test": True}, "executable": "/tmp/lib"})
-                elif argv[0] == "/tmp/lib":
-                    self.assertEqual(kwargs["env"]["LLVM_PROFILE_FILE"], os.devnull)
+                    output = json.dumps({"reason":"compiler-artifact","profile":{"test":True},"executable":str(binary)})
+                elif argv[0] == str(binary):
+                    self.assertEqual(env["LLVM_PROFILE_FILE"], os.devnull)
                     output = "" if "--ignored" in argv else "a: test\n"
+                elif "report" in argv:
+                    report = Path(env["CARGO_TARGET_DIR"])
+                    self.assertNotEqual(report, cache)
+                    self.assertEqual(sorted(file.name for file in report.glob("debug/deps/*")), [binary.name])
+                    self.assertEqual(sorted(file.name for file in report.glob("*.profraw")), ["package-123.profraw"])
+                    output = ""
                 else:
                     output = ""
                 return subprocess.CompletedProcess(argv, 0, output, "")
-            with mock.patch.object(coverage.subprocess, "run", side_effect=command), mock.patch.object(coverage, "run_groups") as execute, contextlib.redirect_stdout(io.StringIO()):
-                coverage.run(Path(directory) / "Cargo.toml")
+
+            def execute_groups(groups, env, **kwargs):
+                self.assertEqual(len(groups), 1)
+                profile = Path(env["LLVM_PROFILE_FILE"].replace("%p", "123"))
+                self.assertNotEqual(profile.parent, cache)
+                profile.write_bytes(b"current profile")
+
+            with mock.patch.object(coverage.subprocess, "run", side_effect=command), mock.patch.object(coverage, "run_groups", side_effect=execute_groups) as execute, contextlib.redirect_stdout(io.StringIO()):
+                coverage.run(package / "Cargo.toml")
                 self.assertEqual(sum(argv[:2] == ["cargo", "test"] for argv in commands), 1)
                 self.assertIn(["cargo", "llvm-cov", "clean", "--workspace", "--locked", "--color", "never"], commands)
                 self.assertEqual(commands[-1], ["cargo", "llvm-cov", "report", "--locked", "--fail-under-lines=85"])
-                execute.side_effect = ValueError("missing result")
-                commands.clear()
-                with self.assertRaises(ValueError):
-                    coverage.run(Path(directory) / "Cargo.toml")
-                self.assertFalse(any(argv[:3] == ["cargo", "llvm-cov", "report"] for argv in commands))
+                for failure in [ValueError("missing result"), lambda *_args, **_kwargs: None]:
+                    execute.side_effect = failure
+                    commands.clear()
+                    with self.assertRaises(ValueError):
+                        coverage.run(package / "Cargo.toml")
+                    self.assertFalse(any(argv[:3] == ["cargo", "llvm-cov", "report"] for argv in commands))
 
 
 if __name__ == "__main__":

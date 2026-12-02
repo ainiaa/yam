@@ -16,10 +16,12 @@ mod background_wire;
 mod claude_context;
 mod claude_resume;
 mod cli;
+mod cli_conversation;
 mod codex_context;
 mod codex_conversation;
 #[cfg(any(target_os = "macos", test))]
 mod codex_outcome;
+mod codex_quota;
 mod codex_routing;
 mod desktop_windows;
 mod diagnostics;
@@ -233,6 +235,38 @@ fn parse_agent_args(input: &str) -> Result<Vec<String>, String> {
     Ok(args)
 }
 
+const AGY_API_ENV: [&str; 4] = [
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_GEMINI_BASE_URL",
+    "AGY_ADC_AUTH",
+];
+
+fn has_launch_model_override(adapter: &str, extra_args: &[String]) -> bool {
+    extra_args.iter().enumerate().any(|(index, arg)| {
+        let name = arg.split('=').next().unwrap_or_default();
+        if matches!(name, "--model" | "-m") || (arg.starts_with("-m") && !arg.starts_with("--")) {
+            return true;
+        }
+        if adapter != "codex" {
+            return false;
+        }
+        if matches!(name, "--profile" | "-p") || (arg.starts_with("-p") && !arg.starts_with("--")) {
+            return true;
+        }
+        let config = if matches!(arg.as_str(), "-c" | "--config") {
+            extra_args.get(index + 1).map(String::as_str)
+        } else {
+            arg.strip_prefix("--config=")
+                .or_else(|| arg.strip_prefix("-c="))
+                .or_else(|| arg.strip_prefix("-c").filter(|_| !arg.starts_with("--")))
+        };
+        config.is_some_and(|value| {
+            provider_launch::config_override_path(value).is_ok_and(|path| path == ["model"])
+        })
+    })
+}
+
 fn agent_command(executable: &Path, launch: &AgentLaunch) -> Result<CommandBuilder, String> {
     codex_context::validate(launch)?;
     if codex_routing::route(launch).is_some() {
@@ -246,7 +280,7 @@ fn agent_command(executable: &Path, launch: &AgentLaunch) -> Result<CommandBuild
     }
     if !matches!(
         launch.adapter.as_str(),
-        "codex" | "claude" | "gemini" | "opencode"
+        "codex" | "claude" | "gemini" | "agy" | "opencode" | "dsh"
     ) || !matches!(launch.mode.as_str(), "task" | "interactive")
     {
         return Err("Unknown agent or launch mode".into());
@@ -268,29 +302,15 @@ fn agent_command(executable: &Path, launch: &AgentLaunch) -> Result<CommandBuild
     if prompt.is_some_and(|prompt| prompt.contains('\0') || prompt.len() > 1024 * 1024) {
         return Err("Invalid agent prompt".into());
     }
-    let extra_args = parse_agent_args(&launch.extra_args)?;
-    let explicit_model = extra_args.iter().enumerate().any(|(index, arg)| {
-        let name = arg.split('=').next().unwrap_or_default();
-        if matches!(name, "--model" | "-m") || (arg.starts_with("-m") && !arg.starts_with("--")) {
-            return true;
+    let mut extra_args = parse_agent_args(&launch.extra_args)?;
+    if cli_conversation::enabled(launch) {
+        if prompt.is_some() {
+            return Err("Write the initial prompt in the Conversation view".into());
         }
-        if launch.adapter != "codex" {
-            return false;
-        }
-        if matches!(name, "--profile" | "-p") || (arg.starts_with("-p") && !arg.starts_with("--")) {
-            return true;
-        }
-        let config = if matches!(arg.as_str(), "-c" | "--config") {
-            extra_args.get(index + 1).map(String::as_str)
-        } else {
-            arg.strip_prefix("--config=")
-                .or_else(|| arg.strip_prefix("-c="))
-                .or_else(|| arg.strip_prefix("-c").filter(|_| !arg.starts_with("--")))
-        };
-        config.is_some_and(|value| {
-            provider_launch::config_override_path(value).is_ok_and(|path| path == ["model"])
-        })
-    });
+        extra_args.retain(|arg| arg != "--yam-chat");
+        cli_conversation::validate_args(&launch.adapter, &extra_args)?;
+    }
+    let explicit_model = has_launch_model_override(&launch.adapter, &extra_args);
     let mut builder = CommandBuilder::new(executable);
     #[cfg(windows)]
     if executable.extension().is_some_and(|extension| {
@@ -300,28 +320,73 @@ fn agent_command(executable: &Path, launch: &AgentLaunch) -> Result<CommandBuild
         let directory = executable
             .parent()
             .ok_or_else(|| "Invalid CLI wrapper path".to_string())?;
-        let script = directory.join(if launch.adapter == "codex" {
-            "node_modules/@openai/codex/bin/codex.js"
-        } else if launch.adapter == "claude" {
-            "node_modules/@anthropic-ai/claude-code/cli.js"
-        } else if launch.adapter == "gemini" {
-            "node_modules/@google/gemini-cli/bundle/gemini.js"
-        } else {
-            "node_modules/opencode-ai/bin/opencode"
-        });
-        if !script.is_file() {
-            return Err("This batch wrapper cannot be launched safely. Select a native CLI executable or use Custom command.".into());
+        let opencode_v2 = directory.join("node_modules/@opencode/cli/bin/opencode.exe");
+        if launch.adapter == "agy" {
+            return Err("Select the official agy executable to launch Antigravity".into());
         }
-        let node = if directory.join("node.exe").is_file() {
-            directory.join("node.exe")
+        if launch.adapter == "opencode" {
+            if !opencode_v2.is_file() {
+                return Err("OpenCode v2 is required. Install it and check again.".into());
+            }
+            builder = CommandBuilder::new(opencode_v2);
         } else {
-            find_executable("node")
-                .ok_or_else(|| "Node.js is required for this npm-installed agent".to_string())?
-        };
-        builder = CommandBuilder::new(node);
-        builder.arg(script);
+            let script = directory.join(if launch.adapter == "codex" {
+                "node_modules/@openai/codex/bin/codex.js"
+            } else if launch.adapter == "claude" {
+                "node_modules/@anthropic-ai/claude-code/cli.js"
+            } else if launch.adapter == "gemini" {
+                "node_modules/@google/gemini-cli/bundle/gemini.js"
+            } else {
+                "node_modules/@deepseek-ai/dsh/lib/bin.js"
+            });
+            if !script.is_file() {
+                return Err("This batch wrapper cannot be launched safely. Select a native CLI executable or use Custom command.".into());
+            }
+            let node = if directory.join("node.exe").is_file() {
+                directory.join("node.exe")
+            } else {
+                find_executable("node")
+                    .ok_or_else(|| "Node.js is required for this npm-installed agent".to_string())?
+            };
+            builder = CommandBuilder::new(node);
+            builder.arg(script);
+        }
     }
     builder.env("PATH", agent_path());
+    if launch.adapter == "codex" && launch.provider.is_none() {
+        if let Some(options) = codex_context::picked_subscription_options(&extra_args) {
+            codex_context::validate_picked_subscription_options(options)?;
+            builder.args([
+                "--no-daemon",
+                "-c",
+                r#"openai_base_url="https://chatgpt.com/backend-api/codex""#,
+                "-c",
+                r#"chatgpt_base_url="https://chatgpt.com/backend-api""#,
+            ]);
+            for key in codex_context::SUBSCRIPTION_ENV_OVERRIDES {
+                builder.env_remove(key);
+            }
+        }
+    }
+    if launch.adapter == "agy" && launch.provider.is_none() {
+        // Explicit CLI settings take precedence over the user's default model provider.
+        let mut settings = extra_args
+            .iter()
+            .filter(|arg| matches!(arg.split('=').next(), Some("--settings" | "-settings")));
+        if let Some(flag) = settings.next() {
+            let value = flag.split_once('=').map(|(_, value)| value).or_else(|| {
+                extra_args
+                    .windows(2)
+                    .find(|pair| &pair[0] == flag)
+                    .map(|pair| pair[1].as_str())
+            });
+            if settings.next().is_some() || value != Some(r#"{"modelProvider":""}"#) {
+                return Err("Select the Antigravity provider in the connection settings".into());
+            }
+        } else {
+            builder.args(["--settings", r#"{"modelProvider":""}"#]);
+        }
+    }
     if let Some(provider) = &launch.provider {
         let mut defaults = if launch.adapter == "codex" && launch.codex.is_some() {
             codex_context::command_overrides(provider)?
@@ -347,15 +412,20 @@ fn agent_command(executable: &Path, launch: &AgentLaunch) -> Result<CommandBuild
             builder.args(["exec", "--json"]);
         } else if launch.adapter == "claude" {
             builder.args(["--print", "--output-format", "stream-json", "--verbose"]);
-        } else if launch.adapter == "gemini" {
+        } else if matches!(launch.adapter.as_str(), "gemini" | "agy") {
             builder.args(["--output-format", "stream-json"]);
-        } else {
+        } else if launch.adapter == "dsh" {
+            builder.args(["--profile", "headless", "--json"]);
+        } else if launch.adapter == "opencode" {
             builder.args(["run", "--format", "json"]);
         }
     }
     builder.args(extra_args);
     if let Some(prompt) = prompt {
-        if launch.adapter == "gemini" {
+        if launch.adapter == "agy" {
+            builder.arg(if launch.mode == "task" { "-p" } else { "-i" });
+            builder.arg(prompt);
+        } else if launch.adapter == "gemini" {
             builder.arg(format!(
                 "{}={prompt}",
                 if launch.mode == "task" {
@@ -388,6 +458,18 @@ fn valid_resume_id(id: &str) -> bool {
             }
         })
 }
+fn valid_record_resume_id(launch: &AgentLaunch, generation: &str, id: &str) -> bool {
+    match launch.adapter.as_str() {
+        "opencode" => cli_conversation::enabled(launch) && cli_conversation::valid_opencode_id(id),
+        "agy" => {
+            cli_conversation::enabled(launch)
+                && !generation.trim().is_empty()
+                && id != generation
+                && valid_resume_id(id)
+        }
+        _ => valid_resume_id(id),
+    }
+}
 #[cfg(test)]
 fn resume_source(
     history: &HistoryStore,
@@ -404,10 +486,11 @@ fn resume_record_source(record: SessionRecord) -> Result<(String, AgentLaunch, S
         .launch
         .ok_or("This history has no supported Agent conversation")?;
     if record.summary.command.is_some()
-        || !matches!(
+        || !(matches!(
             launch.adapter.as_str(),
             "codex" | "claude" | "gemini" | "pi" | "omp"
-        )
+        ) || matches!(launch.adapter.as_str(), "opencode" | "agy")
+            && cli_conversation::enabled(&launch))
         || launch.mode != "interactive"
     {
         return Err(
@@ -427,7 +510,7 @@ fn resume_record_source(record: SessionRecord) -> Result<(String, AgentLaunch, S
     let id = record
         .agent
         .agent_session_id
-        .filter(|id| valid_resume_id(id))
+        .filter(|id| valid_record_resume_id(&launch, &record.agent.generation, id))
         .ok_or("No trusted native conversation ID is available")?;
     if record.agent.generation.is_empty() {
         return Err("Conversation identity was not established by a YAM launch".into());
@@ -592,6 +675,26 @@ impl AgentProtocol {
         {
             return;
         }
+        if self.adapter.as_deref() == Some("agy") && value["event"] == "result" {
+            let result = &value["result"];
+            let (phase, outcome) = match (self.outcome.is_none(), result["status"].as_str()) {
+                (true, Some("SUCCESS"))
+                    if result["conversation_id"]
+                        .as_str()
+                        .is_some_and(valid_resume_id)
+                        && result["response"]
+                            .as_str()
+                            .is_some_and(|text| !text.trim().is_empty()) =>
+                {
+                    ("completed", "succeeded")
+                }
+                (true, Some("ERROR")) => ("failed", "failed"),
+                _ => ("waiting", "needs_attention"),
+            };
+            self.phase = phase.into();
+            self.outcome = Some(outcome.into());
+            return;
+        }
         match (self.adapter.as_deref(), value["type"].as_str()) {
             (Some("codex"), Some("turn.started")) => {
                 self.phase = "working".into();
@@ -669,6 +772,11 @@ pub struct SessionSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentAdapter {
+    #[serde(default)]
+    pub owner_unsupported: bool,
+    #[serde(default)]
+    pub bound_terminal_resume: bool,
+    pub agy_acp_resume: bool,
     pub id: String,
     pub label: String,
     pub executable: Option<String>,
@@ -1528,6 +1636,7 @@ pub struct SessionManager {
     desktop_windows: Arc<Mutex<desktop_windows::Table>>,
     last_request: AtomicU64,
     terminal_runtime: Mutex<Option<Arc<terminal_runtime::Runtime>>>,
+    conversation_node: std::sync::OnceLock<PathBuf>,
     history_owner: Mutex<Option<background::OwnerLock>>,
     system_entry: Mutex<system_entry::EntryState>,
     system_entry_busy: AtomicBool,
@@ -1559,6 +1668,7 @@ impl Default for SessionManager {
             desktop_windows: Arc::new(Mutex::new(desktop_windows::Table::default())),
             last_request: AtomicU64::new(0),
             terminal_runtime: Mutex::new(None),
+            conversation_node: Default::default(),
             history_owner: Mutex::new(None),
             system_entry: Mutex::new(system_entry::EntryState::default()),
             system_entry_busy: AtomicBool::new(false),
@@ -2001,6 +2111,15 @@ fn create_session_arguments(
     .map_err(|_| "command_reporting_invalid_combination")?;
     let mut arguments =
         serde_json::json!({"cwd":cwd,"command":command,"launch":launch,"resume_from":resume_from});
+    // Older owners reject unknown fields before launch. A trusted project or resume can also select OpenCode.
+    if launch
+        .as_ref()
+        .is_some_and(|launch| launch.adapter == "opencode")
+        || resume_from.is_some()
+        || project_config.is_some()
+    {
+        arguments["opencode_v2_required"] = serde_json::json!(true);
+    }
     if launch
         .as_ref()
         .is_some_and(|launch| launch.provider.is_some() || !launch.env_refs.is_empty())
@@ -2226,9 +2345,11 @@ fn agent_adapters() -> Vec<AgentAdapter> {
         ("shell", "System shell", None),
         ("codex", "OpenAI Codex", Some("codex")),
         ("claude", "Claude Code", Some("claude")),
+        ("agy", "Google Antigravity", Some("agy")),
         ("gemini", "Gemini CLI", Some("gemini")),
-        ("opencode", "OpenCode", Some("opencode")),
-        ("pi", "Pi 自动路由", Some("pi")),
+        ("opencode", "OpenCode v2", Some("opencode")),
+        ("dsh", "DeepSeek Harness (dsh)", Some("dsh")),
+        ("pi", "Pi", Some("pi")),
         ("omp", "OMP", Some("omp")),
     ]
     .into_iter()
@@ -2236,6 +2357,9 @@ fn agent_adapters() -> Vec<AgentAdapter> {
         let path = executable.and_then(find_executable);
         let available = id == "shell" || path.is_some();
         AgentAdapter {
+            owner_unsupported: false,
+            bound_terminal_resume: true,
+            agy_acp_resume: id == "agy",
             id: id.to_string(),
             label: label.to_string(),
             executable: executable.map(str::to_string),
@@ -3314,8 +3438,31 @@ fn health_check() -> HealthReport {
 }
 
 #[tauri::command]
-fn list_adapters() -> Vec<AgentAdapter> {
-    agent_adapters()
+async fn list_adapters(manager: State<'_, SessionManager>) -> Result<Vec<AgentAdapter>, String> {
+    let client = manager
+        .background_client
+        .lock()
+        .map_err(|_| "Background client unavailable")?
+        .clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut adapters = agent_adapters();
+        if let Some(client) = client {
+            let features = client.features()?;
+            for adapter in &mut adapters {
+                adapter.bound_terminal_resume = features.bound_terminal_resume;
+            }
+            if let Some(agy) = adapters.iter_mut().find(|a| a.id == "agy") {
+                agy.agy_acp_resume = features.agy && features.agy_acp_resume;
+                if !features.agy {
+                    agy.available = false;
+                    agy.owner_unsupported = true;
+                }
+            }
+        }
+        Ok(adapters)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -3330,6 +3477,67 @@ async fn pi_cli_version() -> Option<String> {
     .flatten()
 }
 
+fn parse_antigravity_models(bytes: &[u8]) -> Result<Vec<String>, String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "Invalid Antigravity model list")?;
+    let mut models = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for line in text.lines() {
+        let mut columns = line.split_whitespace();
+        let Some(slug) = columns.next() else { continue };
+        if columns.next().is_some()
+            && slug.len() <= 200
+            && slug.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+            && slug
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_.".contains(&b))
+            && seen.insert(slug)
+        {
+            models.push(slug.to_owned());
+        }
+    }
+    if models.is_empty() {
+        return Err("Antigravity returned no model choices".into());
+    }
+    Ok(models)
+}
+
+#[tauri::command]
+async fn antigravity_models(manager: State<'_, SessionManager>) -> Result<Vec<String>, String> {
+    let client = manager
+        .background_client
+        .lock()
+        .map_err(|_| "Background client unavailable")?
+        .clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(client) = client {
+            if !client.features()?.agy {
+                return Err(background::OWNER_UPDATE.into());
+            }
+        }
+        let cli = find_executable("agy").ok_or("Antigravity CLI is unavailable")?;
+        let mut budget = git_context::Budget {
+            deadline: std::time::Instant::now() + Duration::from_secs(8),
+            remaining: 16 * 1024,
+        };
+        let environment = AGY_API_ENV.map(|key| (key.into(), std::ffi::OsString::new()));
+        let failure = "Could not load Antigravity models. Check your CLI login.";
+        let output = budget
+            .run_env(
+                &cli,
+                &["--settings", r#"{"modelProvider":""}"#, "models"],
+                &std::env::temp_dir(),
+                &environment,
+            )
+            .map_err(|_| failure)?;
+        if !output.status.success() {
+            return Err(failure.into());
+        }
+        parse_antigravity_models(&output.stdout)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 fn claim_resume_source(
     history: &HistoryStore,
     claims: Arc<Mutex<std::collections::HashSet<String>>>,
@@ -3338,13 +3546,18 @@ fn claim_resume_source(
     let mut held = claims.lock().map_err(|_| "Resume claim lock poisoned")?;
     let records = history.lock_records()?;
     let record = history.get_locked(&records, source)?;
-    let id = record
-        .agent
-        .agent_session_id
-        .as_deref()
-        .filter(|id| valid_resume_id(id))
-        .ok_or("No trusted native conversation ID is available")?
-        .to_owned();
+    let id =
+        record
+            .agent
+            .agent_session_id
+            .as_deref()
+            .filter(|id| {
+                record.summary.launch.as_ref().is_some_and(|launch| {
+                    valid_record_resume_id(launch, &record.agent.generation, id)
+                })
+            })
+            .ok_or("No trusted native conversation ID is available")?
+            .to_owned();
     if !held.insert(id.clone()) {
         return Err("This conversation is already being resumed".into());
     }
@@ -3417,7 +3630,41 @@ fn preview_archive_deletion<R: tauri::Runtime>(
         args["validate_only"] = serde_json::json!(true);
     }
     proxy!(manager, "preview_archive_deletion", args);
-    let history = manager.history(&app)?;
+    preview_owned_history_deletion(&app, &manager, &session_ids, validate_only, false)
+}
+#[tauri::command]
+fn preview_project_deletion<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    manager: State<'_, SessionManager>,
+    session_ids: Vec<String>,
+    validate_only: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let validate_only = validate_only.unwrap_or(false);
+    let client = manager
+        .background_client
+        .lock()
+        .map_err(|_| "Background client lock poisoned")?
+        .clone();
+    if let Some(client) = client {
+        let status = client.call("background_status", serde_json::json!({}))?;
+        if status["project_history_deletion_v1"] != true {
+            return Ok(serde_json::json!({"supported": false}));
+        }
+        return client.call(
+            "preview_project_deletion",
+            serde_json::json!({"session_ids":session_ids,"validate_only":validate_only}),
+        );
+    }
+    preview_owned_history_deletion(&app, &manager, &session_ids, validate_only, true)
+}
+fn preview_owned_history_deletion<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &SessionManager,
+    session_ids: &[String],
+    validate_only: bool,
+    project: bool,
+) -> Result<serde_json::Value, String> {
+    let history = manager.history(app)?;
     let active = manager
         .sessions
         .lock()
@@ -3432,7 +3679,11 @@ fn preview_archive_deletion<R: tauri::Runtime>(
         .resume_claims
         .lock()
         .map_err(|_| "Resume claim lock poisoned")?;
-    history.preview_archive_deletion(&session_ids, &claims, &active, validate_only)
+    if project {
+        history.preview_project_deletion(session_ids, &claims, &active, validate_only)
+    } else {
+        history.preview_archive_deletion(session_ids, &claims, &active, validate_only)
+    }
 }
 #[tauri::command]
 fn cancel_archive_deletion_preview<R: tauri::Runtime>(
@@ -3601,6 +3852,7 @@ fn cleanup_worktree(
 async fn get_git_context(
     manager: State<'_, SessionManager>,
     path: String,
+    include_worktrees: Option<bool>,
 ) -> Result<git_context::GitContext, String> {
     let client = manager
         .background_client
@@ -3608,13 +3860,16 @@ async fn get_git_context(
         .map_err(|_| "git_query_failed")?
         .clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let include = include_worktrees == Some(true);
         if let Some(client) = client {
-            serde_json::from_value(
-                client.call("get_git_context", serde_json::json!({"path":path}))?,
-            )
-            .map_err(|_| "git_query_failed".into())
+            let mut args = serde_json::json!({"path":path});
+            if include {
+                args["include_worktrees"] = true.into();
+            }
+            serde_json::from_value(client.call("get_git_context", args)?)
+                .map_err(|_| "git_query_failed".into())
         } else {
-            git_context::query(Path::new(&path))
+            git_context::query_with_worktrees(Path::new(&path), include)
         }
     })
     .await
@@ -3775,13 +4030,13 @@ fn create_session(
     if directory_reporting == Some(true) {
         arguments["directory_reporting"] = serde_json::json!(true);
     }
-    if command_reporting == Some(true) {
-        let client = manager
-            .background_client
-            .lock()
-            .map_err(|_| "Background client lock poisoned")?
-            .clone();
-        if let Some(client) = client {
+    let client = manager
+        .background_client
+        .lock()
+        .map_err(|_| "Background client lock poisoned")?
+        .clone();
+    if let Some(client) = client {
+        if command_reporting == Some(true) {
             return match desktop_windows::ssh_create(&client, arguments, ssh.is_some()) {
                 background::CallOutcome::Completed(Ok(value)) => serde_json::from_value(value)
                     .map_err(|_| "terminal_start_outcome_unknown".into()),
@@ -3790,8 +4045,17 @@ fn create_session(
                 background::CallOutcome::Unknown(_) => Err("terminal_start_outcome_unknown".into()),
             };
         }
+        let requires_v2 = arguments.get("opencode_v2_required").is_some();
+        let result = client.call("create_session", arguments).map_err(|error| {
+            if requires_v2 && error == "Invalid background command arguments" {
+                "Update the YAM background after running tasks finish to continue.".into()
+            } else {
+                error
+            }
+        })?;
+        return serde_json::from_value(result)
+            .map_err(|_| "Invalid background command result".into());
     }
-    proxy!(manager, "create_session", arguments);
     let private_root = app
         .path()
         .app_data_dir()
@@ -4424,10 +4688,18 @@ fn create_session_with_effects<R: tauri::Runtime>(
     if command.is_some() && launch.is_some() {
         return Err("Choose either an agent or a custom command".into());
     }
+    let native_chat = launch.as_ref().is_some_and(cli_conversation::enabled);
+    let acp_chat = native_chat
+        && launch
+            .as_ref()
+            .is_some_and(|launch| launch.adapter != "claude");
     let gemini_identity = launch
         .as_ref()
         .filter(|launch| {
-            launch.adapter == "gemini" && launch.mode == "interactive" && resume_id.is_none()
+            launch.adapter == "gemini"
+                && launch.mode == "interactive"
+                && resume_id.is_none()
+                && !acp_chat
         })
         .map(|_| gemini_resume::new_id())
         .transpose()?;
@@ -4441,11 +4713,27 @@ fn create_session_with_effects<R: tauri::Runtime>(
                 .unwrap_or_else(gemini_resume::new_id)
         })
         .transpose()?;
+    let claude_conversation_id = launch
+        .as_ref()
+        .filter(|launch| native_chat && launch.adapter == "claude")
+        .map(|_| {
+            resume_id
+                .clone()
+                .map(Ok)
+                .unwrap_or_else(gemini_resume::new_id)
+        })
+        .transpose()?;
+    if native_chat && resume_picker {
+        return Err("Select the exact native conversation before opening it in this view".into());
+    }
     let mut launch_executable = None;
     let mut builder = if let Some(builder) = ssh_builder {
         builder
     } else if let Some(launch) = &launch {
         let executable = lookup_executable(&launch.adapter).ok_or_else(|| {
+            if launch.adapter == "opencode" {
+                return "OpenCode v2 is required. Install it and check again.".into();
+            }
             format!(
                 "{} was not found or is not executable on PATH",
                 launch.adapter
@@ -4482,7 +4770,7 @@ fn create_session_with_effects<R: tauri::Runtime>(
                 }
             } else if launch.adapter == "pi" {
                 pi_router::validate_session(&history.root, id, directory)?;
-            } else {
+            } else if !(acp_chat && matches!(launch.adapter.as_str(), "agy" | "opencode")) {
                 agent_bridge::validate_resume(
                     &executable,
                     directory,
@@ -4491,7 +4779,11 @@ fn create_session_with_effects<R: tauri::Runtime>(
                     provider_environment.as_ref(),
                 )?;
             }
-            resume_command(&executable, launch, id)?
+            if acp_chat {
+                agent_command(&executable, launch)?
+            } else {
+                resume_command(&executable, launch, id)?
+            }
         } else if resume_picker {
             resume_picker_command(&executable, launch)?
         } else {
@@ -4544,6 +4836,22 @@ fn create_session_with_effects<R: tauri::Runtime>(
     for (key, value) in env {
         builder.env(key, value);
     }
+    if launch
+        .as_ref()
+        .is_some_and(codex_context::uses_picked_subscription)
+    {
+        for key in codex_context::SUBSCRIPTION_ENV_OVERRIDES {
+            builder.env_remove(key);
+        }
+    }
+    if launch
+        .as_ref()
+        .is_some_and(|launch| launch.adapter == "agy")
+    {
+        for key in AGY_API_ENV {
+            builder.env_remove(key);
+        }
+    }
     if let Some(environment) = &provider_environment {
         environment.apply_pty(&mut builder);
     }
@@ -4551,7 +4859,11 @@ fn create_session_with_effects<R: tauri::Runtime>(
         .as_ref()
         .filter(|launch| launch.mode == "interactive")
         .map(|launch| {
-            if codex_routing::route(launch).is_some() {
+            // OpenCode 2 uses ACP for events. Its terminal must not load the old V1 plugin.
+            if codex_routing::route(launch).is_some()
+                || cli_conversation::enabled(launch)
+                || launch.adapter == "opencode"
+            {
                 return agent_bridge::Prepared::lifecycle();
             }
             launch_executable
@@ -4700,6 +5012,17 @@ fn create_session_with_effects<R: tauri::Runtime>(
                             pi_router::control_file(&history.root, &summary.session_id)?,
                         );
                     }
+                    if summary
+                        .launch
+                        .as_ref()
+                        .is_some_and(|launch| launch.adapter == "omp")
+                    {
+                        builder.env("YAM_OMP_GENERATION", &prepared.generation);
+                        builder.env(
+                            "YAM_OMP_CONVERSATION_FILE",
+                            pi_router::control_file(&history.root, &summary.session_id)?,
+                        );
+                    }
                     if let Err(reason) = connect_agent(
                         &app,
                         history.clone(),
@@ -4707,11 +5030,34 @@ fn create_session_with_effects<R: tauri::Runtime>(
                         &prepared,
                         &mut builder,
                     ) {
+                        if native_chat {
+                            return Err(reason);
+                        }
                         history.unavailable_agent(&summary.session_id, &reason)?;
                         history.agent_shell(&summary.session_id)?;
                     }
+                    if let Some(launch) = summary.launch.as_ref().filter(|_| native_chat) {
+                        let native_id = if acp_chat {
+                            resume_id.as_deref()
+                        } else {
+                            claude_conversation_id.as_deref()
+                        };
+                        let node = manager
+                            .conversation_node
+                            .get()
+                            .ok_or("YAM terminal runtime is unavailable")?;
+                        cli_conversation::wrap(
+                            &mut builder,
+                            node,
+                            &history.root,
+                            &summary.session_id,
+                            &launch.adapter,
+                            native_id,
+                            &prepared.generation,
+                        )?;
+                    }
                     #[cfg(unix)]
-                    {
+                    if !native_chat {
                         let (shell, assets) = interactive_shell::wrap(
                             &history.root,
                             builder,
@@ -4724,6 +5070,7 @@ fn create_session_with_effects<R: tauri::Runtime>(
                         interactive_assets = Some(assets);
                     }
                 }
+                Err(reason) if native_chat => return Err(reason),
                 Err(reason) => history.unavailable_agent(&summary.session_id, &reason)?,
             }
         }
@@ -4754,7 +5101,7 @@ fn create_session_with_effects<R: tauri::Runtime>(
         }
         if let Some(native_id) = resume_id
             .as_deref()
-            .filter(|_| !managed_codex)
+            .filter(|_| !managed_codex && !acp_chat)
             .or(gemini_identity.as_deref())
             .or(pi_identity.as_deref())
         {
@@ -5465,7 +5812,34 @@ fn read_agent_receipt<R: tauri::Runtime>(
         args
     });
     let history = manager.history(&app)?;
-    agent_events::read_receipt(&history, &session_id, &receipt, revision, only_current)
+    agent_events::read_receipt(&history, &session_id, &receipt, revision, only_current)?;
+    notify_inbox_update(&app, &manager);
+    Ok(())
+}
+
+fn notify_inbox_update<R: tauri::Runtime>(app: &AppHandle<R>, manager: &SessionManager) {
+    if let Ok(mut relay) = manager.relay.lock() {
+        relay.push("inbox-updated", "{}".into());
+    }
+    let _ = app.emit("inbox-updated", ());
+}
+
+#[tauri::command(async)]
+fn read_all_agent_receipts<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    manager: State<'_, SessionManager>,
+    snapshot: String,
+) -> Result<usize, String> {
+    proxy!(
+        manager,
+        "read_all_agent_receipts",
+        serde_json::json!({"snapshot":snapshot})
+    );
+    let marked = manager.history(&app)?.read_all_agent_receipts(&snapshot)?;
+    if marked > 0 {
+        notify_inbox_update(&app, &manager);
+    }
+    Ok(marked)
 }
 
 #[tauri::command]
@@ -5480,6 +5854,55 @@ fn list_session_summaries<R: tauri::Runtime>(
         serde_json::json!({"request":request})
     );
     manager.history(&app)?.page(request)
+}
+#[derive(Serialize)]
+struct ProjectDeletionSessions {
+    recent: Vec<history::HistoryItem>,
+    archived: Vec<history::HistoryItem>,
+}
+
+#[tauri::command]
+async fn list_project_deletion_sessions<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    path: String,
+) -> Result<ProjectDeletionSessions, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let manager = app.state::<SessionManager>();
+        let client = manager
+            .background_client
+            .lock()
+            .map_err(|_| "Background client lock poisoned")?
+            .clone();
+        let records = if let Some(client) = client {
+            serde_json::from_value(client.call("list_sessions", serde_json::json!({}))?)
+                .map_err(|_| "Invalid session history inventory")?
+        } else {
+            manager.history(&app)?.list()?
+        };
+        let windows = cfg!(windows);
+        let recent = history::deletion_history_items(&records, &path, windows);
+        let key = history::deletion_project_path(&path, windows);
+        let mut archived = Vec::new();
+        let mut request = history::PageRequest {
+            page_size: Some(100),
+            ..Default::default()
+        };
+        loop {
+            let page = list_archived_sessions(app.clone(), app.state(), request.clone())?;
+            archived.extend(
+                page.items
+                    .into_iter()
+                    .filter(|row| history::deletion_project_path(&row.summary.cwd, windows) == key),
+            );
+            let Some(cursor) = page.next_cursor else {
+                break;
+            };
+            request.cursor = Some(cursor);
+        }
+        Ok(ProjectDeletionSessions { recent, archived })
+    })
+    .await
+    .map_err(|_| "Cannot read session history inventory".to_owned())?
 }
 #[tauri::command]
 fn copy_codex_routing(
@@ -5625,17 +6048,20 @@ fn history_overview<R: tauri::Runtime>(
     proxy!(manager, "history_overview", serde_json::json!({}));
     manager.history(&app)?.overview()
 }
-#[tauri::command]
+#[tauri::command(async)]
 fn list_unread_receipts<R: tauri::Runtime>(
     app: AppHandle<R>,
     manager: State<'_, SessionManager>,
     request: history::PageRequest,
-) -> Result<history::HistoryPage<history::InboxItem>, String> {
-    proxy!(
-        manager,
-        "list_unread_receipts",
-        serde_json::json!({"request":request})
-    );
+) -> Result<history::InboxPage, String> {
+    let client = manager
+        .background_client
+        .lock()
+        .map_err(|_| "Background client unavailable")?
+        .clone();
+    if let Some(client) = client {
+        return client.inbox_page(request);
+    }
     manager.history(&app)?.inbox(request)
 }
 #[tauri::command]
@@ -6408,6 +6834,9 @@ pub fn run() {
                     file_preview::choose_project_file_preview,
                     file_preview::cancel_file_preview,
                     codex_conversation::read_codex_conversation,
+                    codex_quota::read_codex_quota,
+                    preview_project_deletion,
+                    list_project_deletion_sessions,
                     codex_conversation::cancel_codex_conversation,
                     native_menu::native_menu_labels,
                     native_menu::native_close_window,
@@ -6419,6 +6848,7 @@ pub fn run() {
                     project_backup::choose_project_backup,
                     project_backup::export_project_backup,
                     test_notification,
+                    run_changes::get_receipt_changes,
                     run_changes::get_run_baseline_info,
                     run_changes::capture_run_baseline,
                     run_changes::compare_run_baseline,
@@ -6433,6 +6863,9 @@ pub fn run() {
                     codex_routing_catalog,
                     pi_packages,
                     pi_cli_version,
+                    desktop_windows::managed_conversation_control,
+                    read_all_agent_receipts,
+                    antigravity_models,
                 ],
                 |invoke| invoke.resolver.reject("webview_command_forbidden"),
             )
@@ -6445,6 +6878,17 @@ pub fn run() {
 mod tests {
     #[cfg(unix)]
     include!("coverage_state_tests.rs");
+
+    #[test]
+    fn antigravity_catalog_reads_unique_official_slugs() {
+        let rows = b"MODEL  DISPLAY NAME\nauto  Auto\ngemini-pro  Gemini Pro\ngemini-pro  Gemini Pro\n--bad  Option\n";
+        assert_eq!(
+            super::parse_antigravity_models(rows).unwrap(),
+            ["auto", "gemini-pro"]
+        );
+        assert!(super::parse_antigravity_models(b"MODEL  DISPLAY NAME\n").is_err());
+        assert!(super::parse_antigravity_models(&[255]).is_err());
+    }
 
     #[test]
     fn clear_live_scalar_roundtrip_and_saved_strip() {
@@ -7497,7 +7941,10 @@ mod tests {
     #[test]
     fn built_in_adapters_include_shell_and_agent_entries() {
         let adapters = agent_adapters();
-        assert_eq!(adapters.len(), 7);
+        assert_eq!(adapters.len(), 9);
+        assert!(adapters
+            .iter()
+            .any(|a| a.id == "agy" && a.executable.as_deref() == Some("agy")));
         assert_eq!(adapters[0].id, "shell");
         assert!(adapters[0].available);
         assert!(adapters.iter().any(|adapter| adapter.id == "codex"));
@@ -7505,6 +7952,7 @@ mod tests {
         assert!(adapters.iter().any(|adapter| adapter.id == "gemini"));
         assert!(adapters.iter().any(|adapter| adapter.id == "pi"));
         assert!(adapters.iter().any(|adapter| adapter.id == "omp"));
+        assert!(adapters.iter().any(|adapter| adapter.id == "dsh"));
     }
 
     #[test]
@@ -8210,6 +8658,59 @@ mod tests {
     }
 
     #[test]
+    fn agy_recovery_keeps_saved_source_and_requires_an_authenticated_acp_id() {
+        let root = std::env::temp_dir().join(next_session_id());
+        let history = HistoryStore::open(root.clone()).unwrap();
+        let api = serde_json::json!({"id":"gemini","model":"fixture-model","base_url":"https://fixture.invalid","api_key_env":"MY_GEMINI_KEY"});
+        for (name, provider, args) in [
+            (
+                "subscription",
+                serde_json::Value::Null,
+                r#"--model fixture-model --settings '{"modelProvider":""}'"#,
+            ),
+            ("api", api, ""),
+        ] {
+            let mut launch: super::AgentLaunch = serde_json::from_value(serde_json::json!({
+                "adapter":"agy","mode":"interactive","extra_args":args,"prompt":null,"provider":provider,
+            })).unwrap();
+            let summary = SessionSummary {
+                ssh: None,
+                session_id: format!("s-{name}"),
+                cwd: root.to_string_lossy().into(),
+                command: None,
+                status: "stopped".into(),
+                launch: Some(launch.clone()),
+            };
+            history.start(&summary).unwrap();
+            let mut record = history.get(&summary.session_id).unwrap();
+            record.status = "stopped".into();
+            record.agent.generation = "11111111-2222-3333-4444-555555555555".into();
+            record.agent.agent_session_id = Some("01a0f6ec-5463-78c3-a404-5a7ad3b933fe".into());
+            assert!(
+                super::terminal_reopen_launch(&record).is_err(),
+                "PTY identity is unavailable"
+            );
+            launch.extra_args = format!("{args} --yam-chat").trim().to_owned();
+            record.summary.launch = Some(launch.clone());
+            let (reopened, id) = super::terminal_reopen_launch(&record).unwrap();
+            assert_eq!(id.as_deref(), Some("01a0f6ec-5463-78c3-a404-5a7ad3b933fe"));
+            assert_eq!(reopened, Some(launch));
+            for id in [
+                None,
+                Some(""),
+                Some("--last"),
+                Some("../foreign"),
+                Some("opaque_123"),
+                Some("11111111-2222-3333-4444-555555555555"),
+            ] {
+                record.agent.agent_session_id = id.map(String::from);
+                assert!(super::terminal_reopen_launch(&record).is_err(), "{id:?}");
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn fidelity_resume_native_arguments_keep_identity_and_picker() {
         let root = std::env::temp_dir().join(next_session_id());
         let store = HistoryStore::open(root.clone()).unwrap();
@@ -8489,6 +8990,211 @@ mod tests {
     }
 
     #[test]
+    fn picked_codex_subscription_survives_display_args_without_allowing_route_overrides() {
+        let mut launch: super::AgentLaunch = serde_json::from_str(include_str!(
+            "../../tests/fixtures/picked-codex-launch.json"
+        ))
+        .unwrap();
+        let base = launch.extra_args.clone();
+        let executable = std::path::Path::new("codex");
+        launch.extra_args = format!(r#"{base} --no-alt-screen -c 'model_reasoning_effort="high"'"#);
+        assert!(super::codex_context::uses_picked_subscription(&launch));
+        let command = super::agent_command(executable, &launch).unwrap();
+        assert!(command
+            .get_argv()
+            .iter()
+            .any(|arg| arg == r#"openai_base_url="https://chatgpt.com/backend-api/codex""#));
+        assert!(command
+            .get_argv()
+            .iter()
+            .any(|arg| arg == "--no-alt-screen"));
+        for suffix in [
+            "-c 'openai_base_url=other'",
+            "--model different",
+            "--profile external",
+            "--oss",
+            r#"-c 'model_reasoning_effort="high" model_provider="other"'"#,
+        ] {
+            launch.extra_args = format!("{base} {suffix}");
+            assert!(
+                super::agent_command(executable, &launch).is_err(),
+                "{suffix}"
+            );
+        }
+        launch.extra_args = "--model gpt-example --no-alt-screen".into();
+        assert!(!super::codex_context::uses_picked_subscription(&launch));
+    }
+
+    #[test]
+    fn picked_codex_history_keeps_the_native_thread_model_and_login() {
+        let root = std::env::temp_dir().join(next_session_id());
+        let store = HistoryStore::open(root.clone()).unwrap();
+        let native = "01a0f6ec-5463-78c3-a404-5a7ad3b933fe";
+        // The front-end test verifies this serialized launch against the actual picker.
+        let launch = serde_json::from_str(include_str!(
+            "../../tests/fixtures/picked-codex-launch.json"
+        ))
+        .unwrap();
+        let summary = SessionSummary {
+            ssh: None,
+            session_id: "picker-resume".into(),
+            cwd: root.to_string_lossy().into(),
+            command: None,
+            status: "stopped".into(),
+            launch: Some(launch),
+        };
+        store.start(&summary).unwrap();
+        store
+            .configure_agent(&summary.session_id, "trusted-generation")
+            .unwrap();
+        store
+            .bind_resume_identity(&summary.session_id, native)
+            .unwrap();
+        store
+            .update(&summary.session_id, "stopped", Some(0), None, None)
+            .unwrap();
+        let record = store.get(&summary.session_id).unwrap();
+        let (launch, id) = super::terminal_reopen_launch(&record).unwrap();
+        assert_eq!(id.as_deref(), Some(native));
+        let command =
+            super::resume_command(std::path::Path::new("codex"), &launch.unwrap(), native).unwrap();
+        let args: Vec<_> = command
+            .get_argv()
+            .iter()
+            .map(|arg| arg.to_string_lossy())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "codex",
+                "--no-daemon",
+                "-c",
+                r#"openai_base_url="https://chatgpt.com/backend-api/codex""#,
+                "-c",
+                r#"chatgpt_base_url="https://chatgpt.com/backend-api""#,
+                "--model",
+                "gpt-example",
+                "-c",
+                r#"model_provider="openai""#,
+                "-c",
+                r#"forced_login_method="chatgpt""#,
+                "resume",
+                native
+            ]
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn antigravity_task_requires_a_native_result_receipt() {
+        let id = "01a0f6ec-5463-78c3-a404-5a7ad3b933fe";
+        for (status, expected) in [
+            ("SUCCESS", "succeeded"),
+            ("ERROR", "failed"),
+            ("FUTURE", "needs_attention"),
+        ] {
+            let mut protocol = super::AgentProtocol::new(Some("agy"));
+            let frame = serde_json::json!({"event":"result","result":{"status":status,"response":"reply","conversation_id":id}});
+            protocol.push(&frame.to_string());
+            protocol.finish();
+            assert_eq!(protocol.terminal_status(true), expected);
+            assert_eq!(protocol.terminal_status(false), "failed");
+        }
+        for line in [
+            "arbitrary output",
+            r#"{"event":"result","result":{"status":"SUCCESS"}}"#,
+        ] {
+            let mut protocol = super::AgentProtocol::new(Some("agy"));
+            protocol.push(line);
+            protocol.finish();
+            assert_eq!(protocol.terminal_status(true), "needs_attention");
+        }
+    }
+
+    #[test]
+    fn antigravity_runs_official_task_terminal_and_acp_commands() {
+        use super::{agent_command, cli_conversation, AgentLaunch};
+        use std::path::Path;
+        let mut launch = AgentLaunch {
+            adapter: "agy".into(),
+            mode: "interactive".into(),
+            extra_args: String::new(),
+            prompt: None,
+            provider: None,
+            omp: None,
+            codex: None,
+            claude_context: None,
+            env_refs: Default::default(),
+        };
+        let exe = Path::new("/fixture/agy");
+        let args = |launch: &AgentLaunch| {
+            agent_command(exe, launch).map(|c| {
+                c.get_argv()
+                    .iter()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(
+            args(&launch).unwrap(),
+            ["/fixture/agy", "--settings", r#"{"modelProvider":""}"#]
+        );
+        launch.prompt = Some("--odd $(literal) 中文".into());
+        assert_eq!(
+            args(&launch).unwrap(),
+            [
+                "/fixture/agy",
+                "--settings",
+                r#"{"modelProvider":""}"#,
+                "-i",
+                "--odd $(literal) 中文"
+            ]
+        );
+        launch.mode = "task".into();
+        assert_eq!(
+            args(&launch).unwrap(),
+            [
+                "/fixture/agy",
+                "--settings",
+                r#"{"modelProvider":""}"#,
+                "--output-format",
+                "stream-json",
+                "-p",
+                "--odd $(literal) 中文"
+            ]
+        );
+        launch.prompt = None;
+        assert!(args(&launch).is_err());
+        launch.mode = "interactive".into();
+        launch.extra_args = "--yam-chat".into();
+        assert!(cli_conversation::enabled(&launch));
+        assert_eq!(
+            args(&launch).unwrap(),
+            ["/fixture/agy", "--settings", r#"{"modelProvider":""}"#]
+        );
+        launch
+            .extra_args
+            .push_str(" --dangerously-skip-permissions");
+        assert!(args(&launch).is_err());
+        launch.extra_args.clear();
+        for conflict in [
+            r#"--settings '{"modelProvider":"gemini"}'"#,
+            r#"-settings='{"modelProvider":"gemini"}'"#,
+        ] {
+            launch.extra_args = conflict.into();
+            assert!(args(&launch).is_err());
+        }
+        launch.extra_args.clear();
+        launch.provider = Some(super::provider_launch::ProviderConfig {
+            id: "custom".into(),
+            model: "fixture".into(),
+            base_url: "http://127.0.0.1:1234".into(),
+            api_key_env: None,
+        });
+        assert_eq!(args(&launch).unwrap_err(), "Invalid provider connection");
+    }
+
+    #[test]
     fn opencode_uses_native_prompt_options_without_shell_interpretation() {
         let mut launch = super::AgentLaunch {
             omp: None,
@@ -8535,6 +9241,58 @@ mod tests {
                 "literal $(ignored) 中文"
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opencode_discovery_requires_v2_in_any_path_position() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("yam-cli-discovery-{}", next_session_id()));
+        std::fs::create_dir(&root).unwrap();
+        let v1 = root.join("opencode");
+        let other = root.join("later");
+        std::fs::create_dir(&other).unwrap();
+        let v2 = other.join("opencode");
+        let alias = root.join("opencode2");
+        for (file, version) in [(&v1, "1.19.6"), (&v2, "2.3.2"), (&alias, "not a version")] {
+            std::fs::write(file, format!("#!/bin/sh\nprintf '%s\\n' '{version}'\n")).unwrap();
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let path = std::env::join_paths([&root, &other]).unwrap();
+        let lookup = |name: &str| super::agent_cli::find(name, &path, None);
+        assert_eq!(lookup("opencode"), Some(v2.clone()));
+        std::fs::remove_file(v2).unwrap();
+        assert_eq!(lookup("opencode"), None);
+        std::fs::write(&alias, "#!/bin/sh\nprintf 'opencode v2.0.0\\n'\n").unwrap();
+        assert_eq!(lookup("opencode"), Some(alias));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn opencode_v2_requirement_fences_launches_through_an_old_owner() {
+        let launch = Some(
+            serde_json::from_value(serde_json::json!({
+                "adapter":"opencode", "mode":"interactive", "extra_args":""
+            }))
+            .unwrap(),
+        );
+        let args = |launch: &Option<super::AgentLaunch>, resume: &Option<String>| {
+            super::create_session_arguments(
+                &None, &None, launch, resume, &None, &None, &None, &None, &None, &None, &None,
+                &None,
+            )
+            .unwrap()
+        };
+        for request in [args(&launch, &None), args(&None, &Some("s-old".into()))] {
+            assert_eq!(request["opencode_v2_required"], true);
+            assert!(super::background::validate_command("create_session", &request).is_ok());
+        }
+        assert!(args(&None, &None).get("opencode_v2_required").is_none());
+        assert!(super::background::validate_command(
+            "create_session",
+            &serde_json::json!({"opencode_v2_required":false})
+        )
+        .is_err());
     }
 
     #[test]
