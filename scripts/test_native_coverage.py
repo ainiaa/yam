@@ -5,9 +5,11 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -107,6 +109,34 @@ print('test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered ou
             with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(subprocess.CalledProcessError):
                 coverage.run_groups(groups, os.environ.copy(), timeout=3)
             self.assertFalse(started.exists())
+
+    def test_cancellation_during_start_reaps_the_process_and_removes_its_directory(self):
+        original_popen = subprocess.Popen
+        children = []
+
+        def start_then_interrupt(*args, **kwargs):
+            child = original_popen(*args, **kwargs)
+            children.append((child, Path(kwargs["env"]["TMPDIR"])))
+            os.kill(os.getpid(), signal.SIGINT)
+            time.sleep(.1)
+            return child
+
+        group = ("starting", [sys.executable, "-c", "import time; time.sleep(10)"], {})
+        try:
+            with mock.patch.object(coverage.subprocess, "Popen", side_effect=start_then_interrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    coverage.run_groups([group], os.environ.copy(), timeout=3)
+            child, directory = children[0]
+            self.assertIsNotNone(child.returncode)
+            self.assertFalse(directory.exists())
+        finally:
+            for child, _ in children:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                child.wait()
+                child.stdout.close()
 
     def test_cache_initialization_marks_only_new_owned_directories(self):
         with tempfile.TemporaryDirectory() as directory:

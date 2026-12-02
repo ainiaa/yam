@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Author: Jeff.Liu. Compile once, isolate test groups, then enforce merged coverage."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 
@@ -86,13 +88,26 @@ def audit_results(expected, output):
 
 
 def run_groups(groups, env, timeout=600, *, cwd=None):
-    # Worktree fixtures exercise real Git deadlines. Keep other groups off the runner until they finish.
-    for label, argv, expected in groups:
+    active, lock, stopped = set(), threading.Lock(), threading.Event()
+
+    def stop(process):
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
+
+    def worker(group):
+        label, argv, expected = group
         started = time.monotonic()
         # Short private paths also avoid macOS Unix-socket path length limits.
         with tempfile.TemporaryDirectory(prefix="yam-native-", dir="/tmp") as directory:
             worker_env = dict(env, TMPDIR=directory, TMP=directory, TEMP=directory)
-            process = subprocess.Popen(argv, cwd=cwd, env=worker_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+            with lock:
+                if stopped.is_set():
+                    raise RuntimeError("Test execution cancelled")
+                process = subprocess.Popen(argv, cwd=cwd, env=worker_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+                active.add(process)
             try:
                 output, _ = process.communicate(timeout=timeout)
                 print(output, end="", flush=True)
@@ -101,12 +116,23 @@ def run_groups(groups, env, timeout=600, *, cwd=None):
                 audit_results(expected, output)
                 print(json.dumps({"group": label, "seconds": round(time.monotonic() - started, 3), "tests": len(expected), "ignored": sum(expected.values())}), flush=True)
             finally:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                process.wait()
+                stop(process)
                 process.stdout.close()
+                with lock:
+                    active.remove(process)
+
+    # A separate worker registers the process even if the supervisor is interrupted during startup.
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        try:
+            # Git worktree deadlines need an execution window without the other native tests.
+            for group in groups:
+                executor.submit(worker, group).result()
+        finally:
+            with lock:
+                stopped.set()
+                running = list(active)
+            for process in running:
+                stop(process)
 
 
 def run(manifest):

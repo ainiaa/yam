@@ -150,8 +150,9 @@ jobs:
             apps/desktop/src-tauri/target/coverage/debug/build
             apps/desktop/src-tauri/target/coverage/debug/.fingerprint
             apps/desktop/src-tauri/target/coverage/debug/incremental
-          key: ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-native-v3-lines-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock', 'apps/desktop/src-tauri/Cargo.toml', '.cargo/config.toml', 'apps/desktop/src-tauri/.cargo/config.toml') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-native-v3-lines-docs-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock', 'apps/desktop/src-tauri/Cargo.toml', '.cargo/config.toml', 'apps/desktop/src-tauri/.cargo/config.toml') }}
           restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-native-v3-lines-docs-
             ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-native-v3-lines-
       - name: Record runner capacity
         run: node -e "const os=require('node:os');console.log(JSON.stringify({cpus:os.cpus().length,parallelism:os.availableParallelism(),memoryBytes:os.totalmem(),cpuModel:os.cpus()[0]?.model,buildJobs:process.env.CARGO_BUILD_JOBS,worktreeTestThreads:1,remainingTestThreads:5,testProcesses:1}))"

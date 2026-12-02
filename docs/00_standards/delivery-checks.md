@@ -65,7 +65,7 @@ python3 scripts/webkit-memory-smoke.py
 - `package` 仅在前端和原生两路都成功且 `!cancelled()` 时运行普通应用构建、实际后台生命周期、签名归档及产物上传。原生门禁已执行 doctest，新提交仍可取消旧运行的打包作业。
 - `desktop` 以 `always()` 运行轻量 checkout 和 Python 路线门禁，不执行构建/上传；长打包作业不得使用 `always()`。[GitHub 取消语义](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-cancellation)
 - 测试产物名包含 `github.run_attempt`，同一提交重跑时保留各次独立产物，避免不可变同名产物冲突；归档内部文件名和签名验收不变。
-- 原生和打包继续使用按 OS、架构、工具链、Cargo 锁文件/清单/config 及作业用途隔离的 `v3-lines` 缓存。打包保留旧前端 Rust 缓存作为依赖回退。不把工作流排版或每个提交 SHA 加入缓存身份，避免不相关 CI 修改使依赖缓存失效、每个提交重复保存大缓存。只缓存依赖、编译输出及固定版本覆盖率工具。覆盖率继续使用工具默认清理行为，缓存命中也必须实际执行测试。
+- 原生和打包继续使用按 OS、架构、工具链、Cargo 锁文件/清单/config 及作业用途隔离的 `v3-lines` 缓存。原生使用 `v3-lines-docs` 保存迁移后的 doctest 编译产物，并回退旧原生缓存复用依赖。打包保留旧前端 Rust 缓存作为依赖回退。不把工作流排版或每个提交 SHA 加入缓存身份，避免不相关 CI 修改使依赖缓存失效、每个提交重复保存大缓存。只缓存依赖、编译输出及固定版本覆盖率工具。覆盖率继续使用工具默认清理行为，缓存命中也必须实际执行测试。
 - 工具/平台能力缺口在复核前注明。Windows 用例在 macOS 上不能视作运行通过；产品运行时的完整机器化 TDD 追溯未覆盖项不因 CI 优化而被改写为通过。
 
 ## 耗时对照

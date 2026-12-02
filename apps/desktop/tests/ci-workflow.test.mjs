@@ -227,6 +227,12 @@ test('CI fixes standard runner and test concurrency without changing the package
  assert.match(ciJob('package'),/CARGO_LOG: cargo::core::compiler::fingerprint=info/);
 });
 
+test('native doctest outputs can be saved while restoring the existing native cache',()=>{
+ const native=ciJob('native');
+ assert.match(native,/key: .*native-v3-lines-docs-/);
+ assert.match(native,/restore-keys: \|\n\s+.*native-v3-lines-docs-\n\s+.*native-v3-lines-\n/);
+});
+
 test('CI pins the bundled Node runtime with network permission denial for calibration validators',()=>{
  for(const name of ['quick','frontend','native','package'])assert.match(ciJob(name),/node-version: ['"]26\.10\.0['"]/);
 });
