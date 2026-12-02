@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Author: Jeff.Liu. Compile once, isolate test groups, then enforce merged coverage."""
-from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 from pathlib import Path
@@ -10,7 +9,6 @@ import signal
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 
 
@@ -88,26 +86,13 @@ def audit_results(expected, output):
 
 
 def run_groups(groups, env, timeout=600, *, cwd=None):
-    active, lock, stopped = set(), threading.Lock(), threading.Event()
-
-    def stop(process):
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        process.wait()
-
-    def worker(group):
-        label, argv, expected = group
+    # Worktree fixtures exercise real Git deadlines. Keep other groups off the runner until they finish.
+    for label, argv, expected in groups:
         started = time.monotonic()
         # Short private paths also avoid macOS Unix-socket path length limits.
         with tempfile.TemporaryDirectory(prefix="yam-native-", dir="/tmp") as directory:
             worker_env = dict(env, TMPDIR=directory, TMP=directory, TEMP=directory)
-            with lock:
-                if stopped.is_set():
-                    raise RuntimeError("Test execution cancelled")
-                process = subprocess.Popen(argv, cwd=cwd, env=worker_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
-                active.add(process)
+            process = subprocess.Popen(argv, cwd=cwd, env=worker_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
             try:
                 output, _ = process.communicate(timeout=timeout)
                 print(output, end="", flush=True)
@@ -116,22 +101,12 @@ def run_groups(groups, env, timeout=600, *, cwd=None):
                 audit_results(expected, output)
                 print(json.dumps({"group": label, "seconds": round(time.monotonic() - started, 3), "tests": len(expected), "ignored": sum(expected.values())}), flush=True)
             finally:
-                stop(process)
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait()
                 process.stdout.close()
-                with lock:
-                    active.remove(process)
-
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        futures = [executor.submit(worker, group) for group in groups]
-        try:
-            for future in as_completed(futures):
-                future.result()
-        finally:
-            with lock:
-                stopped.set()
-                running = list(active)
-            for process in running:
-                stop(process)
 
 
 def run(manifest):
@@ -163,7 +138,7 @@ def run(manifest):
 
     env.update(parse_environment(cargo(["llvm-cov", "show-env", "--no-cfg-coverage"], capture=True)))
     if "%p" not in env.get("LLVM_PROFILE_FILE", ""):
-        raise ValueError("Parallel coverage profiles must contain a process ID")
+        raise ValueError("Coverage profiles must contain a process ID")
     cargo(["llvm-cov", "clean", "--workspace", "--locked", "--color", "never"])
     binaries = test_binaries(cargo(["test", "--no-run", "--locked", "--message-format=json"], capture=True))
     listing_env = dict(env, LLVM_PROFILE_FILE=os.devnull)

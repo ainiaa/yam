@@ -34,6 +34,15 @@ codex -c 'sandbox_mode="read-only"' -c 'approval_policy="never"' review --base B
 
 涉及普通与覆盖率构建差异时，比较 `cargo test -- --list` 和 `cargo llvm-cov --no-report --no-cfg-coverage -- --list`（均带项目 manifest 与 `--locked`），确认测试名称集合一致。列表验证不代替实际测试。
 
+桌面变更首次推送前，按影响面先跑下面的原生格式、Clippy 和无窗口 WebKit 检查。复用已有依赖和运行时资源。干净环境先按完整 CI 的顺序安装冻结依赖并生成终端资源，仅前端变更可直接从构建开始。WebKit 使用构建产物和回环地址夹具。
+
+```sh
+cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check
+cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --all-targets -- -D warnings
+pnpm -C apps/desktop build
+python3 scripts/webkit-memory-smoke.py
+```
+
 ## CI 影响面分流
 
 - `plan` 对 PR 的完整 `base.sha...head.sha` 执行 NUL 分隔的原始 Git 差异检查，不只看最新提交。关闭 rename 折叠、外部 diff、textconv 和 submodule 忽略；Git 错误、超时、警告、缺失对象、非法数据或空差异均走全量。非 PR（含 main push）总是全量。
@@ -46,17 +55,17 @@ codex -c 'sandbox_mode="read-only"' -c 'approval_policy="never"' review --base B
 
 - CI 的 Node 固定为项目终端运行时已采用的 `26.10.0`。校准验证器的 `--permission` 网络拒绝能力自 Node 25 起提供，Node 24 不满足此隔离检查；不得把连接被拒绝当作权限被拒绝，也不得为旧环境放宽安全断言。
 
-- 所有作业显式使用标准 ARM `macos-26`（文档基线 3 CPU / 7 GiB），避免 `latest` 切换系统大版本；该标签不锁定 GitHub 的具体镜像构建或物理主机。前端覆盖率固定 6 个测试文件并发；Cargo 构建固定 3 个任务，覆盖率编译保留 2 个任务。每个重作业记录实际 CPU、内存和并发配置，不再依赖 CPU 数推导测试并发。
+- 只执行 Git 与 Python 的 `plan` 和 `desktop` 使用 `ubuntu-24.04`。`quick`、`frontend`、`native` 和 `package` 保持 `macos-26`。前端覆盖率固定 6 个测试文件并发，Cargo 构建固定 3 个任务，覆盖率编译固定 2 个任务。各构建作业记录实际 CPU、内存和有效并发配置。
 - 缓存恢复前，用 `native-coverage.py --prepare-cache` 为 CI 新建的空 target 目录写入标准 `CACHEDIR.TAG`；已有目录一律拒绝，不能给未知目录补标签后删除。原生额外初始化独立 coverage 目录；不改缓存路径或键，继续复用现有依赖。覆盖率清理的非零退出和工具吞掉退出码后输出的 warning 都必须阻止后续编译及放行。
 - 耗时步骤通过 macOS `/usr/bin/time -l` 将墙钟、CPU、峰值内存和 I/O 指标写入现有日志；原生另记录清理/编译/报告阶段及分组耗时。仅打包开启 Cargo fingerprint info，以定位重编译原因；不新增性能报告或上传产物。
 
-- `frontend` 与 `native` 在独立 macOS runner 并行；各自准备所需终端资源。前端测试前用普通 `cargo test --doc` 同时生成原生权限 schema、执行 doctest 和生成可复用代码，替代仅生成检查元数据的 `cargo check`。
+- `frontend` 与 `native` 在独立 macOS runner 并行，各自准备所需终端资源。前端先构建并执行无窗口 WebKit 冒烟，再跑前端覆盖率。原生任务在准备依赖前检查 Rust 格式，准备资源后执行 Clippy 和一次普通 `cargo test --doc`，再用 `pnpm test:native-schema` 验证本次生成的权限 schema。日常 `pnpm test` 同样包含这项权限检查，需要先生成 schema。
 - 内存自采样在 `native` 覆盖率测试之后运行，复用同一 runner、同一 `CARGO_LLVM_COV_TARGET_DIR` 中唯一的当前测试程序；缺失或歧义即失败，不回退到普通构建缓存。应用内测试等待 driver 在 `open` 成功退出后写入开始标记（最多 10 秒），避免 launcher 在两次快照之间退出而改变 owner 子进程集合；不重试采样、不忽略成员变化。采样 helper 的额外 profile 写入空设备，避免污染已完成的覆盖率结果。选择逻辑用 Mock/临时普通文件验证，不在本机启动验收 App。
-- `native` 通过 `python3 scripts/native-coverage.py` 使用 `cargo llvm-cov show-env --no-cfg-coverage` 的插桩环境，先清理 workspace 覆盖率产物，再用 `cargo test --no-run --locked --message-format=json` 编译一次。从 Cargo 消息读取全部测试程序，枚举完整清单与 ignored 状态；worktree 组单线程、其余组 5 线程，最多两个独立进程并行，各自使用自动清理的临时目录。逐组核对实际测试集合、结果和 ignored 状态，失败、超时或清单不匹配即终止本步进程并阻止放行。全部通过后，仅用本轮测试清单中的二进制与独立目录中的 profile 生成报告，并要求行覆盖率 85%；保留普通 cfg 语义，不漏测、不重测、不复用旧 profile 数据。
-- `package` 仅在前端和原生两路都成功且 `!cancelled()` 时运行普通应用构建、实际后台生命周期、签名归档及产物上传；doctest 已由前端门禁执行一次，不在打包后切换测试依赖再编译。新提交取消旧运行时，打包仍可被取消。
+- `native` 通过 `python3 scripts/native-coverage.py` 使用 `cargo llvm-cov show-env --no-cfg-coverage` 的插桩环境，先清理 workspace 覆盖率产物，再用 `cargo test --no-run --locked --message-format=json` 编译一次。从 Cargo 消息读取全部测试程序，枚举完整清单与 ignored 状态；各组顺序执行并使用各自自动清理的临时目录。worktree 组单线程运行真实 Git 用例，避免与其余组的 5 个测试线程竞争 CPU 触发超时。逐组核对实际测试集合、结果和 ignored 状态，失败、超时或清单不匹配即终止本步进程并阻止放行。全部通过后，仅用本轮测试清单中的二进制与独立目录中的 profile 生成报告，并要求行覆盖率 85%；保留普通 cfg 语义，不漏测、不重测、不复用旧 profile 数据。
+- `package` 仅在前端和原生两路都成功且 `!cancelled()` 时运行普通应用构建、实际后台生命周期、签名归档及产物上传。原生门禁已执行 doctest，新提交仍可取消旧运行的打包作业。
 - `desktop` 以 `always()` 运行轻量 checkout 和 Python 路线门禁，不执行构建/上传；长打包作业不得使用 `always()`。[GitHub 取消语义](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-cancellation)
 - 测试产物名包含 `github.run_attempt`，同一提交重跑时保留各次独立产物，避免不可变同名产物冲突；归档内部文件名和签名验收不变。
-- Rust 缓存按 OS、架构、工具链、Cargo 锁文件/清单/config 及作业用途隔离。缓存代号为 `v3-lines`；前端新增普通 doctest 编译输出使用 `v3-lines-docs`，仍回退旧前端缓存以复用依赖。原生和打包键不变，避免无关的冷编译。不把工作流排版或每个提交 SHA 加入缓存身份，避免不相关 CI 修改使依赖缓存失效、每个提交重复保存大缓存。允许回退到同平台/工具链/用途的已有缓存，Cargo 仍核对当前源码和编译参数的指纹。只缓存依赖、编译输出及固定版本覆盖率工具；不缓存原始覆盖率 profile 或整个 coverage 根目录。覆盖率继续使用工具默认清理行为，缓存命中也必须实际执行测试。
+- 原生和打包继续使用按 OS、架构、工具链、Cargo 锁文件/清单/config 及作业用途隔离的 `v3-lines` 缓存。打包保留旧前端 Rust 缓存作为依赖回退。不把工作流排版或每个提交 SHA 加入缓存身份，避免不相关 CI 修改使依赖缓存失效、每个提交重复保存大缓存。只缓存依赖、编译输出及固定版本覆盖率工具。覆盖率继续使用工具默认清理行为，缓存命中也必须实际执行测试。
 - 工具/平台能力缺口在复核前注明。Windows 用例在 macOS 上不能视作运行通过；产品运行时的完整机器化 TDD 追溯未覆盖项不因 CI 优化而被改写为通过。
 
 ## 耗时对照
