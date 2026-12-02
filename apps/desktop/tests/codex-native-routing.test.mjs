@@ -2,7 +2,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
-import {once} from 'node:events';
+import {on,once} from 'node:events';
 import {mkdir,mkdtemp,realpath,rm,symlink} from 'node:fs/promises';
 import {join} from 'node:path';
 import * as routes from '../../../scripts/codex-auto-route.mjs';
@@ -650,12 +650,18 @@ test('native relay preserves extended length payloads and interleaved control fr
  await s.waitFor(()=>Buffer.concat(s.incoming).length===expected.length);
  assert.deepEqual(Buffer.concat(s.incoming),expected);
 });
-test('native relay forwards a valid 30 MiB App Server plugin catalog response',async t=>{
+test('native relay forwards a valid 30 MiB App Server plugin catalog response',{timeout:5000},async t=>{
  const errors=[],seen=[],s=await setup(t,{onError:reason=>errors.push(reason),onEvent:message=>seen.push(message.result.plugins[0].description.length)});
  const description='x'.repeat(30*1024*1024),response=frame(JSON.stringify({id:'plugin-list-fixture',result:{plugins:[{description}]}}),{mask:false});
+ const chunks=on(s.client,'data',{signal:t.signal,close:['end','close']});
  s.peer.write(response.subarray(0,3));s.peer.write(response.subarray(3,11));s.peer.write(response.subarray(11));
- await s.waitFor(()=>errors.length||s.outgoing.reduce((length,chunk)=>length+chunk.length,0)===response.length);
+ let received=0;
+ for await(const [chunk] of chunks){
+  received+=chunk.length;
+  if(received>=response.length)break;
+ }
  assert.deepEqual(errors,[]);assert.deepEqual(seen,[description.length]);
+ assert.equal(received,response.length);
  assert.ok(Buffer.concat(s.outgoing).equals(response));
 });
 test('native relay enforces the App Server response ceiling from its frame header',async t=>{
