@@ -1391,10 +1391,7 @@ impl Client {
                     if (!agy || features.agy)
                         && (!bound || features.bound_connections)
                         && (!picked_codex || features.picked_codex_subscription)
-                        && (!inbox || features.inbox_filters) =>
-                {
-                    ()
-                }
+                        && (!inbox || features.inbox_filters) => {}
                 Ok(_) => return CallOutcome::NotDispatched(OWNER_UPDATE.into()),
                 Err(error) => return CallOutcome::NotDispatched(error),
             }
