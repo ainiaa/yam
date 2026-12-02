@@ -169,7 +169,10 @@ pub(super) fn dispatch(
                     let record = history.get(&argument::<String>(args, "session_id")?)?;
                     let generation = argument::<String>(args, "generation")?;
                     return crate::pi_router::conversation_request(
-                        &history.root, &record, &generation, argument(args, "request")?,
+                        &history.root,
+                        &record,
+                        &generation,
+                        argument(args, "request")?,
                     );
                 }
                 "pi_routing_catalog" => serde_json::to_value(tauri::async_runtime::block_on(
@@ -206,12 +209,14 @@ pub(super) fn dispatch(
                         argument(args, "validate_only")?,
                     )?)
                 }
-                "preview_project_deletion" => serde_json::to_value(crate::preview_project_deletion(
-                    app.clone(),
-                    manager,
-                    argument(args, "session_ids")?,
-                    argument(args, "validate_only")?,
-                )?),
+                "preview_project_deletion" => {
+                    serde_json::to_value(crate::preview_project_deletion(
+                        app.clone(),
+                        manager,
+                        argument(args, "session_ids")?,
+                        argument(args, "validate_only")?,
+                    )?)
+                }
                 "cancel_archive_deletion_preview" => {
                     serde_json::to_value(crate::cancel_archive_deletion_preview(
                         app.clone(),
@@ -303,7 +308,9 @@ pub(super) fn dispatch(
                     let session: String = argument(args, "session_id")?;
                     let receipt: String = argument(args, "receipt_id")?;
                     let history = manager.history(app)?;
-                    serde_json::to_value(crate::run_changes::receipt_capture_busy(&history, &session, &receipt))
+                    serde_json::to_value(crate::run_changes::receipt_capture_busy(
+                        &history, &session, &receipt,
+                    ))
                 }
                 "next_attention" => serde_json::to_value(crate::next_attention(
                     app.clone(),
@@ -522,7 +529,10 @@ pub(super) fn dispatch_with<'a>(
             .map_err(|_| "Input ownership lock poisoned")?
             .claim(&id, &request.client, now)?;
     }
-    if matches!(request.command.as_str(), "pi_routing_control" | "managed_conversation_control") {
+    if matches!(
+        request.command.as_str(),
+        "pi_routing_control" | "managed_conversation_control"
+    ) {
         let id: String = argument(args, "session_id")?;
         if !manager
             .input_leases

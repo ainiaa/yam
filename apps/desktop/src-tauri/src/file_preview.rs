@@ -536,7 +536,9 @@ pub(crate) fn read_bytes(
     let root_before = directory.metadata().map_err(|_| "file_unavailable")?;
     let bytes = read_beneath_bytes(&directory, relative, cancel, after_open, limit)?
         .ok_or("file_unavailable")?;
-    let current_root = open_root(root)?.metadata().map_err(|_| "file_unavailable")?;
+    let current_root = open_root(root)?
+        .metadata()
+        .map_err(|_| "file_unavailable")?;
     if root_before.dev() != current_root.dev() || root_before.ino() != current_root.ino() {
         return Err("file_changed");
     }

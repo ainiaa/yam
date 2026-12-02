@@ -22,29 +22,29 @@ pub(super) fn set_display_locale<R: tauri::Runtime>(
 
 fn option_takes_value(key: &str) -> bool {
     matches!(
-            key,
-            "--model"
-                | "--thinking"
-                | "--provider"
-                | "--yam-small"
-                | "--yam-medium"
-                | "--yam-strong"
-                | "--yam-classifier"
-                | "--yam-classifier-fallbacks"
-                | "--yam-classifier-billing"
-                | "--yam-execution-fallbacks"
-                | "--yam-gateway"
-                | "--yam-fixed-model"
-                | "--yam-delegate-connection"
-                | "--yam-effort"
-                | "--yam-rules"
-                | "--yam-billing"
-                | "--tools"
-                | "--skill"
-                | "--append-system-prompt"
-                | "--system-prompt"
-                | "--prompt-template"
-                | "--theme"
+        key,
+        "--model"
+            | "--thinking"
+            | "--provider"
+            | "--yam-small"
+            | "--yam-medium"
+            | "--yam-strong"
+            | "--yam-classifier"
+            | "--yam-classifier-fallbacks"
+            | "--yam-classifier-billing"
+            | "--yam-execution-fallbacks"
+            | "--yam-gateway"
+            | "--yam-fixed-model"
+            | "--yam-delegate-connection"
+            | "--yam-effort"
+            | "--yam-rules"
+            | "--yam-billing"
+            | "--tools"
+            | "--skill"
+            | "--append-system-prompt"
+            | "--system-prompt"
+            | "--prompt-template"
+            | "--theme"
     )
 }
 
@@ -150,12 +150,24 @@ pub(super) fn command(
                 return Err("Invalid Pi delegation executor".into());
             }
             if let Some(provider) = binding.provider {
-                if provider.model != binding.model || binding.adapter == "agy" && provider.id != "gemini" {
-                    return Err("Pi delegation connection differs from the selected model or executor".into());
+                if provider.model != binding.model
+                    || binding.adapter == "agy" && provider.id != "gemini"
+                {
+                    return Err(
+                        "Pi delegation connection differs from the selected model or executor"
+                            .into(),
+                    );
                 }
                 provider.validate(&binding.adapter, "")?;
-            } else if binding.model.len() > 200 || !binding.model.starts_with(|c:char| c.is_ascii_alphanumeric())
-                || !binding.model.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)) {
+            } else if binding.model.len() > 200
+                || !binding
+                    .model
+                    .starts_with(|c: char| c.is_ascii_alphanumeric())
+                || !binding
+                    .model
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+            {
                 return Err("Invalid native Pi delegation model".into());
             }
         }
@@ -361,9 +373,16 @@ mod tests {
         value.extra_args = format!("--yam-delegate-connection '{binding}'");
         for resuming in [false, true] {
             let cmd = super::command(Path::new("/fake/pi"), &value, resuming).unwrap();
-            assert!(cmd.get_argv().windows(2).any(|args| args[0] == "--yam-delegate-connection" && args[1] == binding));
+            assert!(cmd
+                .get_argv()
+                .windows(2)
+                .any(|args| args[0] == "--yam-delegate-connection" && args[1] == binding));
         }
-        for invalid in [format!("{0} {0}", value.extra_args), value.extra_args.replace("custom", "gemini"), value.extra_args.replace("api_key_env", "raw_key")] {
+        for invalid in [
+            format!("{0} {0}", value.extra_args),
+            value.extra_args.replace("custom", "gemini"),
+            value.extra_args.replace("api_key_env", "raw_key"),
+        ] {
             value.extra_args = invalid;
             assert!(super::command(Path::new("/fake/pi"), &value, false).is_err());
         }
@@ -687,19 +706,40 @@ pub(super) fn conversation_request(
 ) -> Result<serde_json::Value, String> {
     let agent = &record.agent;
     let action = request["action"].as_str();
-    let managed_codex = record.summary.launch.as_ref().is_some_and(|launch| crate::codex_routing::route(launch).is_some());
-    let managed_native_chat = record.summary.launch.as_ref().is_some_and(super::cli_conversation::enabled);
+    let managed_codex = record
+        .summary
+        .launch
+        .as_ref()
+        .is_some_and(|launch| crate::codex_routing::route(launch).is_some());
+    let managed_native_chat = record
+        .summary
+        .launch
+        .as_ref()
+        .is_some_and(super::cli_conversation::enabled);
     // Piped CLIs admit input inside their native bridge. A missed owner event cannot leave them busy.
     let may_send = !agent.route_pending
         && (managed_native_chat
-            || matches!(agent.phase.as_str(), "idle" | "response_finished" | "interrupted")
+            || matches!(
+                agent.phase.as_str(),
+                "idle" | "response_finished" | "interrupted"
+            )
             || (managed_codex && agent.phase == "failed"));
 
-    if !(matches!(action, Some("conversation-state" | "conversation-send" | "conversation-config" | "conversation-interrupt"))
-        || ((managed_codex || managed_native_chat) && action == Some("conversation-approval")))
+    if !(matches!(
+        action,
+        Some(
+            "conversation-state"
+                | "conversation-send"
+                | "conversation-config"
+                | "conversation-interrupt"
+        )
+    ) || ((managed_codex || managed_native_chat) && action == Some("conversation-approval")))
         || record.summary.ssh.is_some()
         || !record.summary.launch.as_ref().is_some_and(|launch| {
-            (matches!(launch.adapter.as_str(), "pi" | "omp") || managed_codex || managed_native_chat) && launch.mode == "interactive"
+            (matches!(launch.adapter.as_str(), "pi" | "omp")
+                || managed_codex
+                || managed_native_chat)
+                && launch.mode == "interactive"
         })
         || agent.integration != "connected"
         || agent.agent_session_id.as_deref() != request["data"]["nativeId"].as_str()
@@ -734,7 +774,9 @@ fn control_request_inner(
             "nextAction":"refresh-state"
         }})
     };
-    if !conversation { require_pi(record)?; }
+    if !conversation {
+        require_pi(record)?;
+    }
     if record.status != "running" || record.agent.generation != generation {
         return Err("Pi runtime ended or changed; refresh before changing routing".into());
     }
@@ -742,18 +784,20 @@ fn control_request_inner(
     if object
         .keys()
         .any(|k| !["action", "revision", "data"].contains(&k.as_str()))
-        || (!conversation && (request["revision"].as_u64().is_none() || ![
-            "set",
-            "reset",
-            "retry",
-            "catalog",
-            "rules",
-            "preview",
-            "native-recovery",
-            "native-reset",
-            "mode",
-        ]
-        .contains(&request["action"].as_str().unwrap_or(""))))
+        || (!conversation
+            && (request["revision"].as_u64().is_none()
+                || ![
+                    "set",
+                    "reset",
+                    "retry",
+                    "catalog",
+                    "rules",
+                    "preview",
+                    "native-recovery",
+                    "native-reset",
+                    "mode",
+                ]
+                .contains(&request["action"].as_str().unwrap_or(""))))
         || request.to_string().len() > 32768
     {
         return Err("Invalid Pi control".into());
@@ -1116,30 +1160,44 @@ mod control_tests {
     #[test]
     fn pi_conversation_uses_owned_live_identity_and_returns_only_the_conversation_result() {
         use std::net::TcpListener;
-        let root = std::env::temp_dir().join(format!("yam-pi-conversation-{}", crate::gemini_resume::new_id().unwrap()));
+        let root = std::env::temp_dir().join(format!(
+            "yam-pi-conversation-{}",
+            crate::gemini_resume::new_id().unwrap()
+        ));
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let token = "a".repeat(64);
         let path = control_file(&root, "s-pi-chat").unwrap();
         let descriptor = serde_json::json!({"v":1,"port":listener.local_addr().unwrap().port(),"token":token,"state":{"generation":"g","revision":1}});
-        crate::background::private_file(&path, true).unwrap().write_all(descriptor.to_string().as_bytes()).unwrap();
+        crate::background::private_file(&path, true)
+            .unwrap()
+            .write_all(descriptor.to_string().as_bytes())
+            .unwrap();
         let mut record: crate::SessionRecord = serde_json::from_value(serde_json::json!({"summary":{"session_id":"s-pi-chat","cwd":"/tmp","status":"running","launch":{"adapter":"pi","mode":"interactive","extra_args":""}},"status":"running","started_at":0})).unwrap();
         record.agent.generation = "g".into();
         record.agent.integration = "connected".into();
         record.agent.phase = "shell".into();
         record.agent.agent_session_id = Some("native".into());
         let request = serde_json::json!({"action":"conversation-send","data":{"nativeId":"native","requestId":"request","text":"你好"}});
-        assert_eq!(conversation_request(&root, &record, "g", request.clone()).unwrap()["rejected"], true);
+        assert_eq!(
+            conversation_request(&root, &record, "g", request.clone()).unwrap()["rejected"],
+            true
+        );
         record.agent.phase = "idle".into();
         assert!(conversation_request(&root, &record, "old", request.clone()).is_err());
         let mut foreign = request.clone();
         foreign["data"]["nativeId"] = "foreign".into();
-        assert_eq!(conversation_request(&root, &record, "g", foreign).unwrap()["rejected"], true);
+        assert_eq!(
+            conversation_request(&root, &record, "g", foreign).unwrap()["rejected"],
+            true
+        );
         assert!(control_request(&root, &record, "g", request.clone()).is_err());
         let worker = std::thread::spawn(move || {
             for _ in 0..4 {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut bytes = String::new();
-                stream.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                    .unwrap();
                 stream.read_to_string(&mut bytes).unwrap();
                 let wire: serde_json::Value = serde_json::from_str(&bytes).unwrap();
                 assert_eq!(wire["token"], token);
@@ -1148,13 +1206,19 @@ mod control_tests {
                 stream.write_all(response.to_string().as_bytes()).unwrap();
             }
         });
-        assert_eq!(conversation_request(&root, &record, "g", request.clone()).unwrap(), serde_json::json!({"receipt":"pending"}));
+        assert_eq!(
+            conversation_request(&root, &record, "g", request.clone()).unwrap(),
+            serde_json::json!({"receipt":"pending"})
+        );
         for adapter in ["claude", "gemini", "opencode"] {
             let launch = record.summary.launch.as_mut().unwrap();
             launch.adapter = adapter.into();
             launch.extra_args = "--yam-chat".into();
             record.agent.phase = "working".into();
-            assert_eq!(conversation_request(&root, &record, "g", request.clone()).unwrap(), serde_json::json!({"receipt":"pending"}));
+            assert_eq!(
+                conversation_request(&root, &record, "g", request.clone()).unwrap(),
+                serde_json::json!({"receipt":"pending"})
+            );
         }
         worker.join().unwrap();
         std::fs::remove_dir_all(root).unwrap();

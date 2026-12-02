@@ -1654,7 +1654,13 @@ pub(super) fn managed_conversation_control<R: tauri::Runtime>(
     generation: String,
     request: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let mut ticket = Ticket::begin(&window, &manager, desktop_epoch, &session_id, desktop_generation)?;
+    let mut ticket = Ticket::begin(
+        &window,
+        &manager,
+        desktop_epoch,
+        &session_id,
+        desktop_generation,
+    )?;
     ticket.call(
         &manager,
         "managed_conversation_control",
@@ -2877,7 +2883,12 @@ pub(super) fn commit_window_preferences<R: tauri::Runtime>(
             .checked_add(1)
             .filter(|revision| *revision <= 9_007_199_254_740_991)
             .ok_or(ERROR)?;
-        (peer, peer_epoch, table.preference_revision, table.slots[0].epoch)
+        (
+            peer,
+            peer_epoch,
+            table.preference_revision,
+            table.slots[0].epoch,
+        )
     };
     if app.get_webview_window(peer.label()).is_none() {
         return Ok(());
@@ -2889,9 +2900,16 @@ pub(super) fn commit_window_preferences<R: tauri::Runtime>(
         value,
         appearance_action,
     };
-    if app.emit_to(peer.label(), "terminal-window-preferences", &commit).is_err()
+    if app
+        .emit_to(peer.label(), "terminal-window-preferences", &commit)
+        .is_err()
         && app.get_webview_window(peer.label()).is_some()
-        && manager.desktop_windows.lock().map_err(|_| ERROR)?.valid(peer, peer_epoch).is_ok()
+        && manager
+            .desktop_windows
+            .lock()
+            .map_err(|_| ERROR)?
+            .valid(peer, peer_epoch)
+            .is_ok()
     {
         return Err(ERROR.into());
     }

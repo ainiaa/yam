@@ -572,7 +572,11 @@ fn verified_worktree_roots(
     budget: &mut Budget,
 ) -> Result<Vec<String>, String> {
     let output = git_command(
-        git, root, env, budget, &["worktree", "list", "--porcelain", "-z"],
+        git,
+        root,
+        env,
+        budget,
+        &["worktree", "list", "--porcelain", "-z"],
     )?;
     if !output.status.success() {
         return Err("git_query_failed".into());
@@ -601,9 +605,17 @@ fn verified_worktree_roots(
             Path::new(path),
             env,
             budget,
-            &["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"],
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--show-toplevel",
+                "--git-common-dir",
+            ],
         );
-        if actual.and_then(checked_text).is_ok_and(|text| text.lines().eq([path, common])) {
+        if actual
+            .and_then(checked_text)
+            .is_ok_and(|text| text.lines().eq([path, common]))
+        {
             roots.push(path.to_owned());
             if roots.len() == 64 {
                 break;
@@ -1342,7 +1354,13 @@ fn query_snapshot_changes(
         };
     }
     let worktrees = if worktrees {
-        Some(verified_worktree_roots(&root, parts[1], git, &env, &mut budget)?)
+        Some(verified_worktree_roots(
+            &root,
+            parts[1],
+            git,
+            &env,
+            &mut budget,
+        )?)
     } else {
         None
     };

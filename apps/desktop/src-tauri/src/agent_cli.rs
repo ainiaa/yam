@@ -123,7 +123,9 @@ fn executable_candidates<'a>(name: &'a str, path: &'a OsStr) -> impl Iterator<It
     let extensions = [""];
     std::env::split_paths(path)
         .flat_map(move |directory| {
-            extensions.into_iter().map(move |extension| directory.join(format!("{name}{extension}")))
+            extensions
+                .into_iter()
+                .map(move |extension| directory.join(format!("{name}{extension}")))
         })
         .filter(|candidate| executable(candidate))
 }

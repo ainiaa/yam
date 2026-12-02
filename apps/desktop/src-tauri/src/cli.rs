@@ -215,7 +215,12 @@ pub(super) fn session_metadata(
         .launch
         .as_ref()
         .map(|launch| launch.adapter.as_str())
-        .filter(|value| ["codex", "claude", "gemini", "agy", "opencode", "pi", "custom"].contains(value))
+        .filter(|value| {
+            [
+                "codex", "claude", "gemini", "agy", "opencode", "pi", "custom",
+            ]
+            .contains(value)
+        })
         .unwrap_or("unknown");
     let mode = record
         .summary

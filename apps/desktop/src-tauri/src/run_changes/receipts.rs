@@ -17,8 +17,18 @@ pub(super) fn validate_storage(directory: &Path) -> Result<(), String> {
         )?;
     }
     let failures = directory.join("capture-failures");
-    if failures.try_exists().map_err(|_| "round_storage_unavailable")? {
-        with_private_store(&failures, false, None, || Ok(()), FailedCaptures::validate, |_| Ok(()))?;
+    if failures
+        .try_exists()
+        .map_err(|_| "round_storage_unavailable")?
+    {
+        with_private_store(
+            &failures,
+            false,
+            None,
+            || Ok(()),
+            FailedCaptures::validate,
+            |_| Ok(()),
+        )?;
     }
     Ok(())
 }
@@ -26,13 +36,22 @@ pub(super) fn validate_storage(directory: &Path) -> Result<(), String> {
 pub(super) fn forget_active(directory: &Path, ids: &[String]) -> Result<(), String> {
     {
         let mut turns = TURN_CAPTURES.lock().map_err(|_| "round_busy")?;
-        turns.missed.retain(|start| start.directory != directory || !ids.contains(&start.session));
-        turns.open.retain(|turn| turn.directory != directory || !ids.contains(&turn.session));
+        turns
+            .missed
+            .retain(|start| start.directory != directory || !ids.contains(&start.session));
+        turns
+            .open
+            .retain(|turn| turn.directory != directory || !ids.contains(&turn.session));
     }
     let mut stopped = STOPPED.lock().map_err(|_| "round_busy")?;
-    stopped.samples.retain(|end| end.directory != directory || !ids.contains(&end.round.session));
-    stopped.evicted.retain(|end| end.directory != directory || !ids.contains(&end.session));
-    saturated_captures().retain(|capture| capture.directory != directory || !ids.contains(&capture.session));
+    stopped
+        .samples
+        .retain(|end| end.directory != directory || !ids.contains(&end.round.session));
+    stopped
+        .evicted
+        .retain(|end| end.directory != directory || !ids.contains(&end.session));
+    saturated_captures()
+        .retain(|capture| capture.directory != directory || !ids.contains(&capture.session));
     Ok(())
 }
 
@@ -55,11 +74,21 @@ pub(super) fn remove_sessions(directory: &Path, ids: &[String]) -> Result<(), St
         )?;
     }
     let failures = directory.join("capture-failures");
-    if failures.try_exists().map_err(|_| "round_storage_unavailable")? {
-        with_private_store(&failures, true, None, || Ok(()), FailedCaptures::validate, |archive| {
-            archive.0.retain(|(session, _, _)| !ids.contains(session));
-            Ok(())
-        })?;
+    if failures
+        .try_exists()
+        .map_err(|_| "round_storage_unavailable")?
+    {
+        with_private_store(
+            &failures,
+            true,
+            None,
+            || Ok(()),
+            FailedCaptures::validate,
+            |archive| {
+                archive.0.retain(|(session, _, _)| !ids.contains(session));
+                Ok(())
+            },
+        )?;
     }
     Ok(())
 }
@@ -161,7 +190,9 @@ impl CaptureFailure {
         match error {
             "git_timeout" | "round_timeout" => Some(Self::TimedOut),
             "round_shared_worktree" => Some(Self::SharedWorktree),
-            "round_context_changed" | "git_context_changed" | "worktree_identity_changed" => Some(Self::ContextChanged),
+            "round_context_changed" | "git_context_changed" | "worktree_identity_changed" => {
+                Some(Self::ContextChanged)
+            }
             "round_busy" | "git_busy" => Some(Self::Busy),
             "round_capture_capacity" => Some(Self::Capacity),
             _ => None,
@@ -174,33 +205,66 @@ struct FailedCaptures(std::collections::VecDeque<(String, String, CaptureFailure
 
 impl FailedCaptures {
     fn validate(&self) -> Result<(), String> {
-        if self.0.len() > 128 || self.0.iter().any(|(session, receipt, _)| session.len() > 128 || receipt.len() > 512) {
+        if self.0.len() > 128
+            || self
+                .0
+                .iter()
+                .any(|(session, receipt, _)| session.len() > 128 || receipt.len() > 512)
+        {
             return Err("round_storage_unavailable".into());
         }
         Ok(())
     }
 }
 
-fn record_failed_capture(directory: &Path, session: &str, receipt: &str, reason: CaptureFailure) -> Result<(), String> {
+fn record_failed_capture(
+    directory: &Path,
+    session: &str,
+    receipt: &str,
+    reason: CaptureFailure,
+) -> Result<(), String> {
     if session.len() > 128 || receipt.len() > 512 {
         return Err("round_storage_unavailable".into());
     }
-    with_private_store(&directory.join("capture-failures"), true, None,
-        || Ok(()), FailedCaptures::validate, |archive| {
+    with_private_store(
+        &directory.join("capture-failures"),
+        true,
+        None,
+        || Ok(()),
+        FailedCaptures::validate,
+        |archive| {
             archive.0.retain(|(s, r, _)| s != session || r != receipt);
-            archive.0.push_back((session.into(), receipt.into(), reason));
-            if archive.0.len() > 128 { archive.0.pop_front(); }
+            archive
+                .0
+                .push_back((session.into(), receipt.into(), reason));
+            if archive.0.len() > 128 {
+                archive.0.pop_front();
+            }
             Ok(())
-        })
+        },
+    )
 }
 
 fn failed_capture(directory: &Path, session: &str, receipt: &str) -> Option<CaptureFailure> {
     let path = directory.join("capture-failures");
-    if !path.is_dir() { return None; }
-    with_private_store(&path, false, Some(Instant::now() + Duration::from_secs(2)),
-        || Ok(()), FailedCaptures::validate, |archive| {
-            Ok(archive.0.iter().find_map(|(s, r, reason)| (s == session && r == receipt).then_some(*reason)))
-        }).ok().flatten()
+    if !path.is_dir() {
+        return None;
+    }
+    with_private_store(
+        &path,
+        false,
+        Some(Instant::now() + Duration::from_secs(2)),
+        || Ok(()),
+        FailedCaptures::validate,
+        |archive| {
+            Ok(archive
+                .0
+                .iter()
+                .find_map(|(s, r, reason)| (s == session && r == receipt).then_some(*reason)))
+        },
+    )
+    .ok()
+    .flatten()
 }
 
 pub(crate) fn read_frozen(
@@ -222,7 +286,12 @@ pub(crate) fn read_frozen(
     })
 }
 
-fn read_frozen_snapshot(directory: &Path, session: &str, receipt: &str, selected: Option<&str>) -> Result<Report, String> {
+fn read_frozen_snapshot(
+    directory: &Path,
+    session: &str,
+    receipt: &str,
+    selected: Option<&str>,
+) -> Result<Report, String> {
     if !directory
         .try_exists()
         .map_err(|_| "round_storage_unavailable")?
@@ -437,14 +506,23 @@ fn exclusive_directory(
     peers: &[String],
 ) -> Result<(), CaptureFailure> {
     let stamp = root_stamp(cwd).map_err(|_| CaptureFailure::ContextChanged)?;
-    let active = LAUNCH_DIRS.lock().unwrap_or_else(|error| error.into_inner());
+    let active = LAUNCH_DIRS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let directory = |id: &str| active.iter().find(|l| l.owner == owner && l.session == id);
-    if !directory(session).is_some_and(|l| l.cwd.as_deref() == Some(cwd) && l.stamp == Some(stamp)) {
+    if !directory(session).is_some_and(|l| l.cwd.as_deref() == Some(cwd) && l.stamp == Some(stamp))
+    {
         return Err(CaptureFailure::ContextChanged);
     }
-    peers.iter().all(|id| {
-        directory(id).and_then(|l| l.cwd.as_deref()).is_some_and(|path| !path.starts_with(root))
-    }).then_some(()).ok_or(CaptureFailure::SharedWorktree)
+    peers
+        .iter()
+        .all(|id| {
+            directory(id)
+                .and_then(|l| l.cwd.as_deref())
+                .is_some_and(|path| !path.starts_with(root))
+        })
+        .then_some(())
+        .ok_or(CaptureFailure::SharedWorktree)
 }
 
 pub(crate) fn starts_checkpoint() -> u64 {
@@ -504,7 +582,8 @@ struct SaturatedCapture {
 const SATURATED_CAPTURE_LIMIT: usize = 128;
 
 // Worker rejection cannot wait for a history write or the expired capture deadline.
-fn saturated_captures() -> std::sync::MutexGuard<'static, std::collections::VecDeque<SaturatedCapture>> {
+fn saturated_captures(
+) -> std::sync::MutexGuard<'static, std::collections::VecDeque<SaturatedCapture>> {
     static REJECTED: std::sync::Mutex<std::collections::VecDeque<SaturatedCapture>> =
         std::sync::Mutex::new(std::collections::VecDeque::new());
     REJECTED.lock().unwrap_or_else(|error| error.into_inner())
@@ -512,7 +591,9 @@ fn saturated_captures() -> std::sync::MutexGuard<'static, std::collections::VecD
 
 pub(super) fn saturated_receipt(directory: &Path, session: &str, receipt: &str) -> bool {
     saturated_captures().iter().any(|capture| {
-        capture.directory == directory && capture.session == session && capture.receipt.as_deref() == Some(receipt)
+        capture.directory == directory
+            && capture.session == session
+            && capture.receipt.as_deref() == Some(receipt)
     })
 }
 
@@ -529,7 +610,10 @@ fn retain_capture_failure(
     let deadline = Instant::now() + Duration::from_millis(200);
     while Instant::now() < deadline {
         if let Ok(records) = records.try_lock() {
-            if !records.iter().any(|record| record.summary.session_id == session) {
+            if !records
+                .iter()
+                .any(|record| record.summary.session_id == session)
+            {
                 return;
             }
             if let Some(receipt) = receipt {
@@ -553,7 +637,11 @@ fn retain_capture_failure(
                 }
             }
         }
-        std::thread::sleep(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(2)));
+        std::thread::sleep(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(2)),
+        );
     }
 }
 
@@ -614,9 +702,9 @@ pub(crate) fn discard_stopped(owner: &str, session: &str, identity: &str) {
         stopped.samples.retain(|end| {
             end.owner != owner || end.round.session != session || end.identity != identity
         });
-        stopped.evicted.retain(|end| {
-            end.owner != owner || end.session != session || end.identity != identity
-        });
+        stopped
+            .evicted
+            .retain(|end| end.owner != owner || end.session != session || end.identity != identity);
     }
 }
 
@@ -679,19 +767,35 @@ fn observe_boundary_with_workers(
     };
     if let Some(receipt) = &receipt {
         let mut rejected = saturated_captures();
-        if let Some(start) = rejected.iter_mut().find(|capture| same_turn(capture) && capture.receipt.is_none()) {
+        if let Some(start) = rejected
+            .iter_mut()
+            .find(|capture| same_turn(capture) && capture.receipt.is_none())
+        {
             // Promote the marker without dropping it while the history store is busy.
             start.receipt = Some(receipt.clone());
             return;
         }
     }
-    if workers.fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-        (count < 4).then_some(count + 1)
-    }).is_err() {
+    if workers
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            (count < 4).then_some(count + 1)
+        })
+        .is_err()
+    {
         let mut rejected = saturated_captures();
-        if !rejected.iter().any(|capture| same_turn(capture) && capture.receipt == receipt) {
-            if rejected.len() >= SATURATED_CAPTURE_LIMIT { rejected.pop_front(); }
-            rejected.push_back(SaturatedCapture { directory, session: session.into(), identity, receipt });
+        if !rejected
+            .iter()
+            .any(|capture| same_turn(capture) && capture.receipt == receipt)
+        {
+            if rejected.len() >= SATURATED_CAPTURE_LIMIT {
+                rejected.pop_front();
+            }
+            rejected.push_back(SaturatedCapture {
+                directory,
+                session: session.into(),
+                identity,
+                receipt,
+            });
         }
         return;
     }
@@ -702,8 +806,11 @@ fn observe_boundary_with_workers(
     let (sender, receiver) = std::sync::mpsc::sync_channel(0);
     let (approve, approval) = std::sync::mpsc::channel::<Result<(), CaptureFailure>>();
     let confirm = move |root: &Path, started: u64| -> Result<(), String> {
-        sender.send((root.to_owned(), started)).map_err(|_| "round_timeout")?;
-        approval.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        sender
+            .send((root.to_owned(), started))
+            .map_err(|_| "round_timeout")?;
+        approval
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .map_err(|_| "round_timeout")?
             .map_err(|reason| reason.code().into())
     };
@@ -749,15 +856,24 @@ fn observe_boundary_with_workers(
         let previous = {
             let mut turns = TURN_CAPTURES.lock().map_err(|_| "round_busy")?;
             let position = turns.open.iter().position(|o| {
-                o.owner == owner && o.session == session
+                o.owner == owner
+                    && o.session == session
                     && (receipt.is_none() || o.identity == identity)
             });
             let previous = position.map(|index| turns.open.remove(index));
             if receipt.is_some() && previous.is_none() {
                 if let Some(index) = turns.missed.iter().position(|start| {
-                    start.directory == directory && start.session == session && start.identity == identity
+                    start.directory == directory
+                        && start.session == session
+                        && start.identity == identity
                 }) {
-                    return Err(turns.missed.remove(index).expect("known index").reason.code().into());
+                    return Err(turns
+                        .missed
+                        .remove(index)
+                        .expect("known index")
+                        .reason
+                        .code()
+                        .into());
                 }
                 return Ok(());
             }
@@ -769,13 +885,20 @@ fn observe_boundary_with_workers(
             .filter(|_| receipt.is_some())
             .map_or(checkpoint, |o| o.started);
         let (root, attempt) = crate::worktree_manager::round_root(&private, &cwd, deadline)
-            .map_err(|error| if previous.is_some() && receipt.is_some() { managed_context_error(error) } else { error })?;
+            .map_err(|error| {
+                if previous.is_some() && receipt.is_some() {
+                    managed_context_error(error)
+                } else {
+                    error
+                }
+            })?;
         // Leave a peer's existing baseline in place. Its own completion checks
         // peers and the start checkpoint before publishing a frozen comparison.
         exclusive_directory(&owner, &session, &cwd, &root, &peer_sessions)
             .map_err(|reason| reason.code())?;
         let checked = || -> Result<(), String> {
-            if crate::worktree_manager::round_root(&private, &cwd, deadline).map_err(managed_context_error)?
+            if crate::worktree_manager::round_root(&private, &cwd, deadline)
+                .map_err(managed_context_error)?
                 != (root.clone(), attempt.clone())
             {
                 return Err("round_context_changed".into());
@@ -867,7 +990,12 @@ fn observe_boundary_with_workers(
             let mut turns = TURN_CAPTURES.lock().map_err(|_| "round_busy")?;
             confirm(&root, started)?;
             while turns.open.len() >= 4
-                || turns.open.iter().map(|o| o.baseline.snapshot.bytes).sum::<usize>() + snapshot.bytes
+                || turns
+                    .open
+                    .iter()
+                    .map(|o| o.baseline.snapshot.bytes)
+                    .sum::<usize>()
+                    + snapshot.bytes
                     > MAX_STORED_BYTES
             {
                 let oldest = turns.open.remove(0);
@@ -911,10 +1039,18 @@ fn observe_boundary_with_workers(
             if let Err(reason) = &outcome {
                 eprintln!("round capture skipped: {reason}");
             }
-            if let Some(reason) = outcome.err().as_deref().and_then(CaptureFailure::from_error) {
+            if let Some(reason) = outcome
+                .err()
+                .as_deref()
+                .and_then(CaptureFailure::from_error)
+            {
                 retain_capture_failure(
-                    &failure_records, &failure_directory, &failure_session, &failure_identity,
-                    failure_receipt.as_deref(), reason,
+                    &failure_records,
+                    &failure_directory,
+                    &failure_session,
+                    &failure_identity,
+                    failure_receipt.as_deref(),
+                    reason,
                 );
             }
             let _ = done.send(());
@@ -950,35 +1086,33 @@ fn observe_boundary_with_workers(
                 break Err(CaptureFailure::SharedWorktree);
             }
             let matches = records.iter().any(|row| {
-                    let agent = &row.agent;
-                    if row.summary.session_id != expected_session {
-                        return false;
-                    }
-                    let same_turn = |turn: &str| {
-                        agent.agent_session_id.as_ref().is_some_and(|native| {
-                            format!("{}:{native}:{turn}", agent.generation) == expected_identity
-                        })
-                    };
-                    if confirm_stop {
-                        // Native Stop already froze the bytes. A later notification can confirm
-                        // that exact sample even if the user has started another turn.
-                        return agent.inbox.iter().any(|r| {
-                            Some(&r.id) == expected_receipt.as_ref()
-                                && r.kind == "response_finished"
-                                && same_turn(&r.turn_id)
-                        });
-                    }
-                    agent.turn_id.as_deref().is_some_and(same_turn)
-                        && expected_receipt.as_ref().map_or_else(
-                            || agent.phase == "working",
-                            |id| {
-                                stop && matches!(
-                                    agent.phase.as_str(),
-                                    "unknown" | "response_finished"
-                                ) || agent.inbox.iter().any(|r| &r.id == id)
-                            },
-                        )
-                });
+                let agent = &row.agent;
+                if row.summary.session_id != expected_session {
+                    return false;
+                }
+                let same_turn = |turn: &str| {
+                    agent.agent_session_id.as_ref().is_some_and(|native| {
+                        format!("{}:{native}:{turn}", agent.generation) == expected_identity
+                    })
+                };
+                if confirm_stop {
+                    // Native Stop already froze the bytes. A later notification can confirm
+                    // that exact sample even if the user has started another turn.
+                    return agent.inbox.iter().any(|r| {
+                        Some(&r.id) == expected_receipt.as_ref()
+                            && r.kind == "response_finished"
+                            && same_turn(&r.turn_id)
+                    });
+                }
+                agent.turn_id.as_deref().is_some_and(same_turn)
+                    && expected_receipt.as_ref().map_or_else(
+                        || agent.phase == "working",
+                        |id| {
+                            stop && matches!(agent.phase.as_str(), "unknown" | "response_finished")
+                                || agent.inbox.iter().any(|r| &r.id == id)
+                        },
+                    )
+            });
             break matches.then_some(()).ok_or(CaptureFailure::ContextChanged);
         };
         let _ = approve.send(current);
@@ -997,42 +1131,114 @@ mod tests {
         let directory = std::env::temp_dir().join(crate::next_session_id());
         let history = crate::HistoryStore::open(directory.join("sessions")).unwrap();
         let id = "s-saturated";
-        history.start(&crate::SessionSummary {
-            session_id: id.into(), cwd: directory.to_string_lossy().into_owned(),
-            command: None, ssh: None, launch: None, status: "running".into(),
-        }).unwrap();
+        history
+            .start(&crate::SessionSummary {
+                session_id: id.into(),
+                cwd: directory.to_string_lossy().into_owned(),
+                command: None,
+                ssh: None,
+                launch: None,
+                status: "running".into(),
+            })
+            .unwrap();
         std::fs::write(directory.join("worktrees.json"), "fixture").unwrap();
-        let observe = |identity: &str, boundary, workers| observe_boundary_with_workers(
-            &history, id, Observation {
-                cwd: directory.clone(), identity: identity.into(), boundary, checkpoint: 0, sender_deadline: None,
-            }, vec![], workers,
-        );
+        let observe = |identity: &str, boundary, workers| {
+            observe_boundary_with_workers(
+                &history,
+                id,
+                Observation {
+                    cwd: directory.clone(),
+                    identity: identity.into(),
+                    boundary,
+                    checkpoint: 0,
+                    sender_deadline: None,
+                },
+                vec![],
+                workers,
+            )
+        };
         let baselines = history.root.join("run-baselines");
         let mut records = history.records.lock().unwrap();
-        records[0].agent.inbox.push(crate::agent_events::AgentReceipt {
-            id: "completion".into(), turn_id: "turn".into(), revision: 1, arrival_revision: 1,
-            kind: "response_finished".into(), permission_key: None, delivery: "pending".into(), read: false, error: None,
-        });
+        records[0]
+            .agent
+            .inbox
+            .push(crate::agent_events::AgentReceipt {
+                id: "completion".into(),
+                turn_id: "turn".into(),
+                revision: 1,
+                arrival_revision: 1,
+                kind: "response_finished".into(),
+                permission_key: None,
+                delivery: "pending".into(),
+                read: false,
+                error: None,
+            });
         observe("first", Boundary::Start, &SATURATED);
-        observe("second", Boundary::Complete("completion".into()), &SATURATED);
-        observe("third", Boundary::ConfirmStop("confirmation".into()), &SATURATED);
+        observe(
+            "second",
+            Boundary::Complete("completion".into()),
+            &SATURATED,
+        );
+        observe(
+            "third",
+            Boundary::ConfirmStop("confirmation".into()),
+            &SATURATED,
+        );
         observe("fifth", Boundary::Start, &SATURATED);
-        observe("first", Boundary::Complete("after-start".into()), &AVAILABLE);
-        observe("fifth", Boundary::ConfirmStop("after-start-confirm".into()), &AVAILABLE);
+        observe(
+            "first",
+            Boundary::Complete("after-start".into()),
+            &AVAILABLE,
+        );
+        observe(
+            "fifth",
+            Boundary::ConfirmStop("after-start-confirm".into()),
+            &AVAILABLE,
+        );
         assert!(saturated_receipt(&baselines, id, "after-start"));
         assert!(saturated_receipt(&baselines, id, "after-start-confirm"));
         for _ in 0..128 {
-            observe("fourth", Boundary::Stop("duplicate-stop".into()), &SATURATED);
+            observe(
+                "fourth",
+                Boundary::Stop("duplicate-stop".into()),
+                &SATURATED,
+            );
         }
         drop(records);
-        for receipt in ["after-start", "after-start-confirm", "completion", "confirmation"] {
-            assert_eq!(read_frozen(&baselines, id, receipt, None).err().as_deref(), Some("round_busy"), "{receipt}");
+        for receipt in [
+            "after-start",
+            "after-start-confirm",
+            "completion",
+            "confirmation",
+        ] {
+            assert_eq!(
+                read_frozen(&baselines, id, receipt, None).err().as_deref(),
+                Some("round_busy"),
+                "{receipt}"
+            );
         }
-        assert!(super::super::receipt_capture_busy(&history, id, "completion"));
-        assert!(!super::super::receipt_capture_busy(&history, id, "confirmation"));
-        assert_eq!(read_frozen(&baselines, id, "unknown", None).err().as_deref(), Some("round_receipt_unavailable"));
+        assert!(super::super::receipt_capture_busy(
+            &history,
+            id,
+            "completion"
+        ));
+        assert!(!super::super::receipt_capture_busy(
+            &history,
+            id,
+            "confirmation"
+        ));
+        assert_eq!(
+            read_frozen(&baselines, id, "unknown", None)
+                .err()
+                .as_deref(),
+            Some("round_receipt_unavailable")
+        );
         forget_active(&baselines, &[id.into()]).unwrap();
-        assert!(!super::super::receipt_capture_busy(&history, id, "completion"));
+        assert!(!super::super::receipt_capture_busy(
+            &history,
+            id,
+            "completion"
+        ));
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -1040,38 +1246,63 @@ mod tests {
     fn a_busy_capture_failure_archive_retries_without_dropping_the_reason() {
         let directory = std::env::temp_dir().join(crate::next_session_id());
         let history = crate::HistoryStore::open(directory.join("history")).unwrap();
-        history.start(&crate::SessionSummary {
-            session_id: "s-example".into(),
-            cwd: directory.to_string_lossy().into_owned(),
-            command: Some("fixture".into()),
-            ssh: None,
-            launch: None,
-            status: "running".into(),
-        }).unwrap();
+        history
+            .start(&crate::SessionSummary {
+                session_id: "s-example".into(),
+                cwd: directory.to_string_lossy().into_owned(),
+                command: Some("fixture".into()),
+                ssh: None,
+                launch: None,
+                status: "running".into(),
+            })
+            .unwrap();
         let baselines = directory.join("baselines");
-        let lock = crate::background::OwnerLock::acquire(&baselines.join("capture-failures")).unwrap();
+        let lock =
+            crate::background::OwnerLock::acquire(&baselines.join("capture-failures")).unwrap();
         std::thread::scope(|thread| {
             let writer = thread.spawn(|| {
-                retain_capture_failure(&history.records, &baselines, "s-example", "attempt", Some("receipt"), CaptureFailure::TimedOut);
+                retain_capture_failure(
+                    &history.records,
+                    &baselines,
+                    "s-example",
+                    "attempt",
+                    Some("receipt"),
+                    CaptureFailure::TimedOut,
+                );
             });
             std::thread::sleep(Duration::from_millis(35));
             drop(lock);
             writer.join().unwrap();
         });
-        assert_eq!(read_frozen(&baselines, "s-example", "receipt", None).err().as_deref(), Some("round_timeout"));
+        assert_eq!(
+            read_frozen(&baselines, "s-example", "receipt", None)
+                .err()
+                .as_deref(),
+            Some("round_timeout")
+        );
         std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
     fn managed_capture_failure_reports_identity_changes() {
-        assert_eq!(CaptureFailure::from_error("worktree_identity_changed").map(CaptureFailure::code), Some("round_context_changed"));
+        assert_eq!(
+            CaptureFailure::from_error("worktree_identity_changed").map(CaptureFailure::code),
+            Some("round_context_changed")
+        );
     }
 
     #[test]
     fn deleted_sessions_cannot_receive_late_capture_diagnostics() {
         let directory = std::env::temp_dir().join(crate::next_session_id());
         let records = std::sync::Mutex::new(Vec::new());
-        retain_capture_failure(&records, &directory, "s-123", "attempt", Some("receipt"), CaptureFailure::TimedOut);
+        retain_capture_failure(
+            &records,
+            &directory,
+            "s-123",
+            "attempt",
+            Some("receipt"),
+            CaptureFailure::TimedOut,
+        );
         assert!(!directory.exists());
     }
 
@@ -1079,12 +1310,38 @@ mod tests {
     fn frozen_change_failure_is_scoped_to_its_receipt_and_removed_with_history() {
         let directory = std::env::temp_dir().join(crate::next_session_id());
         record_failed_capture(&directory, "s-123", "first", CaptureFailure::TimedOut).unwrap();
-        record_failed_capture(&directory, "s-123", "second", CaptureFailure::SharedWorktree).unwrap();
-        assert_eq!(read_frozen(&directory, "s-123", "first", None).err().as_deref(), Some("round_timeout"));
-        assert_eq!(read_frozen(&directory, "s-123", "second", None).err().as_deref(), Some("round_shared_worktree"));
-        assert_eq!(read_frozen(&directory, "s-other", "second", None).err().as_deref(), Some("round_receipt_unavailable"));
+        record_failed_capture(
+            &directory,
+            "s-123",
+            "second",
+            CaptureFailure::SharedWorktree,
+        )
+        .unwrap();
+        assert_eq!(
+            read_frozen(&directory, "s-123", "first", None)
+                .err()
+                .as_deref(),
+            Some("round_timeout")
+        );
+        assert_eq!(
+            read_frozen(&directory, "s-123", "second", None)
+                .err()
+                .as_deref(),
+            Some("round_shared_worktree")
+        );
+        assert_eq!(
+            read_frozen(&directory, "s-other", "second", None)
+                .err()
+                .as_deref(),
+            Some("round_receipt_unavailable")
+        );
         remove_sessions(&directory, &["s-123".to_owned()]).unwrap();
-        assert_eq!(read_frozen(&directory, "s-123", "first", None).err().as_deref(), Some("round_receipt_unavailable"));
+        assert_eq!(
+            read_frozen(&directory, "s-123", "first", None)
+                .err()
+                .as_deref(),
+            Some("round_receipt_unavailable")
+        );
         std::fs::remove_dir_all(directory).unwrap();
     }
 

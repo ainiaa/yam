@@ -30,10 +30,16 @@ pub struct Options {
 pub(crate) fn picked_subscription_options(args: &[String]) -> Option<&[String]> {
     match args {
         [flag, model, config, provider, login_config, login, options @ ..]
-            if flag == "--model" && config == "-c" && login_config == "-c"
-                && provider == r#"model_provider="openai""# && login == r#"forced_login_method="chatgpt""#
-                && model.len() <= 200 && model.starts_with(|ch: char| ch.is_ascii_alphanumeric())
-                && model.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) =>
+            if flag == "--model"
+                && config == "-c"
+                && login_config == "-c"
+                && provider == r#"model_provider="openai""#
+                && login == r#"forced_login_method="chatgpt""#
+                && model.len() <= 200
+                && model.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+                && model
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) =>
         {
             Some(options)
         }
@@ -47,27 +53,49 @@ pub(crate) fn picked_subscription(args: &[String]) -> bool {
 
 pub(crate) fn validate_picked_subscription_options(mut args: &[String]) -> Result<(), String> {
     while let Some((arg, rest)) = args.split_first() {
-        let (flag, inline) = arg.split_once('=').map_or((arg.as_str(), None), |(flag, value)| (flag, Some(value)));
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(flag, value)| (flag, Some(value)));
         if inline.is_none() && matches!(flag, "--no-alt-screen" | "--search" | "--strict-config") {
             args = rest;
             continue;
         }
         let (value, remaining) = match inline {
             Some(value) => (Some(value), rest),
-            None => rest.split_first().map_or((None, rest), |(value, remaining)| (Some(value.as_str()), remaining)),
+            None => rest
+                .split_first()
+                .map_or((None, rest), |(value, remaining)| {
+                    (Some(value.as_str()), remaining)
+                }),
         };
         let allowed = match flag {
-            "--sandbox" | "-s" => matches!(value, Some("read-only" | "workspace-write" | "danger-full-access")),
-            "--ask-for-approval" | "-a" => matches!(value, Some("untrusted" | "on-failure" | "on-request" | "never")),
+            "--sandbox" | "-s" => matches!(
+                value,
+                Some("read-only" | "workspace-write" | "danger-full-access")
+            ),
+            "--ask-for-approval" | "-a" => matches!(
+                value,
+                Some("untrusted" | "on-failure" | "on-request" | "never")
+            ),
             "-c" | "--config" => value
                 .and_then(|value| value.parse::<toml::Table>().ok())
                 .filter(|table| table.len() == 1)
                 .and_then(|table| table.into_iter().next())
-                .is_some_and(|(key, value)| matches!((key.as_str(), value.as_str()),
-                    ("model_reasoning_effort", Some("off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"))
-                    | ("sandbox_mode", Some("read-only" | "workspace-write" | "danger-full-access"))
-                    | ("approval_policy", Some("untrusted" | "on-failure" | "on-request" | "never"))
-                )),
+                .is_some_and(|(key, value)| {
+                    matches!(
+                        (key.as_str(), value.as_str()),
+                        (
+                            "model_reasoning_effort",
+                            Some("off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")
+                        ) | (
+                            "sandbox_mode",
+                            Some("read-only" | "workspace-write" | "danger-full-access")
+                        ) | (
+                            "approval_policy",
+                            Some("untrusted" | "on-failure" | "on-request" | "never")
+                        )
+                    )
+                }),
             _ => false,
         };
         if !allowed {
@@ -79,13 +107,20 @@ pub(crate) fn validate_picked_subscription_options(mut args: &[String]) -> Resul
 }
 
 pub(crate) fn uses_picked_subscription(launch: &crate::AgentLaunch) -> bool {
-    launch.adapter == "codex" && launch.provider.is_none()
+    launch.adapter == "codex"
+        && launch.provider.is_none()
         && crate::parse_agent_args(&launch.extra_args).is_ok_and(|args| picked_subscription(&args))
 }
 
 pub(crate) const SUBSCRIPTION_ENV_OVERRIDES: &[&str] = &[
-    "OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL", "CODEX_AUTH_TOKEN",
-    "CODEX_ACCESS_TOKEN", "CODEX_AUTH_URL", "CODEX_LOGIN_URL", "OPENAI_ACCESS_TOKEN",
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+    "OPENAI_BASE_URL",
+    "CODEX_AUTH_TOKEN",
+    "CODEX_ACCESS_TOKEN",
+    "CODEX_AUTH_URL",
+    "CODEX_LOGIN_URL",
+    "OPENAI_ACCESS_TOKEN",
 ];
 
 pub(crate) fn validate(launch: &crate::AgentLaunch) -> Result<(), String> {

@@ -199,7 +199,9 @@ impl AgentState {
             if next.turn_id.is_none() {
                 next.turn_started_at = None;
             } else if self.turn_id != next.turn_id
-                || (event.kind == "UserPromptSubmit" && self.phase != "working" && next.phase == "working")
+                || (event.kind == "UserPromptSubmit"
+                    && self.phase != "working"
+                    && next.phase == "working")
             {
                 next.turn_started_at = next.last_state_at;
             }
@@ -1150,7 +1152,10 @@ mod tests {
         state
             .apply_at(&event("UserPromptSubmit", Some("two")), 103)
             .unwrap();
-        assert_eq!(serde_json::to_value(&state).unwrap()["turn_started_at"], 103);
+        assert_eq!(
+            serde_json::to_value(&state).unwrap()["turn_started_at"],
+            103
+        );
         state
             .apply_at(&event("TurnComplete", Some("one")), 104)
             .unwrap();
@@ -1170,7 +1175,10 @@ mod tests {
             .apply_at(&event("TurnFailed", Some("two")), 107)
             .unwrap();
         assert_eq!(state.last_state_at, Some(107));
-        assert_eq!(serde_json::to_value(&state).unwrap()["turn_started_at"], 103);
+        assert_eq!(
+            serde_json::to_value(&state).unwrap()["turn_started_at"],
+            103
+        );
         let before = state.clone();
         let mut invalid = event("Unknown", Some("two"));
         assert!(state.apply_at(&invalid, 108).is_err());
@@ -1445,7 +1453,9 @@ mod tests {
             ..Default::default()
         };
         state.apply(&event("SessionStart", None)).unwrap();
-        state.apply(&event("UserPromptSubmit", Some("one"))).unwrap();
+        state
+            .apply(&event("UserPromptSubmit", Some("one")))
+            .unwrap();
         let mut approval = event("PermissionRequest", Some("one"));
         approval.permission_key = Some("first".into());
         let first = state.apply(&approval).unwrap().unwrap();

@@ -139,8 +139,14 @@ pub(crate) fn stage(root: &Path) -> Result<PathBuf, String> {
             "apps/desktop/src-tauri/pi/failure.mjs",
             include_str!("../pi/failure.mjs"),
         ),
-        ("apps/desktop/src-tauri/pi/conversation.mjs", include_str!("../pi/conversation.mjs")),
-        ("apps/desktop/src-tauri/pi/control.mjs", include_str!("../pi/control.mjs")),
+        (
+            "apps/desktop/src-tauri/pi/conversation.mjs",
+            include_str!("../pi/conversation.mjs"),
+        ),
+        (
+            "apps/desktop/src-tauri/pi/control.mjs",
+            include_str!("../pi/control.mjs"),
+        ),
     ];
     let hash = format!(
         "{:x}",

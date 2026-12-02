@@ -346,7 +346,8 @@ impl HistoryStore {
     ) -> Result<(), String> {
         let mut records = self.lock_records()?;
         let mut next = records.clone();
-        let index = next.iter()
+        let index = next
+            .iter()
             .position(|record| record.summary.session_id == session)
             .ok_or("Terminal history unavailable")?;
         let record = &mut next[index];
@@ -858,14 +859,21 @@ fn inbox_worktree_member(
         return false;
     }
     let mut visited = Vec::new();
-    let member = path.ancestors().find_map(|directory| {
-        if let Some(&member) = checked.get(directory) {
-            return Some(member);
-        }
-        visited.push(directory);
-        boundary(directory, roots)
-    }).unwrap_or(false);
-    checked.extend(visited.into_iter().map(|directory| (directory.to_owned(), member)));
+    let member = path
+        .ancestors()
+        .find_map(|directory| {
+            if let Some(&member) = checked.get(directory) {
+                return Some(member);
+            }
+            visited.push(directory);
+            boundary(directory, roots)
+        })
+        .unwrap_or(false);
+    checked.extend(
+        visited
+            .into_iter()
+            .map(|directory| (directory.to_owned(), member)),
+    );
     member
 }
 
@@ -877,7 +885,9 @@ fn inbox_worktree_boundary(directory: &Path, roots: &HashSet<PathBuf>) -> Option
     match fs::symlink_metadata(&marker_path) {
         Ok(_) if !roots.contains(directory) => return Some(false),
         Ok(marker) if marker.is_symlink() => {
-            return Some(fs::metadata(marker_path).is_ok_and(|target| target.is_dir() || target.is_file()));
+            return Some(
+                fs::metadata(marker_path).is_ok_and(|target| target.is_dir() || target.is_file()),
+            );
         }
         Ok(marker) => return Some(marker.is_dir() || marker.is_file()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -992,7 +1002,10 @@ impl HistoryStore {
         }
         // Restore changes storage order; generated IDs retain the millisecond/counter order.
         fn conversation(record: &SessionRecord) -> &str {
-            record.conversation_id.as_deref().unwrap_or(&record.summary.session_id)
+            record
+                .conversation_id
+                .as_deref()
+                .unwrap_or(&record.summary.session_id)
         }
         let mut groups: std::collections::HashMap<&str, Vec<&SessionRecord>> = Default::default();
         let mut matching: std::collections::HashMap<&str, &SessionRecord> = Default::default();
@@ -1011,17 +1024,24 @@ impl HistoryStore {
             .iter()
             .rev()
             .filter(|record| {
-                matching.get(conversation(record)).is_some_and(|head| head.summary.session_id == record.summary.session_id)
+                matching
+                    .get(conversation(record))
+                    .is_some_and(|head| head.summary.session_id == record.summary.session_id)
             })
             .skip(offset)
             .take(size + 1)
             .map(|record| {
                 let mut entry = item(record);
-                let members = groups.get_mut(conversation(record)).expect("group indexed from the same records");
+                let members = groups
+                    .get_mut(conversation(record))
+                    .expect("group indexed from the same records");
                 members.reverse();
                 members.sort_by_key(|other| std::cmp::Reverse(execution_order(other)));
-                let runs = members.iter().filter(|other| other.summary.session_id != record.summary.session_id)
-                    .map(|other| other.summary.session_id.clone()).collect();
+                let runs = members
+                    .iter()
+                    .filter(|other| other.summary.session_id != record.summary.session_id)
+                    .map(|other| other.summary.session_id.clone())
+                    .collect();
                 if members[0].summary.session_id == record.summary.session_id {
                     entry.previous_runs = runs;
                 } else {
@@ -1061,8 +1081,10 @@ impl HistoryStore {
             approval_sessions: records
                 .iter()
                 .filter(|r| {
-                    matches!(r.status.as_str(), "starting" | "running" | "needs_attention")
-                        && r.agent.phase == "needs_permission"
+                    matches!(
+                        r.status.as_str(),
+                        "starting" | "running" | "needs_attention"
+                    ) && r.agent.phase == "needs_permission"
                 })
                 .count(),
             metadata_bytes: None,
@@ -1843,8 +1865,8 @@ fn validate_orphan_archive_shard(
     if stamp.length > MAX_SESSION_HISTORY_BYTES {
         return Err("Unsafe deletion file".into());
     }
-    let orphan: SessionRecord = serde_json::from_reader(file.take(stamp.length + 1))
-        .map_err(|_| "Unsafe deletion file")?;
+    let orphan: SessionRecord =
+        serde_json::from_reader(file.take(stamp.length + 1)).map_err(|_| "Unsafe deletion file")?;
     if orphan.summary.session_id != id
         || !archive_terminal(&orphan)
         || proof(file, Some(&DeleteRole::Shard))? != *stamp
@@ -3503,9 +3525,18 @@ mod tests {
         assert_eq!(rows[0].summary.session_id, "s-00000");
         assert_eq!(rows[0].summary.cwd, "/project/target");
         assert!(rows.iter().all(|row| row.previous_runs.is_empty()));
-        assert_eq!(deletion_project_path("C:/", true), deletion_project_path("C:\\", true));
-        assert_ne!(deletion_project_path("C:/", true), deletion_project_path("C:", true));
-        assert_ne!(deletion_project_path("/repo\\", false), deletion_project_path("/repo", false));
+        assert_eq!(
+            deletion_project_path("C:/", true),
+            deletion_project_path("C:\\", true)
+        );
+        assert_ne!(
+            deletion_project_path("C:/", true),
+            deletion_project_path("C:", true)
+        );
+        assert_ne!(
+            deletion_project_path("/repo\\", false),
+            deletion_project_path("/repo", false)
+        );
     }
     #[test]
     fn project_deletion_removes_ended_hot_sessions_without_archiving_them() {
@@ -3576,18 +3607,29 @@ mod tests {
                 .unwrap_err(),
             "Session archive needs preparation"
         );
-        let shard = history.root.join("archive").join(format!("{}.json", ids[0]));
+        let shard = history
+            .root
+            .join("archive")
+            .join(format!("{}.json", ids[0]));
         let original = fs::read(&shard).unwrap();
         let mut unrelated: serde_json::Value = serde_json::from_slice(&original).unwrap();
         unrelated["summary"]["session_id"] = "s-unrelated".into();
-        for invalid in [b"broken json".to_vec(), serde_json::to_vec(&unrelated).unwrap()] {
+        for invalid in [
+            b"broken json".to_vec(),
+            serde_json::to_vec(&unrelated).unwrap(),
+        ] {
             fs::write(&shard, &invalid).unwrap();
             assert_eq!(
-                history.preview_project_deletion(&ids, &none, &none, true).unwrap_err(),
+                history
+                    .preview_project_deletion(&ids, &none, &none, true)
+                    .unwrap_err(),
                 "Unsafe deletion file"
             );
             assert_eq!(fs::read(&shard).unwrap(), invalid);
-            assert_eq!(archive_one(history, &ids[0]).unwrap_err(), "Unsafe deletion file");
+            assert_eq!(
+                archive_one(history, &ids[0]).unwrap_err(),
+                "Unsafe deletion file"
+            );
             assert_eq!(fs::read(&shard).unwrap(), invalid);
         }
         fs::write(&shard, original).unwrap();
@@ -5627,10 +5669,18 @@ mod tests {
             history.save_locked(&records).unwrap();
         }
         for query in ["s-00000", "older-worktree"] {
-            let page = history.page(PageRequest {query: query.into(), ..Default::default()}).unwrap();
+            let page = history
+                .page(PageRequest {
+                    query: query.into(),
+                    ..Default::default()
+                })
+                .unwrap();
             assert_eq!(page.items.len(), 1, "{query}");
             assert_eq!(page.items[0].summary.session_id, "s-00000");
-            assert!(page.items[0].previous_runs.is_empty(), "legacy clients migrate only these IDs");
+            assert!(
+                page.items[0].previous_runs.is_empty(),
+                "legacy clients migrate only these IDs"
+            );
             assert_eq!(page.items[0].related_runs, ["s-00001"]);
         }
         let page = history.page(PageRequest::default()).unwrap();
@@ -5638,11 +5688,20 @@ mod tests {
         assert!(page.items.iter().all(|item| item.related_runs.is_empty()));
         assert_eq!(page.items[0].previous_runs, ["s-00003", "s-00002"]);
         assert_eq!(page.items[1].previous_runs, ["s-00000"]);
-        let request = PageRequest {page_size: Some(1), status: "failed".into(), ..Default::default()};
+        let request = PageRequest {
+            page_size: Some(1),
+            status: "failed".into(),
+            ..Default::default()
+        };
         let first = history.page(request.clone()).unwrap();
         assert_eq!(first.items[0].summary.session_id, "s-00002");
         assert_eq!(first.items[0].related_runs, ["s-00004", "s-00003"]);
-        let second = history.page(PageRequest {cursor: first.next_cursor, ..request}).unwrap();
+        let second = history
+            .page(PageRequest {
+                cursor: first.next_cursor,
+                ..request
+            })
+            .unwrap();
         assert_eq!(second.items[0].summary.session_id, "s-00000");
         assert!(second.items[0].previous_runs.is_empty());
         assert_eq!(second.items[0].related_runs, ["s-00001"]);
@@ -5653,7 +5712,10 @@ mod tests {
     #[test]
     fn reopen_ignores_legacy_same_lineage_terminals_that_changed_bindings() {
         let history = archive_fixture(3);
-        let launch: crate::AgentLaunch = serde_json::from_str(include_str!("../../tests/fixtures/picked-codex-launch.json")).unwrap();
+        let launch: crate::AgentLaunch = serde_json::from_str(include_str!(
+            "../../tests/fixtures/picked-codex-launch.json"
+        ))
+        .unwrap();
         {
             let mut records = history.records.lock().unwrap();
             for record in records.iter_mut() {
@@ -5662,18 +5724,36 @@ mod tests {
                 record.conversation_id = Some("s-00000".into());
             }
             records[2].started_at = u64::MAX;
-            records[2].summary.launch.as_mut().unwrap().extra_args = "--model from-another-connection".into();
+            records[2].summary.launch.as_mut().unwrap().extra_args =
+                "--model from-another-connection".into();
             history.save_locked(&records).unwrap();
         }
-        assert_eq!(history.latest_terminal("s-00000").unwrap().summary.session_id, "s-00001");
-        assert_eq!(history.latest_terminal("s-00002").unwrap().summary.session_id, "s-00002");
+        assert_eq!(
+            history
+                .latest_terminal("s-00000")
+                .unwrap()
+                .summary
+                .session_id,
+            "s-00001"
+        );
+        assert_eq!(
+            history
+                .latest_terminal("s-00002")
+                .unwrap()
+                .summary
+                .session_id,
+            "s-00002"
+        );
         fs::remove_dir_all(history.root).unwrap();
     }
 
     #[test]
     fn reopen_stays_on_original_native_thread_after_a_legacy_same_model_new_run() {
         let history = archive_fixture(3);
-        let launch: crate::AgentLaunch = serde_json::from_str(include_str!("../../tests/fixtures/picked-codex-launch.json")).unwrap();
+        let launch: crate::AgentLaunch = serde_json::from_str(include_str!(
+            "../../tests/fixtures/picked-codex-launch.json"
+        ))
+        .unwrap();
         {
             let mut records = history.records.lock().unwrap();
             for record in records.iter_mut() {
@@ -5687,8 +5767,22 @@ mod tests {
             records[2].agent.agent_session_id = Some("00000000-0000-4000-8000-000000000002".into());
             history.save_locked(&records).unwrap();
         }
-        assert_eq!(history.latest_terminal("s-00000").unwrap().summary.session_id, "s-00001");
-        assert_eq!(history.latest_terminal("s-00002").unwrap().summary.session_id, "s-00002");
+        assert_eq!(
+            history
+                .latest_terminal("s-00000")
+                .unwrap()
+                .summary
+                .session_id,
+            "s-00001"
+        );
+        assert_eq!(
+            history
+                .latest_terminal("s-00002")
+                .unwrap()
+                .summary
+                .session_id,
+            "s-00002"
+        );
         fs::remove_dir_all(history.root).unwrap();
     }
 
@@ -5696,7 +5790,10 @@ mod tests {
     #[test]
     fn interactive_new_agent_detaches_even_when_model_and_connection_match() {
         let history = archive_fixture(2);
-        let launch: crate::AgentLaunch = serde_json::from_str(include_str!("../../tests/fixtures/picked-codex-launch.json")).unwrap();
+        let launch: crate::AgentLaunch = serde_json::from_str(include_str!(
+            "../../tests/fixtures/picked-codex-launch.json"
+        ))
+        .unwrap();
         {
             let mut records = history.records.lock().unwrap();
             for record in records.iter_mut() {
@@ -5706,11 +5803,36 @@ mod tests {
             }
             history.save_locked(&records).unwrap();
         }
-        history.record_interactive_launch("s-00001", &history.root, &launch, false).unwrap();
-        assert_eq!(history.latest_terminal("s-00000").unwrap().summary.session_id, "s-00001");
-        history.record_interactive_launch("s-00001", &history.root, &launch, true).unwrap();
-        assert_eq!(history.latest_terminal("s-00000").unwrap().summary.session_id, "s-00000");
-        assert_eq!(history.latest_terminal("s-00001").unwrap().summary.session_id, "s-00001");
+        history
+            .record_interactive_launch("s-00001", &history.root, &launch, false)
+            .unwrap();
+        assert_eq!(
+            history
+                .latest_terminal("s-00000")
+                .unwrap()
+                .summary
+                .session_id,
+            "s-00001"
+        );
+        history
+            .record_interactive_launch("s-00001", &history.root, &launch, true)
+            .unwrap();
+        assert_eq!(
+            history
+                .latest_terminal("s-00000")
+                .unwrap()
+                .summary
+                .session_id,
+            "s-00000"
+        );
+        assert_eq!(
+            history
+                .latest_terminal("s-00001")
+                .unwrap()
+                .summary
+                .session_id,
+            "s-00001"
+        );
         fs::remove_dir_all(history.root).unwrap();
     }
 
@@ -6394,7 +6516,12 @@ mod tests {
         fs::create_dir_all(fixture.join("objects")).unwrap();
         fs::write(fixture.join("HEAD"), "sample fixture").unwrap();
         let roots = HashSet::from([repo.canonicalize().unwrap()]);
-        assert!(inbox_worktree_member(fixture.to_str().unwrap(), &roots, &mut HashMap::new(), inbox_worktree_boundary));
+        assert!(inbox_worktree_member(
+            fixture.to_str().unwrap(),
+            &roots,
+            &mut HashMap::new(),
+            inbox_worktree_boundary
+        ));
         let bare = repo.join("backup.git");
         assert!(std::process::Command::new("git")
             .args(["init", "--quiet", "--bare"])
@@ -6404,7 +6531,9 @@ mod tests {
             .success());
         assert!(!inbox_worktree_member(
             bare.join("objects").to_str().unwrap(),
-            &roots, &mut HashMap::new(), inbox_worktree_boundary,
+            &roots,
+            &mut HashMap::new(),
+            inbox_worktree_boundary,
         ));
         fs::remove_dir_all(store.root).unwrap();
     }
@@ -6415,19 +6544,30 @@ mod tests {
         let repo = store.root.join("worktree");
         fs::create_dir_all(repo.join(".git")).unwrap();
         let parent = repo.join("services/region/team");
-        let directories: Vec<_> = (0..64).map(|i| parent.join(format!("project-{i}"))).collect();
-        for cwd in &directories { fs::create_dir_all(cwd).unwrap(); }
+        let directories: Vec<_> = (0..64)
+            .map(|i| parent.join(format!("project-{i}")))
+            .collect();
+        for cwd in &directories {
+            fs::create_dir_all(cwd).unwrap();
+        }
         let roots = HashSet::from([repo.canonicalize().unwrap()]);
         let measure = |reuse: bool| {
             let timer = Instant::now();
             let mut checked = HashMap::new();
             let mut probes = 0;
             for cwd in &directories {
-                if !reuse { checked.clear(); }
-                assert!(inbox_worktree_member(cwd.to_str().unwrap(), &roots, &mut checked, |path, roots| {
-                    probes += 1;
-                    inbox_worktree_boundary(path, roots)
-                }));
+                if !reuse {
+                    checked.clear();
+                }
+                assert!(inbox_worktree_member(
+                    cwd.to_str().unwrap(),
+                    &roots,
+                    &mut checked,
+                    |path, roots| {
+                        probes += 1;
+                        inbox_worktree_boundary(path, roots)
+                    }
+                ));
             }
             (probes, timer.elapsed())
         };
@@ -6445,17 +6585,40 @@ mod tests {
         let store = store(0);
         let repo = store.root.join("worktree");
         fs::create_dir_all(repo.join("src")).unwrap();
-        assert!(std::process::Command::new("git").args(["init", "--quiet"]).arg(&repo).status().unwrap().success());
+        assert!(std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .arg(&repo)
+            .status()
+            .unwrap()
+            .success());
         let metadata = store.root.join("git-metadata");
         fs::rename(repo.join(".git"), &metadata).unwrap();
         std::os::unix::fs::symlink(&metadata, repo.join(".git")).unwrap();
-        let git = std::process::Command::new("git").current_dir(&repo).args(["rev-parse", "--show-toplevel"]).output().unwrap();
+        let git = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(["rev-parse", "--show-toplevel"])
+            .output()
+            .unwrap();
         assert!(git.status.success());
-        let roots = HashSet::from([PathBuf::from(String::from_utf8(git.stdout).unwrap().trim()).canonicalize().unwrap()]);
+        let roots = HashSet::from(
+            [PathBuf::from(String::from_utf8(git.stdout).unwrap().trim())
+                .canonicalize()
+                .unwrap()],
+        );
         let child = repo.join("src");
-        assert!(inbox_worktree_member(child.to_str().unwrap(), &roots, &mut HashMap::new(), inbox_worktree_boundary));
+        assert!(inbox_worktree_member(
+            child.to_str().unwrap(),
+            &roots,
+            &mut HashMap::new(),
+            inbox_worktree_boundary
+        ));
         fs::rename(&metadata, store.root.join("moved")).unwrap();
-        assert!(!inbox_worktree_member(child.to_str().unwrap(), &roots, &mut HashMap::new(), inbox_worktree_boundary));
+        assert!(!inbox_worktree_member(
+            child.to_str().unwrap(),
+            &roots,
+            &mut HashMap::new(),
+            inbox_worktree_boundary
+        ));
         fs::remove_dir_all(store.root).unwrap();
     }
 

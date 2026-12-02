@@ -350,13 +350,22 @@ mod tests {
         let history = crate::HistoryStore::open(fixture.private.join("sessions")).unwrap();
         let generation = "capacity-generation";
         let event = |session: &str, kind: &str| {
-            history.ingest_agent_run_before(
-                session, generation, &crate::agent_events::AgentEvent {
-                    kind: kind.into(), agent_session_id: "native".into(), turn_id: Some("turn".into()),
-                    source: None, permission_key: None,
-                }, None, (kind != "TurnComplete" || !stop_before_completion)
-                    .then(|| std::time::Instant::now() + std::time::Duration::from_millis(280)),
-            ).unwrap()
+            history
+                .ingest_agent_run_before(
+                    session,
+                    generation,
+                    &crate::agent_events::AgentEvent {
+                        kind: kind.into(),
+                        agent_session_id: "native".into(),
+                        turn_id: Some("turn".into()),
+                        source: None,
+                        permission_key: None,
+                    },
+                    None,
+                    (kind != "TurnComplete" || !stop_before_completion)
+                        .then(|| std::time::Instant::now() + std::time::Duration::from_millis(280)),
+                )
+                .unwrap()
         };
         let mut sessions = Vec::new();
         for number in 0..5 {
@@ -368,11 +377,20 @@ mod tests {
             };
             let preview = preview_create(&fixture.private, &input).unwrap();
             let created = create_managed(&fixture.private, &preview.record.attempt).unwrap();
-            let session = prepare_start(&fixture.private, &target, Some(&created.attempt)).unwrap().session_id.unwrap();
-            history.start(&crate::SessionSummary {
-                session_id: session.clone(), cwd: target.to_string_lossy().into_owned(),
-                command: None, ssh: None, launch: None, status: "running".into(),
-            }).unwrap();
+            let session = prepare_start(&fixture.private, &target, Some(&created.attempt))
+                .unwrap()
+                .session_id
+                .unwrap();
+            history
+                .start(&crate::SessionSummary {
+                    session_id: session.clone(),
+                    cwd: target.to_string_lossy().into_owned(),
+                    command: None,
+                    ssh: None,
+                    launch: None,
+                    status: "running".into(),
+                })
+                .unwrap();
             history.configure_agent(&session, generation).unwrap();
             event(&session, "SessionStart");
             event(&session, "UserPromptSubmit");
@@ -385,13 +403,22 @@ mod tests {
         let baselines = history.root.join("run-baselines");
         for (number, session) in sessions.iter().enumerate() {
             let receipt = event(session, "TurnComplete").unwrap();
-            let result = crate::run_changes::read_frozen(&baselines, session, &receipt, Some("file.txt"));
+            let result =
+                crate::run_changes::read_frozen(&baselines, session, &receipt, Some("file.txt"));
             if number == 0 {
                 assert_eq!(result.err().as_deref(), Some("round_capture_capacity"));
-                assert_eq!(crate::run_changes::read_frozen(&baselines, session, "unrelated", None).err().as_deref(), Some("round_receipt_unavailable"));
+                assert_eq!(
+                    crate::run_changes::read_frozen(&baselines, session, "unrelated", None)
+                        .err()
+                        .as_deref(),
+                    Some("round_receipt_unavailable")
+                );
             } else {
                 let report = serde_json::to_value(result.unwrap()).unwrap();
-                assert!(report["patch"]["text"].as_str().unwrap().contains(&format!("+changed {number}")));
+                assert!(report["patch"]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("+changed {number}")));
             }
         }
         crate::run_changes::remove_sessions(&baselines, &sessions).unwrap();
@@ -405,35 +432,70 @@ mod tests {
         let fixture = GitFixture::new();
         let preview = preview_create(&fixture.private, &fixture.input()).unwrap();
         let created = create_managed(&fixture.private, &preview.record.attempt).unwrap();
-        let session = prepare_start(&fixture.private, &fixture.target, Some(&created.attempt)).unwrap().session_id.unwrap();
+        let session = prepare_start(&fixture.private, &fixture.target, Some(&created.attempt))
+            .unwrap()
+            .session_id
+            .unwrap();
         let history = crate::HistoryStore::open(fixture.private.join("sessions")).unwrap();
         let launch: crate::AgentLaunch = serde_json::from_value(serde_json::json!({"adapter":"codex","mode":"interactive","extra_args":"","prompt":null})).unwrap();
-        for (id, cwd) in [(session.as_str(), &fixture.target), ("s-peer", &fixture.repository)] {
-            history.start(&crate::SessionSummary {
-                session_id: id.into(), cwd: cwd.to_str().unwrap().into(), command: None,
-                ssh: None, launch: Some(launch.clone()), status: "running".into(),
-            }).unwrap();
+        for (id, cwd) in [
+            (session.as_str(), &fixture.target),
+            ("s-peer", &fixture.repository),
+        ] {
+            history
+                .start(&crate::SessionSummary {
+                    session_id: id.into(),
+                    cwd: cwd.to_str().unwrap().into(),
+                    command: None,
+                    ssh: None,
+                    launch: Some(launch.clone()),
+                    status: "running".into(),
+                })
+                .unwrap();
         }
         let generation = "shared-generation";
         history.configure_agent(&session, generation).unwrap();
-        let event = |kind: &str, turn: &str| history.ingest_agent_run_before(
-            &session, generation, &crate::agent_events::AgentEvent {
-                kind: kind.into(), agent_session_id: "native".into(), turn_id: Some(turn.into()),
-                source: None, permission_key: None,
-            }, None, Some(std::time::Instant::now() + std::time::Duration::from_millis(280)),
-        ).unwrap();
+        let event = |kind: &str, turn: &str| {
+            history
+                .ingest_agent_run_before(
+                    &session,
+                    generation,
+                    &crate::agent_events::AgentEvent {
+                        kind: kind.into(),
+                        agent_session_id: "native".into(),
+                        turn_id: Some(turn.into()),
+                        source: None,
+                        permission_key: None,
+                    },
+                    None,
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(280)),
+                )
+                .unwrap()
+        };
         event("SessionStart", "one");
         event("UserPromptSubmit", "one");
-        history.record_interactive_launch("s-peer", &fixture.target, &launch, true).unwrap();
+        history
+            .record_interactive_launch("s-peer", &fixture.target, &launch, true)
+            .unwrap();
         std::fs::write(fixture.target.join("file.txt"), "peer edit").unwrap();
-        history.record_interactive_launch("s-peer", &fixture.repository, &launch, true).unwrap();
+        history
+            .record_interactive_launch("s-peer", &fixture.repository, &launch, true)
+            .unwrap();
         let receipt = event("TurnComplete", "one").unwrap();
         let baselines = history.root.join("run-baselines");
-        assert_eq!(crate::run_changes::read_frozen(&baselines, &session, &receipt, None).err().as_deref(), Some("round_shared_worktree"));
+        assert_eq!(
+            crate::run_changes::read_frozen(&baselines, &session, &receipt, None)
+                .err()
+                .as_deref(),
+            Some("round_shared_worktree")
+        );
         event("UserPromptSubmit", "two");
         std::fs::write(fixture.target.join("file.txt"), "own edit").unwrap();
         let receipt = event("TurnComplete", "two").unwrap();
-        assert!(crate::run_changes::read_frozen(&baselines, &session, &receipt, Some("file.txt")).is_ok());
+        assert!(
+            crate::run_changes::read_frozen(&baselines, &session, &receipt, Some("file.txt"))
+                .is_ok()
+        );
     }
 
     #[test]
@@ -682,18 +744,28 @@ mod tests {
             read(&session, &shared, None).unwrap_err(),
             "round_shared_worktree"
         );
-        history.update("s-shared", "exited", Some(0), None, None).unwrap();
+        history
+            .update("s-shared", "exited", Some(0), None, None)
+            .unwrap();
         setup("s-alias", &alias);
         std::fs::remove_file(&alias).unwrap();
         std::os::unix::fs::symlink(&fixture.repository, &alias).unwrap();
         event(&session, "UserPromptSubmit", "retarget");
-        std::fs::write(fixture.target.join("file.txt"), "existing shell under old alias").unwrap();
+        std::fs::write(
+            fixture.target.join("file.txt"),
+            "existing shell under old alias",
+        )
+        .unwrap();
         let redirected = event(&session, "TurnComplete", "retarget").unwrap();
         assert!(read(&session, &redirected, None).is_err());
-        history.update("s-alias", "exited", Some(0), None, None).unwrap();
+        history
+            .update("s-alias", "exited", Some(0), None, None)
+            .unwrap();
         for _ in 0..129 {
             setup("s-short-lived", &fixture.repository);
-            history.update("s-short-lived", "exited", Some(0), None, None).unwrap();
+            history
+                .update("s-short-lived", "exited", Some(0), None, None)
+                .unwrap();
         }
         event(&session, "UserPromptSubmit", "after-history-rollover");
         std::fs::write(fixture.target.join("file.txt"), "new native turn").unwrap();

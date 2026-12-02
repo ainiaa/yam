@@ -7,14 +7,17 @@ use std::{
 };
 
 pub(super) fn enabled(launch: &super::AgentLaunch) -> bool {
-    matches!(launch.adapter.as_str(), "claude" | "gemini" | "opencode" | "dsh" | "agy")
-        && launch.mode == "interactive"
+    matches!(
+        launch.adapter.as_str(),
+        "claude" | "gemini" | "opencode" | "dsh" | "agy"
+    ) && launch.mode == "interactive"
         && super::parse_agent_args(&launch.extra_args)
             .is_ok_and(|args| args.iter().any(|arg| arg == "--yam-chat"))
 }
 
 pub(super) fn validate_args(adapter: &str, args: &[String]) -> Result<(), String> {
-    if adapter == "agy" && matches!(args, [flag, model, settings, value]
+    if adapter == "agy"
+        && matches!(args, [flag, model, settings, value]
         if flag == "--model" && settings == "--settings" && value == r#"{"modelProvider":""}"#
         && model.len() <= 200 && model.starts_with(|ch: char| ch.is_ascii_alphanumeric())
         && model.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
@@ -22,7 +25,10 @@ pub(super) fn validate_args(adapter: &str, args: &[String]) -> Result<(), String
         return Ok(());
     }
     if matches!(adapter, "opencode" | "dsh" | "agy") && !args.is_empty() {
-        return Err("This conversation uses the CLI configuration; remove additional launch arguments".into());
+        return Err(
+            "This conversation uses the CLI configuration; remove additional launch arguments"
+                .into(),
+        );
     }
     for arg in args.chunks(2) {
         match arg {
@@ -155,7 +161,10 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("yam-chat-stage-{}", crate::next_session_id()));
         let run = || {
-            let node = super::super::find_executable("node").unwrap().canonicalize().unwrap();
+            let node = super::super::find_executable("node")
+                .unwrap()
+                .canonicalize()
+                .unwrap();
             std::fs::create_dir_all(&root).unwrap();
             #[cfg(unix)]
             let private_node = {
@@ -168,7 +177,8 @@ mod tests {
             for adapter in ["claude", "gemini", "opencode", "dsh", "agy"] {
                 let mut builder = CommandBuilder::new("unused-fixture-cli");
                 wrap(
-                    &mut builder, &private_node,
+                    &mut builder,
+                    &private_node,
                     &root,
                     "s-fixture",
                     adapter,
@@ -177,7 +187,9 @@ mod tests {
                 )
                 .unwrap();
                 let argv = builder.get_argv();
-                if adapter == "agy" { assert_eq!(&argv[2..], &["agy", "unused-fixture-cli", "acp"]); }
+                if adapter == "agy" {
+                    assert_eq!(&argv[2..], &["agy", "unused-fixture-cli", "acp"]);
+                }
                 assert_eq!(Path::new(&argv[0]), private_node);
                 let entry = Path::new(&argv[1]);
                 let output = std::process::Command::new(&argv[0])
@@ -201,7 +213,8 @@ mod tests {
             }
             let mut builder = CommandBuilder::new("unused-fixture-cli");
             wrap(
-                &mut builder, &private_node,
+                &mut builder,
+                &private_node,
                 &root,
                 "s-fixture",
                 "claude",
@@ -212,7 +225,8 @@ mod tests {
             let staged = Path::new(&builder.get_argv()[1]).with_file_name("conversation.mjs");
             std::fs::write(staged, "changed").unwrap();
             assert!(wrap(
-                &mut builder, &private_node,
+                &mut builder,
+                &private_node,
                 &root,
                 "s-fixture",
                 "claude",

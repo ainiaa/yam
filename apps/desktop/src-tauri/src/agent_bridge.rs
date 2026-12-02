@@ -29,8 +29,10 @@ fn epoch_millis() -> Option<u64> {
 }
 
 fn hook_capture_until(mode: Option<&str>, kind: &str, capability: Option<&str>) -> Option<u64> {
-    if capability == Some("1") && mode == Some("--yam-agent-hook")
-        && matches!(kind, "UserPromptSubmit" | "Stop") {
+    if capability == Some("1")
+        && mode == Some("--yam-agent-hook")
+        && matches!(kind, "UserPromptSubmit" | "Stop")
+    {
         epoch_millis()?.checked_add(280)
     } else {
         None
@@ -40,8 +42,7 @@ fn hook_capture_until(mode: Option<&str>, kind: &str, capability: Option<&str>) 
 fn capture_deadline(until: Option<u64>) -> Option<std::time::Instant> {
     let remaining = until?.saturating_sub(epoch_millis()?);
     // Rust hook senders wait 350 ms. Pi's acknowledged lifecycle callbacks wait one second.
-    (remaining <= 1000)
-        .then(|| std::time::Instant::now() + Duration::from_millis(remaining))
+    (remaining <= 1000).then(|| std::time::Instant::now() + Duration::from_millis(remaining))
 }
 fn read_wire(reader: impl Read) -> Result<Wire, String> {
     let mut bytes = Vec::new();
@@ -818,7 +819,9 @@ pub(crate) fn helper_entry() -> bool {
             )?;
             let token = std::env::var("YAM_AGENT_TOKEN").map_err(|_| "Missing agent credential")?;
             let capture_until_ms = hook_capture_until(
-                mode.as_deref(), &event.kind, std::env::var("YAM_AGENT_CAPTURE_PROTOCOL").ok().as_deref(),
+                mode.as_deref(),
+                &event.kind,
+                std::env::var("YAM_AGENT_CAPTURE_PROTOCOL").ok().as_deref(),
             );
             send_event(
                 address,
@@ -1115,7 +1118,8 @@ pub(super) fn opencode_v2_version(executable: &std::path::Path) -> Option<String
             && parts.next().is_some_and(|part| part.parse::<u32>().is_ok())
             && parts.next().is_some_and(|part| part.parse::<u32>().is_ok())
             && parts.next().is_none()
-    }).ok()
+    })
+    .ok()
 }
 fn opencode_config(original: Option<&str>, plugin: &str) -> Result<String, String> {
     let mut value: serde_json::Value =
@@ -2286,12 +2290,21 @@ mod tests {
 
     #[test]
     fn capture_deadlines_distinguish_expired_missing_and_out_of_range_hook_samples() {
-        assert_eq!(hook_capture_until(Some("--yam-agent-hook"), "UserPromptSubmit", None), None);
-        assert!(hook_capture_until(Some("--yam-agent-hook"), "UserPromptSubmit", Some("1")).is_some());
-        assert_eq!(hook_capture_until(Some("--yam-agent-notify"), "TurnComplete", Some("1")), None);
+        assert_eq!(
+            hook_capture_until(Some("--yam-agent-hook"), "UserPromptSubmit", None),
+            None
+        );
+        assert!(
+            hook_capture_until(Some("--yam-agent-hook"), "UserPromptSubmit", Some("1")).is_some()
+        );
+        assert_eq!(
+            hook_capture_until(Some("--yam-agent-notify"), "TurnComplete", Some("1")),
+            None
+        );
         let now = epoch_millis().unwrap();
         assert!(capture_deadline(None).is_none());
-        assert!(capture_deadline(Some(now.saturating_sub(1))).is_some_and(|end| end <= std::time::Instant::now()));
+        assert!(capture_deadline(Some(now.saturating_sub(1)))
+            .is_some_and(|end| end <= std::time::Instant::now()));
         assert!(capture_deadline(Some(now + 5000)).is_none());
         assert!(capture_deadline(Some(now + 250)).is_some());
     }
@@ -2438,7 +2451,9 @@ mod tests {
         prepared
             .install(&mut command, local_address("127.0.0.1:12345").unwrap())
             .unwrap();
-        assert!(command.iter_extra_env_as_str().any(|(key, value)| key == "YAM_AGENT_CAPTURE_PROTOCOL" && value == "1"));
+        assert!(command
+            .iter_extra_env_as_str()
+            .any(|(key, value)| key == "YAM_AGENT_CAPTURE_PROTOCOL" && value == "1"));
         assert_eq!(
             command.get_argv(),
             &[
@@ -3096,11 +3111,25 @@ read end
         let mut launch:crate::AgentLaunch=serde_json::from_value(serde_json::json!({"adapter":"codex","mode":"interactive","extra_args":"--profile review","prompt":null})).unwrap();
         assert!(validate_resume(&exe, &root, id, &launch, None).is_ok());
         launch.extra_args = r#"--model native-model -c 'model_provider="openai"' -c 'forced_login_method="chatgpt"'"#.into();
-        assert!(validate_resume(&exe, &root, id, &launch, None).is_err(),
-            "a model-picker subscription cannot resume a thread on the profile provider");
-        std::fs::write(&exe, std::fs::read_to_string(&exe).unwrap().replace("native-profile-provider", "openai")).unwrap();
+        assert!(
+            validate_resume(&exe, &root, id, &launch, None).is_err(),
+            "a model-picker subscription cannot resume a thread on the profile provider"
+        );
+        std::fs::write(
+            &exe,
+            std::fs::read_to_string(&exe)
+                .unwrap()
+                .replace("native-profile-provider", "openai"),
+        )
+        .unwrap();
         assert!(validate_resume(&exe, &root, id, &launch, None).is_ok());
-        std::fs::write(&exe, std::fs::read_to_string(&exe).unwrap().replace(r#""modelProvider":"openai""#, r#""modelProvider":"other""#)).unwrap();
+        std::fs::write(
+            &exe,
+            std::fs::read_to_string(&exe)
+                .unwrap()
+                .replace(r#""modelProvider":"openai""#, r#""modelProvider":"other""#),
+        )
+        .unwrap();
         launch.extra_args = "--profile review".into();
         launch.provider=Some(serde_json::from_value(serde_json::json!({"id":"codex","model":"test","base_url":"http://127.0.0.1:3425","api_key_env":null})).unwrap());
         assert!(

@@ -625,9 +625,16 @@ pub(crate) async fn get_receipt_changes(
             &receipt_id,
             path.as_deref(),
         );
-        if result.as_ref().is_err_and(|error| error == "round_receipt_unavailable") {
+        if result
+            .as_ref()
+            .is_err_and(|error| error == "round_receipt_unavailable")
+        {
             let manager = app.state::<crate::SessionManager>();
-            let client = manager.background_client.lock().ok().and_then(|client| client.clone());
+            let client = manager
+                .background_client
+                .lock()
+                .ok()
+                .and_then(|client| client.clone());
             if client.is_some_and(|client| client.receipt_capture_busy(&session_id, &receipt_id)) {
                 return Err("round_busy".into());
             }
@@ -640,12 +647,22 @@ pub(crate) async fn get_receipt_changes(
 
 fn has_frozen_receipt(record: &crate::SessionRecord, receipt: &str) -> bool {
     record.summary.ssh.is_none()
-        && record.agent.inbox.iter().any(|row| row.id == receipt && row.kind == "response_finished")
+        && record
+            .agent
+            .inbox
+            .iter()
+            .any(|row| row.id == receipt && row.kind == "response_finished")
 }
 
-pub(super) fn receipt_capture_busy(history: &crate::HistoryStore, session: &str, receipt: &str) -> bool {
+pub(super) fn receipt_capture_busy(
+    history: &crate::HistoryStore,
+    session: &str,
+    receipt: &str,
+) -> bool {
     receipts::saturated_receipt(&history.root.join("run-baselines"), session, receipt)
-        && history.get(session).is_ok_and(|record| has_frozen_receipt(&record, receipt))
+        && history
+            .get(session)
+            .is_ok_and(|record| has_frozen_receipt(&record, receipt))
 }
 
 fn store_directory<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<PathBuf, String> {

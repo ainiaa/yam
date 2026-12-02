@@ -1142,8 +1142,12 @@ pub(crate) fn validate_launch_args(
 impl ProviderConfig {
     pub(crate) fn command_overrides(&self, adapter: &str) -> Result<Vec<String>, String> {
         if adapter == "agy" {
-            return Ok(vec!["--settings".into(), r#"{"modelProvider":"gemini"}"#.into(),
-                "--model".into(), self.model.clone()]);
+            return Ok(vec![
+                "--settings".into(),
+                r#"{"modelProvider":"gemini"}"#.into(),
+                "--model".into(),
+                self.model.clone(),
+            ]);
         }
         if adapter != "codex" {
             return Ok(vec!["--model".into(), self.model.clone()]);
@@ -1211,11 +1215,17 @@ impl ProviderConfig {
             }
         }
         let args = crate::parse_agent_args(extra_args)?;
-        if adapter == "agy" && ((!args.is_empty() && args != ["--yam-chat"])
-            || !self.model.starts_with(|c: char| c.is_ascii_alphanumeric())
-            || !self.model.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)))
+        if adapter == "agy"
+            && ((!args.is_empty() && args != ["--yam-chat"])
+                || !self.model.starts_with(|c: char| c.is_ascii_alphanumeric())
+                || !self
+                    .model
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)))
         {
-            return Err("Choose the Antigravity API model and source in the connection settings".into());
+            return Err(
+                "Choose the Antigravity API model and source in the connection settings".into(),
+            );
         }
         validate_launch_args(adapter, &args, true)?;
         Ok(())
@@ -1242,19 +1252,45 @@ mod tests {
             "base_url":"https://gateway.example","api_key_env":"TEST_GATEWAY_KEY"}));
         launch.adapter = "agy".into();
         assert!(super::prepare(&fixture.0, &launch, &|_| None).is_err());
-        for arg in ["--settings override", "--model different", "--yam-chat --model other"] {
-            assert!(launch.provider.as_ref().unwrap().validate("agy", arg).is_err());
+        for arg in [
+            "--settings override",
+            "--model different",
+            "--yam-chat --model other",
+        ] {
+            assert!(launch
+                .provider
+                .as_ref()
+                .unwrap()
+                .validate("agy", arg)
+                .is_err());
         }
         for arg in ["", "--yam-chat"] {
             launch.extra_args = arg.into();
             let command = agent_command(Path::new("agy"), &launch).unwrap();
-            let argv: Vec<_> = command.get_argv().iter().map(|a| a.to_str().unwrap()).collect();
-            assert_eq!(argv, ["agy", "--settings", r#"{"modelProvider":"gemini"}"#, "--model", "gemini-4-neon-high"]);
+            let argv: Vec<_> = command
+                .get_argv()
+                .iter()
+                .map(|a| a.to_str().unwrap())
+                .collect();
+            assert_eq!(
+                argv,
+                [
+                    "agy",
+                    "--settings",
+                    r#"{"modelProvider":"gemini"}"#,
+                    "--model",
+                    "gemini-4-neon-high"
+                ]
+            );
             let environment = super::prepare(&fixture.0, &launch, &|name| {
                 (name == "TEST_GATEWAY_KEY").then(|| "only-fixture-value".into())
-            }).unwrap();
+            })
+            .unwrap();
             assert_eq!(environment.vars["GEMINI_API_KEY"], "only-fixture-value");
-            assert_eq!(environment.vars["GOOGLE_GEMINI_BASE_URL"], "https://gateway.example");
+            assert_eq!(
+                environment.vars["GOOGLE_GEMINI_BASE_URL"],
+                "https://gateway.example"
+            );
             let home = environment.home.unwrap();
             assert_eq!(Path::new(&environment.vars["HOME"]), home);
             let saved = std::fs::read_to_string(home.join("yam-connection.json")).unwrap();

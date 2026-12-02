@@ -543,10 +543,14 @@ pub(crate) fn validate_command(command: &str, args: &serde_json::Value) -> Resul
     }
     let (allowed, required) = super::background_contract::command_fields(command)?;
     let args = super::background_contract::validate_fields(args, allowed, required)?;
-    if command == "receipt_capture_busy" && (
-        args["session_id"].as_str().is_none_or(|id| super::session_id_from_link(&format!("yam://session/{id}")).is_none()) ||
-        args["receipt_id"].as_str().is_none_or(|id| id.is_empty() || id.len() > 512 || id.chars().any(char::is_control))
-    ) {
+    if command == "receipt_capture_busy"
+        && (args["session_id"]
+            .as_str()
+            .is_none_or(|id| super::session_id_from_link(&format!("yam://session/{id}")).is_none())
+            || args["receipt_id"].as_str().is_none_or(|id| {
+                id.is_empty() || id.len() > 512 || id.chars().any(char::is_control)
+            }))
+    {
         return Err("Invalid capture receipt identity".into());
     }
     if let Some(guard) = args
@@ -698,18 +702,19 @@ pub(crate) fn validate_command(command: &str, args: &serde_json::Value) -> Resul
     if command == "set_history_policy" && !args["auto_archive_30_days"].is_boolean() {
         return Err("Invalid retention policy".into());
     }
-    if matches!(command, "preview_archive_deletion" | "preview_project_deletion")
-        && args["session_ids"].as_array().is_none_or(|ids| {
-            ids.is_empty()
-                || ids.len() > 20
-                || ids.iter().any(|id| {
-                    id.as_str().is_none_or(|id| {
-                        super::session_id_from_link(&format!("yam://session/{id}")).as_deref()
-                            != Some(id)
-                    })
+    if matches!(
+        command,
+        "preview_archive_deletion" | "preview_project_deletion"
+    ) && args["session_ids"].as_array().is_none_or(|ids| {
+        ids.is_empty()
+            || ids.len() > 20
+            || ids.iter().any(|id| {
+                id.as_str().is_none_or(|id| {
+                    super::session_id_from_link(&format!("yam://session/{id}")).as_deref()
+                        != Some(id)
                 })
-        })
-    {
+            })
+    }) {
         return Err("Invalid deletion selection".into());
     }
     if matches!(
@@ -724,7 +729,9 @@ pub(crate) fn validate_command(command: &str, args: &serde_json::Value) -> Resul
         && (args["path"]
             .as_str()
             .is_none_or(|path| path.is_empty() || path.len() > 4096 || path.contains('\0'))
-            || args.get("include_worktrees").is_some_and(|value| !value.is_boolean()))
+            || args
+                .get("include_worktrees")
+                .is_some_and(|value| !value.is_boolean()))
     {
         return Err("Invalid Git directory argument".into());
     }
@@ -745,7 +752,10 @@ pub(crate) fn validate_command(command: &str, args: &serde_json::Value) -> Resul
                 .map_err(|_| "Invalid launch defaults")?;
     }
     if command == "create_session" {
-        if args.get("opencode_v2_required").is_some_and(|value| value.as_bool() != Some(true)) {
+        if args
+            .get("opencode_v2_required")
+            .is_some_and(|value| value.as_bool() != Some(true))
+        {
             return Err("Invalid background command arguments".into());
         }
         let provider_required = args.get("launch").is_some_and(|launch| {
@@ -1241,8 +1251,13 @@ impl Client {
     }
 
     pub(super) fn receipt_capture_busy(&self, session: &str, receipt: &str) -> bool {
-        self.features().is_ok_and(|features| features.receipt_capture_busy)
-            && self.call("receipt_capture_busy", serde_json::json!({"session_id":session,"receipt_id":receipt}))
+        self.features()
+            .is_ok_and(|features| features.receipt_capture_busy)
+            && self
+                .call(
+                    "receipt_capture_busy",
+                    serde_json::json!({"session_id":session,"receipt_id":receipt}),
+                )
                 .is_ok_and(|result| result == true)
     }
 
@@ -1266,7 +1281,9 @@ impl Client {
             serde_json::json!({"request":request}),
         )?;
         if legacy {
-            let fields = page.as_object_mut().ok_or("Invalid background inbox result")?;
+            let fields = page
+                .as_object_mut()
+                .ok_or("Invalid background inbox result")?;
             if !fields.contains_key("unread_total") {
                 let overview = self.call("history_overview", serde_json::json!({}))?;
                 fields.insert("unread_total".into(), overview["unread_receipts"].clone());
@@ -1284,7 +1301,9 @@ impl Client {
     }
     fn picked_codex_launch(value: &serde_json::Value) -> bool {
         value["provider"].is_null()
-            && value["adapter"].as_str().is_none_or(|adapter| adapter == "codex")
+            && value["adapter"]
+                .as_str()
+                .is_none_or(|adapter| adapter == "codex")
             && value["extra_args"].as_str().is_some_and(|args| {
                 crate::parse_agent_args(args)
                     .is_ok_and(|args| crate::codex_context::picked_subscription(&args))
@@ -1295,9 +1314,13 @@ impl Client {
         if self.features()?.picked_codex_subscription {
             return Ok(());
         }
-        let id = args["session_id"].as_str().ok_or("Missing terminal history")?;
+        let id = args["session_id"]
+            .as_str()
+            .ok_or("Missing terminal history")?;
         let record = self.call("get_session", serde_json::json!({"session_id":id}))?;
-        let launch = record["summary"].get("launch").ok_or("Invalid terminal history")?;
+        let launch = record["summary"]
+            .get("launch")
+            .ok_or("Invalid terminal history")?;
         let adapter = if launch.is_null() {
             "pi"
         } else {
@@ -1340,19 +1363,26 @@ impl Client {
         };
         let bound = launches.iter().any(|launch| {
             launch["adapter"] == "agy" && !launch["provider"].is_null()
-                || launch["adapter"] == "pi" && launch["extra_args"].as_str()
-                    .is_some_and(|args| args.contains("--yam-delegate-connection"))
+                || launch["adapter"] == "pi"
+                    && launch["extra_args"]
+                        .as_str()
+                        .is_some_and(|args| args.contains("--yam-delegate-connection"))
         });
         // The owner merges project defaults and templates after dispatch. The client only has overrides.
         let project_launch = command == "create_session"
             && !args["project_config"].is_null()
-            && args["project_config"]["overrides"]["adapter"].as_str().is_none_or(|adapter| adapter == "codex");
+            && args["project_config"]["overrides"]["adapter"]
+                .as_str()
+                .is_none_or(|adapter| adapter == "codex");
         // The saved terminal template is likewise only available to the owner.
         let shell_launch = command == "start_terminal_agent"
             && args["mode"] == "new"
             && args["adapter"] == "codex";
-        let picked_codex = project_launch || shell_launch
-            || launches.iter().any(|launch| Self::picked_codex_launch(launch));
+        let picked_codex = project_launch
+            || shell_launch
+            || launches
+                .iter()
+                .any(|launch| Self::picked_codex_launch(launch));
         let inbox = command == "read_all_agent_receipts"
             || (command == "read_agent_receipt" && args["only_current"] == true);
         if agy || inbox || bound || picked_codex {
@@ -1361,7 +1391,10 @@ impl Client {
                     if (!agy || features.agy)
                         && (!bound || features.bound_connections)
                         && (!picked_codex || features.picked_codex_subscription)
-                        && (!inbox || features.inbox_filters) => (),
+                        && (!inbox || features.inbox_filters) =>
+                {
+                    ()
+                }
                 Ok(_) => return CallOutcome::NotDispatched(OWNER_UPDATE.into()),
                 Err(error) => return CallOutcome::NotDispatched(error),
             }
@@ -2154,7 +2187,10 @@ mod tests {
         assert!(!page.items[0].current);
         assert_eq!(page.unread_total, 1);
         assert!(!client.receipt_capture_busy("s-1-1", "fixture"));
-        let invalid = crate::history::PageRequest {query:"invalid_page".into(), ..Default::default()};
+        let invalid = crate::history::PageRequest {
+            query: "invalid_page".into(),
+            ..Default::default()
+        };
         assert!(client.inbox_page(invalid).is_err());
         assert!(page.legacy);
         let filtered = crate::history::PageRequest {
@@ -2193,15 +2229,33 @@ mod tests {
         for bound in [false, true] {
             let root = std::env::temp_dir().join(crate::next_session_id());
             let server = Server::start(&root, move |request| match request.command.as_str() {
-                "background_status" => Ok(json!({"picked_codex_subscription_v1": true, "bound_terminal_resume_v1":bound})),
+                "background_status" => Ok(
+                    json!({"picked_codex_subscription_v1": true, "bound_terminal_resume_v1":bound}),
+                ),
                 "get_session" => Ok(json!({"summary":{"launch":null}})),
                 "create_session" | "start_terminal_agent" => Ok(json!({"dispatched":true})),
                 _ => Err("Unexpected request".into()),
-            }).unwrap();
+            })
+            .unwrap();
             let client = Client::new(Descriptor::read(&root).unwrap()).unwrap();
-            assert_eq!(client.call("create_session", json!({"resume_from":"old-history"})).is_ok(), bound);
-            assert_eq!(client.call("start_terminal_agent", json!({"mode":"resume","adapter":"last","session_id":"old-history"})).is_ok(), bound);
-            assert!(client.call("create_session", json!({"launch":{"adapter":"shell"}})).is_ok());
+            assert_eq!(
+                client
+                    .call("create_session", json!({"resume_from":"old-history"}))
+                    .is_ok(),
+                bound
+            );
+            assert_eq!(
+                client
+                    .call(
+                        "start_terminal_agent",
+                        json!({"mode":"resume","adapter":"last","session_id":"old-history"})
+                    )
+                    .is_ok(),
+                bound
+            );
+            assert!(client
+                .call("create_session", json!({"launch":{"adapter":"shell"}}))
+                .is_ok());
             drop(server);
             std::fs::remove_dir_all(root).unwrap();
         }
@@ -2232,26 +2286,75 @@ mod tests {
                 }
             }).unwrap();
             let client = Client::new(Descriptor::read(&root).unwrap()).unwrap();
-            let launch = client.call("get_session", json!({"session_id":"source"})).unwrap()["summary"]["launch"].clone();
+            let launch = client
+                .call("get_session", json!({"session_id":"source"}))
+                .unwrap()["summary"]["launch"]
+                .clone();
             for (command, args) in [
                 ("create_session", json!({"launch":launch})),
                 ("create_session", json!({"resume_from":"source"})),
                 ("set_launch_defaults", json!({"defaults":launch})),
-                ("create_session", json!({"project_config":{"overrides":launch}})),
-                ("create_session", json!({"project_config":{"root":"/fixture","overrides":{}}})),
-                ("start_terminal_agent", json!({"mode":"resume","adapter":"last","session_id":"source"})),
-                ("start_terminal_agent", json!({"mode":"new","adapter":"codex","session_id":"source"})),
-                ("start_terminal_agent", json!({"mode":"new","adapter":"last","session_id":"source"})),
+                (
+                    "create_session",
+                    json!({"project_config":{"overrides":launch}}),
+                ),
+                (
+                    "create_session",
+                    json!({"project_config":{"root":"/fixture","overrides":{}}}),
+                ),
+                (
+                    "start_terminal_agent",
+                    json!({"mode":"resume","adapter":"last","session_id":"source"}),
+                ),
+                (
+                    "start_terminal_agent",
+                    json!({"mode":"new","adapter":"codex","session_id":"source"}),
+                ),
+                (
+                    "start_terminal_agent",
+                    json!({"mode":"new","adapter":"last","session_id":"source"}),
+                ),
             ] {
                 let actual = client.call_outcome(command, args);
-                assert_eq!(matches!(actual, CallOutcome::Completed(Ok(_))), current, "{command}");
-                assert_eq!(matches!(actual, CallOutcome::NotDispatched(_)), !current, "{command}");
+                assert_eq!(
+                    matches!(actual, CallOutcome::Completed(Ok(_))),
+                    current,
+                    "{command}"
+                );
+                assert_eq!(
+                    matches!(actual, CallOutcome::NotDispatched(_)),
+                    !current,
+                    "{command}"
+                );
             }
-            assert!(client.call("create_session", json!({"launch":{"adapter":"codex","extra_args":"--model legacy"}})).is_ok());
-            assert_eq!(client.call("create_session", json!({"resume_from":"legacy"})).is_ok(), current);
-            assert!(client.call("create_session", json!({"project_config":{"root":"/fixture","overrides":{"adapter":"claude"}}})).is_ok());
+            assert!(client
+                .call(
+                    "create_session",
+                    json!({"launch":{"adapter":"codex","extra_args":"--model legacy"}})
+                )
+                .is_ok());
+            assert_eq!(
+                client
+                    .call("create_session", json!({"resume_from":"legacy"}))
+                    .is_ok(),
+                current
+            );
+            assert!(client
+                .call(
+                    "create_session",
+                    json!({"project_config":{"root":"/fixture","overrides":{"adapter":"claude"}}})
+                )
+                .is_ok());
             for id in ["pi", "shell"] {
-                assert!(client.call("start_terminal_agent", json!({"mode":"new","adapter":"last","session_id":id})).is_ok(), "{id}");
+                assert!(
+                    client
+                        .call(
+                            "start_terminal_agent",
+                            json!({"mode":"new","adapter":"last","session_id":id})
+                        )
+                        .is_ok(),
+                    "{id}"
+                );
             }
             drop(server);
             std::fs::remove_dir_all(root).unwrap();
@@ -2262,7 +2365,8 @@ mod tests {
     fn old_owner_shell_resume_does_not_replace_a_saved_connection_with_terminal_defaults() {
         use serde_json::json;
         for modern in [false, true] {
-            let root = std::env::temp_dir().join(format!("yam-bound-resume-{}", crate::next_session_id()));
+            let root =
+                std::env::temp_dir().join(format!("yam-bound-resume-{}", crate::next_session_id()));
             let actions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let dispatched = actions.clone();
             let server = Server::start(&root, move |request| match request.command.as_str() {
@@ -2283,8 +2387,11 @@ mod tests {
                 _ => Err("Unexpected request".into()),
             }).unwrap();
             let client = Client::new(Descriptor::read(&root).unwrap()).unwrap();
-            for id in ["picked","saved","legacy","missing"] {
-                let result = client.call_outcome("start_terminal_agent", json!({"mode":"resume","adapter":"last","session_id":id}));
+            for id in ["picked", "saved", "legacy", "missing"] {
+                let result = client.call_outcome(
+                    "start_terminal_agent",
+                    json!({"mode":"resume","adapter":"last","session_id":id}),
+                );
                 if modern {
                     assert!(matches!(result, CallOutcome::Completed(Ok(_))), "{id}");
                 } else {
@@ -2292,8 +2399,21 @@ mod tests {
                 }
             }
             // Older owners cannot safely launch a Codex template, but unrelated shell Agents still work.
-            assert_eq!(client.call("start_terminal_agent", json!({"mode":"new","adapter":"codex","session_id":"picked"})).is_ok(), modern);
-            assert!(client.call("start_terminal_agent", json!({"mode":"new","adapter":"claude","session_id":"legacy"})).is_ok());
+            assert_eq!(
+                client
+                    .call(
+                        "start_terminal_agent",
+                        json!({"mode":"new","adapter":"codex","session_id":"picked"})
+                    )
+                    .is_ok(),
+                modern
+            );
+            assert!(client
+                .call(
+                    "start_terminal_agent",
+                    json!({"mode":"new","adapter":"claude","session_id":"legacy"})
+                )
+                .is_ok());
             assert_eq!(actions.load(Ordering::Relaxed), if modern { 6 } else { 1 });
             drop(server);
             std::fs::remove_dir_all(root).unwrap();
@@ -2321,8 +2441,10 @@ mod tests {
             serde_json::json!({"adapter":"agy","provider":{"id":"gemini"}}),
             serde_json::json!({"adapter":"pi","extra_args":"--yam-delegate-connection bound"}),
         ] {
-            assert!(matches!(client.call_outcome("create_session", serde_json::json!({"launch":launch})),
-                CallOutcome::NotDispatched(ref reason) if reason == OWNER_UPDATE));
+            assert!(
+                matches!(client.call_outcome("create_session", serde_json::json!({"launch":launch})),
+                CallOutcome::NotDispatched(ref reason) if reason == OWNER_UPDATE)
+            );
         }
 
         let page = client
@@ -2497,9 +2619,15 @@ mod tests {
     }
     #[test]
     fn saturated_capture_rpc_accepts_only_session_and_receipt_identity() {
-        let valid = serde_json::json!({"session_id":"s-valid","receipt_id":"generation:turn:TurnComplete"});
+        let valid =
+            serde_json::json!({"session_id":"s-valid","receipt_id":"generation:turn:TurnComplete"});
         assert!(validate_command("receipt_capture_busy", &valid).is_ok());
-        for invalid in [serde_json::json!({"session_id":"s-valid"}), serde_json::json!({"session_id":"../other","receipt_id":"r"}), serde_json::json!({"session_id":"s-valid","receipt_id":"\n"}), serde_json::json!({"session_id":"s-valid","receipt_id":"r","path":"/other"})] {
+        for invalid in [
+            serde_json::json!({"session_id":"s-valid"}),
+            serde_json::json!({"session_id":"../other","receipt_id":"r"}),
+            serde_json::json!({"session_id":"s-valid","receipt_id":"\n"}),
+            serde_json::json!({"session_id":"s-valid","receipt_id":"r","path":"/other"}),
+        ] {
             assert!(validate_command("receipt_capture_busy", &invalid).is_err());
         }
     }
