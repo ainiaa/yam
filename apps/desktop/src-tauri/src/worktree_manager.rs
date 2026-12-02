@@ -350,22 +350,23 @@ mod tests {
         let history = crate::HistoryStore::open(fixture.private.join("sessions")).unwrap();
         let generation = "capacity-generation";
         let event = |session: &str, kind: &str| {
-            history
-                .ingest_agent_run_before(
-                    session,
-                    generation,
-                    &crate::agent_events::AgentEvent {
-                        kind: kind.into(),
-                        agent_session_id: "native".into(),
-                        turn_id: Some("turn".into()),
-                        source: None,
-                        permission_key: None,
-                    },
-                    None,
-                    (kind != "TurnComplete" || !stop_before_completion)
-                        .then(|| std::time::Instant::now() + std::time::Duration::from_millis(280)),
-                )
-                .unwrap()
+            crate::run_changes::with_receipt_fixture_budget(|deadline| {
+                history
+                    .ingest_agent_run_before(
+                        session,
+                        generation,
+                        &crate::agent_events::AgentEvent {
+                            kind: kind.into(),
+                            agent_session_id: "native".into(),
+                            turn_id: Some("turn".into()),
+                            source: None,
+                            permission_key: None,
+                        },
+                        None,
+                        (kind != "TurnComplete" || !stop_before_completion).then_some(deadline),
+                    )
+                    .unwrap()
+            })
         };
         let mut sessions = Vec::new();
         for number in 0..5 {
@@ -456,21 +457,23 @@ mod tests {
         let generation = "shared-generation";
         history.configure_agent(&session, generation).unwrap();
         let event = |kind: &str, turn: &str| {
-            history
-                .ingest_agent_run_before(
-                    &session,
-                    generation,
-                    &crate::agent_events::AgentEvent {
-                        kind: kind.into(),
-                        agent_session_id: "native".into(),
-                        turn_id: Some(turn.into()),
-                        source: None,
-                        permission_key: None,
-                    },
-                    None,
-                    Some(std::time::Instant::now() + std::time::Duration::from_millis(280)),
-                )
-                .unwrap()
+            crate::run_changes::with_receipt_fixture_budget(|deadline| {
+                history
+                    .ingest_agent_run_before(
+                        &session,
+                        generation,
+                        &crate::agent_events::AgentEvent {
+                            kind: kind.into(),
+                            agent_session_id: "native".into(),
+                            turn_id: Some(turn.into()),
+                            source: None,
+                            permission_key: None,
+                        },
+                        None,
+                        Some(deadline),
+                    )
+                    .unwrap()
+            })
         };
         event("SessionStart", "one");
         event("UserPromptSubmit", "one");
@@ -537,22 +540,23 @@ mod tests {
             history.configure_agent(id, generation).unwrap();
         };
         let event = |id: &str, kind: &str, turn: &str| {
-            history
-                .ingest_agent_run_before(
-                    id,
-                    generation,
-                    &AgentEvent {
-                        kind: kind.into(),
-                        agent_session_id: "native".into(),
-                        turn_id: Some(turn.into()),
-                        source: None,
-                        permission_key: None,
-                    },
-                    None,
-                    (!(id == "s-codex" && kind == "TurnComplete"))
-                        .then(|| std::time::Instant::now() + std::time::Duration::from_millis(280)),
-                )
-                .unwrap()
+            crate::run_changes::with_receipt_fixture_budget(|deadline| {
+                history
+                    .ingest_agent_run_before(
+                        id,
+                        generation,
+                        &AgentEvent {
+                            kind: kind.into(),
+                            agent_session_id: "native".into(),
+                            turn_id: Some(turn.into()),
+                            source: None,
+                            permission_key: None,
+                        },
+                        None,
+                        (!(id == "s-codex" && kind == "TurnComplete")).then_some(deadline),
+                    )
+                    .unwrap()
+            })
         };
         setup(&session, &fixture.target);
         event(&session, "SessionStart", "one");
@@ -801,22 +805,23 @@ mod tests {
         }).unwrap();
         history.configure_agent(&session, generation).unwrap();
         let event = |kind: &str, turn: &str| {
-            history
-                .ingest_agent_run_before(
-                    &session,
-                    generation,
-                    &crate::agent_events::AgentEvent {
-                        kind: kind.into(),
-                        agent_session_id: "native".into(),
-                        turn_id: Some(turn.into()),
-                        source: None,
-                        permission_key: None,
-                    },
-                    None,
-                    (kind != "TurnComplete")
-                        .then(|| std::time::Instant::now() + std::time::Duration::from_millis(280)),
-                )
-                .unwrap()
+            crate::run_changes::with_receipt_fixture_budget(|deadline| {
+                history
+                    .ingest_agent_run_before(
+                        &session,
+                        generation,
+                        &crate::agent_events::AgentEvent {
+                            kind: kind.into(),
+                            agent_session_id: "native".into(),
+                            turn_id: Some(turn.into()),
+                            source: None,
+                            permission_key: None,
+                        },
+                        None,
+                        (kind != "TurnComplete").then_some(deadline),
+                    )
+                    .unwrap()
+            })
         };
         let read = |receipt: &str, path: Option<&str>| {
             crate::run_changes::read_frozen(
