@@ -135,6 +135,7 @@ jobs:
       - name: Initialize empty owned Rust cache directories
         run: python3 ../../scripts/native-coverage.py --prepare-cache src-tauri/target src-tauri/target/coverage
       - name: Restore Rust compilation cache
+        id: native-cache
         uses: actions/cache@v4
         with:
           path: |
@@ -154,6 +155,25 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-native-v3-lines-docs-
             ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-native-v3-lines-
+      # Cache versions include the paths. Restore ordinary outputs with the package path set.
+      - name: Restore compatible ordinary Rust cache
+        if: steps.native-cache.outputs.cache-hit == ''
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            apps/desktop/src-tauri/target/debug/deps
+            apps/desktop/src-tauri/target/debug/build
+            apps/desktop/src-tauri/target/debug/.fingerprint
+            apps/desktop/src-tauri/target/debug/incremental
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-package-v3-lines-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock', 'apps/desktop/src-tauri/Cargo.toml', '.cargo/config.toml', 'apps/desktop/src-tauri/.cargo/config.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-package-v3-lines-
+            ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-frontend-v3-lines-docs-
+            ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-frontend-v3-lines-
       - name: Record runner capacity
         run: node -e "const os=require('node:os');console.log(JSON.stringify({cpus:os.cpus().length,parallelism:os.availableParallelism(),memoryBytes:os.totalmem(),cpuModel:os.cpus()[0]?.model,buildJobs:process.env.CARGO_BUILD_JOBS,worktreeTestThreads:1,remainingTestThreads:5,testProcesses:1}))"
       - name: Select native shell fixture environment
@@ -167,19 +187,29 @@ jobs:
         run: /usr/bin/time -l cargo test --doc --manifest-path src-tauri/Cargo.toml --locked -- --test-threads=2
       - name: Verify the generated native permission schema
         run: pnpm test:native-schema
-      - name: Restore pinned coverage tool
-        id: coverage-tool
-        uses: actions/cache@v4
-        with:
-          path: ~/.cargo/bin/cargo-llvm-cov
-          key: ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-cargo-llvm-cov-0.9.1
       - name: Install LLVM tools
         run: rustup component add llvm-tools-preview
-      - name: Install pinned coverage tool on cache miss
-        if: steps.coverage-tool.outputs.cache-hit != 'true'
-        run: cargo install cargo-llvm-cov --version 0.9.1 --locked
+      - name: Install verified coverage tool
+        shell: bash
+        run: |
+          archive="$(mktemp "$RUNNER_TEMP/cargo-llvm-cov.XXXXXX")"
+          trap 'rm -f "$archive"' EXIT
+          install_root="$RUNNER_TEMP/yam-coverage"
+          if curl --fail --silent --show-error --location --retry 1 --retry-max-time 16 --connect-timeout 8 --max-time 15 \
+            --proto '=https' --proto-redir '=https' --output "$archive" \
+            https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.9.1/cargo-llvm-cov-aarch64-apple-darwin.tar.gz; then
+            printf '%s  %s\n' '7e821a6c90c0884f79f759f5d9be50799ade67bb82515186d922f26032ef43b8' "$archive" | shasum -a 256 --check
+            mkdir -p "$install_root/bin"
+            tar -xzf "$archive" -C "$install_root/bin" cargo-llvm-cov
+          else
+            echo "::warning::Coverage binary download failed, compiling the pinned version from source"
+            cargo install cargo-llvm-cov --version 0.9.1 --locked --root "$install_root"
+          fi
+          printf '%s\n' "$install_root/bin" >> "$GITHUB_PATH"
       - name: Verify coverage tool version
-        run: test "$(cargo llvm-cov --version)" = "cargo-llvm-cov 0.9.1"
+        run: |
+          test "$(command -v cargo-llvm-cov)" = "$RUNNER_TEMP/yam-coverage/bin/cargo-llvm-cov"
+          test "$(cargo llvm-cov --version)" = "cargo-llvm-cov 0.9.1"
       - name: Compile native tests once, run isolated groups and enforce coverage
         env:
           CARGO_BUILD_JOBS: 2
@@ -188,8 +218,8 @@ jobs:
         run: python3 ../../scripts/memory-self-smoke.py
 
   package:
-    needs: [plan, frontend, native]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.route == 'full' && needs.frontend.result == 'success' && needs.native.result == 'success' }}
+    needs: [plan]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.route == 'full' }}
     timeout-minutes: 45
     runs-on: macos-26
     defaults:

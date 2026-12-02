@@ -173,11 +173,16 @@ test('both CI workers prepare terminal resources before verification',()=>{
  assert.ok(native.includes('test "$(cargo llvm-cov --version)" = "cargo-llvm-cov 0.9.1"'));
 });
 
-test('superseded packaging remains cancellable and the final desktop gate cannot mask its result',()=>{
+test('full-route packaging queues after the plan independently of tests and remains cancellable',()=>{
  const packaged=ciJob('package'),gate=ciJob('desktop');
- assert.match(packaged,/needs: \[plan, frontend, native\]/);
- assert.ok(packaged.includes("!cancelled() && needs.plan.result == 'success' && needs.plan.outputs.route == 'full' && needs.frontend.result == 'success' && needs.native.result == 'success'"));
- assert.doesNotMatch(packaged,/always\(\)/);
+ assert.match(packaged,/^    needs: \[plan\]$/m);
+ assert.ok(packaged.includes("!cancelled() && needs.plan.result == 'success' && needs.plan.outputs.route == 'full'"));
+ assert.doesNotMatch(packaged,/always\(\)|needs\.(?:frontend|native)\./);
+ const build=packaged.indexOf('pnpm tauri build');
+ const verify=packaged.indexOf('background-platform-smoke.py --desktop');
+ const sign=packaged.indexOf('codesign --force --deep');
+ const upload=packaged.indexOf('uses: actions/upload-artifact@v4');
+ assert.ok(build>=0&&verify>build&&sign>verify&&upload>sign);
  assert.match(gate,/PACKAGE_RESULT: \$\{\{ needs.package.result \}\}/);
  assert.doesNotMatch(gate,/pnpm|cargo|upload-artifact/,'the always-running gate must remain short');
  assert.match(gate,/timeout-minutes: 2/);
@@ -231,6 +236,35 @@ test('native doctest outputs can be saved while restoring the existing native ca
  const native=ciJob('native');
  assert.match(native,/key: .*native-v3-lines-docs-/);
  assert.match(native,/restore-keys: \|\n\s+.*native-v3-lines-docs-\n\s+.*native-v3-lines-\n/);
+});
+
+test('a total native cache miss restores only version-compatible ordinary build paths',()=>{
+ const native=ciJob('native'),packaged=ciJob('package');
+ assert.match(native,/name: Restore Rust compilation cache\n        id: native-cache\n/);
+ const fallback=native.split('      - name: Restore compatible ordinary Rust cache\n')[1]?.split('\n      - ',1)[0];
+ assert.ok(fallback);
+ assert.match(fallback,/if: steps\.native-cache\.outputs\.cache-hit == ''/);
+ assert.match(fallback,/uses: actions\/cache\/restore@v4/);
+ const paths=/        with:\n          path: \|\n([\s\S]+?)          key:/;
+ assert.equal(fallback.match(paths)?.[1],packaged.match(paths)?.[1]);
+ assert.match(fallback,/key: .*package-v3-lines-/);
+ assert.match(fallback,/.*frontend-v3-lines-docs-\n\s+.*frontend-v3-lines-/);
+});
+
+test('native CI checks the pinned ARM64 coverage archive before exposing the tool',()=>{
+ const native=ciJob('native');
+ const install=native.indexOf('name: Install verified coverage tool');
+ const verify=native.indexOf('name: Verify coverage tool version');
+ const run=native.indexOf('run: /usr/bin/time -l python3 ../../scripts/native-coverage.py');
+ assert.ok(install>=0&&verify>install&&run>verify);
+ const step=native.slice(install,verify);
+ assert.match(step,/releases\/download\/v0\.9\.1\/cargo-llvm-cov-aarch64-apple-darwin\.tar\.gz/);
+ assert.match(step,/7e821a6c90c0884f79f759f5d9be50799ade67bb82515186d922f26032ef43b8/);
+ const checksum=step.indexOf('shasum -a 256 --check');
+ const extract=step.indexOf('tar -xzf');
+ assert.ok(checksum>=0&&extract>checksum&&step.indexOf('>> "$GITHUB_PATH"')>extract);
+ assert.match(step,/if curl[\s\S]+; then\n[\s\S]+shasum -a 256 --check[\s\S]+\n          else\n[\s\S]+cargo install cargo-llvm-cov --version 0\.9\.1 --locked --root "\$install_root"\n          fi/);
+ assert.doesNotMatch(native,/path: ~\/\.cargo\/bin\/cargo-llvm-cov/);
 });
 
 test('CI pins the bundled Node runtime with network permission denial for calibration validators',()=>{

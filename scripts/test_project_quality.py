@@ -42,7 +42,7 @@ class ProjectQualityTests(unittest.TestCase):
 
     def test_ci_uses_fresh_native_coverage_with_an_isolated_target(self):
         content = (ROOT / ".github/workflows/ci.yml").read_text()
-        self.assertIn("cargo-llvm-cov --version 0.9.1 --locked", content)
+        self.assertIn("releases/download/v0.9.1/cargo-llvm-cov-aarch64-apple-darwin.tar.gz", content)
         self.assertIn("llvm-tools-preview", content)
         self.assertIn("CARGO_LLVM_COV_TARGET_DIR:", content)
         self.assertIn("python3 ../../scripts/native-coverage.py", content)
