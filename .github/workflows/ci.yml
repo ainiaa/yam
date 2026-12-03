@@ -39,7 +39,7 @@ jobs:
     needs: [plan]
     if: ${{ needs.plan.outputs.route == 'quick' || needs.plan.outputs.exercise_quick == 'true' }}
     timeout-minutes: 10
-    runs-on: macos-26
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -97,6 +97,9 @@ jobs:
         run: python3 -m unittest discover -s ../../scripts -p test_webkit_memory_smoke.py
       - name: Verify loopback fixtures avoid DNS
         run: python3 -m unittest discover -s ../../scripts -p test_loopback_fixtures.py
+      - name: Verify terminal projection through a macOS PTY
+        working-directory: .
+        run: python3 -m unittest scripts.test_terminal_latency_probe.LatencyTests.test_t06_large_paste_marker_survives_actual_production_alternate_projection -v
       - name: Verify lifecycle validation protocol
         run: python3 -m unittest discover -s ../../scripts -p test_background_smoke.py
       - name: Verify macOS release workflow without signing or uploading
@@ -169,8 +172,9 @@ jobs:
             apps/desktop/src-tauri/target/debug/build
             apps/desktop/src-tauri/target/debug/.fingerprint
             apps/desktop/src-tauri/target/debug/incremental
-          key: ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-package-v3-lines-docs-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock', 'apps/desktop/src-tauri/Cargo.toml', '.cargo/config.toml', 'apps/desktop/src-tauri/.cargo/config.toml') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-package-v3-lines-clippy-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock', 'apps/desktop/src-tauri/Cargo.toml', '.cargo/config.toml', 'apps/desktop/src-tauri/.cargo/config.toml') }}
           restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-package-v3-lines-clippy-
             ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-package-v3-lines-docs-
             ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-package-v3-lines-
             ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-frontend-v3-lines-docs-
@@ -253,8 +257,9 @@ jobs:
             apps/desktop/src-tauri/target/debug/build
             apps/desktop/src-tauri/target/debug/.fingerprint
             apps/desktop/src-tauri/target/debug/incremental
-          key: ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-package-v3-lines-docs-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock', 'apps/desktop/src-tauri/Cargo.toml', '.cargo/config.toml', 'apps/desktop/src-tauri/.cargo/config.toml') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-package-v3-lines-clippy-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock', 'apps/desktop/src-tauri/Cargo.toml', '.cargo/config.toml', 'apps/desktop/src-tauri/.cargo/config.toml') }}
           restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-package-v3-lines-clippy-
             ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-package-v3-lines-docs-
             ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-package-v3-lines-
             ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-frontend-v3-lines-

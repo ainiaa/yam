@@ -89,7 +89,7 @@ class LatencyTests(unittest.TestCase):
         self.assertEqual(summary["ended-cold-module"]["count"], 100)
         with self.assertRaises(ValueError): validate(raw[:-1])
 
-    @unittest.skipUnless(sys.platform == "darwin", "T06 native PTY fixture")
+    @unittest.skipUnless(sys.platform in {"darwin", "linux"}, "T06 native PTY fixture")
     def test_t06_large_paste_marker_survives_actual_production_alternate_projection(self):
         self.assertTrue(hasattr(probe, "ECHO"))
         import pty

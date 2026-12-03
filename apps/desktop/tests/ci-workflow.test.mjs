@@ -87,10 +87,10 @@ test('MSVC test executables receive the same Common Controls v6 manifest as the 
  assert.match(xml,/Microsoft\.Windows\.Common-Controls/);assert.match(xml,/version="6\.0\.0\.0"/);
 });
 
-test('only portable planning and gate jobs use Ubuntu while desktop checks stay on macOS',()=>{
+test('portable planning, quick fixtures and gate use Ubuntu while desktop checks stay on macOS',()=>{
  const workflow=readFileSync(new URL('.github/workflows/ci.yml',root),'utf8');
- for(const name of ['plan','desktop'])assert.match(ciJob(name),/^    runs-on: ubuntu-24\.04$/m);
- for(const name of ['quick','frontend','native','package'])assert.match(ciJob(name),/^    runs-on: macos-26$/m);
+ for(const name of ['plan','quick','desktop'])assert.match(ciJob(name),/^    runs-on: ubuntu-24\.04$/m);
+ for(const name of ['frontend','native','package'])assert.match(ciJob(name),/^    runs-on: macos-26$/m);
  assert.doesNotMatch(workflow,/windows-latest|matrix\.|apt-get|xvfb|--bundles nsis|--bundles deb/);
  for(const command of ['pnpm test:coverage','python3 ../../scripts/native-coverage.py','--bundles app','background-platform-smoke.py --desktop','codesign --force --deep'])assert.ok(workflow.includes(command),command);
 });
@@ -144,6 +144,16 @@ test('quick checks use only mapped fixtures and never bootstrap native builds or
  assert.match(quick,/python3 -m unittest scripts.test_loopback_fixtures scripts.test_terminal_latency_probe -v/);
  assert.doesNotMatch(quick,/cargo|rust-toolchain|swiftc|webkit-memory-smoke.py|background-platform-smoke|memory-self-smoke.py|upload-artifact/);
 });
+test('quick exercises a real Linux PTY and the full route still exercises a real macOS PTY',()=>{
+ const fixture=readFileSync(new URL('scripts/test_terminal_latency_probe.py',root),'utf8');
+ const pty='test_t06_large_paste_marker_survives_actual_production_alternate_projection';
+ assert.ok(fixture.includes('@unittest.skipUnless(sys.platform in {"darwin", "linux"}, "T06 native PTY fixture")\n    def '+pty));
+ const frontend=ciJob('frontend');
+ const install=frontend.indexOf('pnpm install --frozen-lockfile');
+ const smoke=frontend.indexOf('python3 -m unittest scripts.test_terminal_latency_probe.LatencyTests.'+pty);
+ assert.ok(install>=0&&smoke>install&&frontend.indexOf('pnpm test:coverage')>smoke);
+ assert.match(frontend,/name: Verify terminal projection through a macOS PTY\n        working-directory: \.\n        run: python3 -m unittest scripts\.test_terminal_latency_probe\./);
+});
 test('desktop always validates the selected route and all corresponding job results',()=>{
  const gate=ciJob('desktop');
  assert.match(gate,/needs: \[plan, quick, frontend, native, package\]/);
@@ -160,7 +170,7 @@ test('native coverage runs the full suite once with ordinary cfg semantics',()=>
  assert.equal(native.match(/run: \/usr\/bin\/time -l python3 ..\/..\/scripts\/native-coverage.py/g)?.length,1);
  assert.match(ciJob('plan'),/python3 -m unittest scripts.test_native_coverage -v/);
  assert.doesNotMatch(native,/run: (?:\/usr\/bin\/time -l )?cargo test\b(?! --doc\b)|--no-run|--no-clean|--ignore-filename-regex|--exclude|--lib\b|--test-name-pattern/);
- assert.doesNotMatch(native,/\bclippy\b/);
+ assert.doesNotMatch(native,/\bcargo clippy\b|^\s+components:.*\bclippy\b/m);
  const workflow=readFileSync(new URL('.github/workflows/ci.yml',root),'utf8');
  assert.equal(workflow.match(/cargo test --doc\b/g)?.length,1,'ordinary doctests must run once before the package gate');
  const format=native.indexOf('cargo fmt --manifest-path');
@@ -240,13 +250,13 @@ test('CI fixes standard runner and test concurrency without changing the package
  assert.match(ciJob('package'),/CARGO_LOG: cargo::core::compiler::fingerprint=info/);
 });
 
-test('package saves ordinary doctest outputs and the existing native cache remains reusable',()=>{
+test('package can save Clippy and doctest outputs while reusing older package caches',()=>{
  const native=ciJob('native');
  assert.match(native,/key: .*native-v3-lines-docs-/);
  assert.match(native,/restore-keys: \|\n\s+.*native-v3-lines-docs-\n\s+.*native-v3-lines-\n/);
  const packaged=ciJob('package');
- assert.match(packaged,/key: .*package-v3-lines-docs-/);
- assert.match(packaged,/restore-keys: \|\n\s+.*package-v3-lines-docs-\n\s+.*package-v3-lines-\n/);
+ assert.match(packaged,/key: .*package-v3-lines-clippy-/);
+ assert.match(packaged,/restore-keys: \|\n\s+.*package-v3-lines-clippy-\n\s+.*package-v3-lines-docs-\n\s+.*package-v3-lines-\n/);
 });
 
 test('a total native cache miss restores only version-compatible ordinary build paths',()=>{
@@ -258,7 +268,9 @@ test('a total native cache miss restores only version-compatible ordinary build 
  assert.match(fallback,/uses: actions\/cache\/restore@v4/);
  const paths=/        with:\n          path: \|\n([\s\S]+?)          key:/;
  assert.equal(fallback.match(paths)?.[1],packaged.match(paths)?.[1]);
- assert.match(fallback,/key: .*package-v3-lines-docs-/);
+ const key=/^          key: (.*)$/m;
+ assert.match(fallback,/key: .*package-v3-lines-clippy-/);
+ assert.equal(fallback.match(key)?.[1],packaged.match(key)?.[1]);
  assert.match(fallback,/.*frontend-v3-lines-docs-\n\s+.*frontend-v3-lines-/);
 });
 

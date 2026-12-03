@@ -47,7 +47,7 @@ python3 scripts/webkit-memory-smoke.py
 
 - `plan` 对 PR 的完整 `base.sha...head.sha` 执行 NUL 分隔的原始 Git 差异检查，不只看最新提交。关闭 rename 折叠、外部 diff、textconv 和 submodule 忽略；Git 错误、超时、警告、缺失对象、非法数据或空差异均走全量。非 PR（含 main push）总是全量。
 - 当前快速白名单只有同一夹具组的四个精确路径：`apps/desktop/tests/fixtures/provider_api.py`、`scripts/terminal-latency-probe.py`、`scripts/test_loopback_fixtures.py`、`scripts/test_terminal_latency_probe.py`。全部变更都必须是这些路径的普通文件内容修改，不能新增、删除、重命名、改类型或 executable 位。生产、混合、未知路径，以及 Updater/Catalog 夹具均走全量。扩白名单必须补调用影响和定向回归，不按 `.py` 后缀放行。
-- `quick` 只准备 Node/Python 和冻结的 pnpm 依赖，执行 loopback 与终端共 16 项定向检查；不构建原生程序、应用或浏览器，不启动 GUI。新增测试数量可随需求增长，不以固定数量替代断言。
+- `quick` 在 Ubuntu 准备 Node/Python 和冻结的 pnpm 依赖，执行 loopback 与终端共 16 项定向检查，包含真实 Linux PTY 的长粘贴与终端投影。不构建原生程序、应用或浏览器，不启动 GUI。全量路线在现有 macOS 前端任务上也执行同一个真实 PTY 用例。新增测试数量可随需求增长，不以固定数量替代断言。
 - PR 中修改 CI 工作流、选择器或其合约时，仍走全量，同时额外执行同一份 `quick` 任务验证启动前提和计时。该结果不能替代全量作业，不宣称本 PR 已走纯快速路线。
 - `desktop` 保留 required-check 名称并始终汇总：计划必须成功；纯快速路线要求 quick 成功且三项全量作业均明确 skipped；全量路线要求前端/原生/打包成功，额外 quick 验证按计划要求 success 或 skipped。失败、取消、缺失、未知路线/标志均拒绝。12 项选择器/门禁测试覆盖真实 Git 差异及状态组合；以实际测试输出为准。
 
@@ -55,7 +55,7 @@ python3 scripts/webkit-memory-smoke.py
 
 - CI 的 Node 固定为项目终端运行时已采用的 `26.10.0`。校准验证器的 `--permission` 网络拒绝能力自 Node 25 起提供，Node 24 不满足此隔离检查；不得把连接被拒绝当作权限被拒绝，也不得为旧环境放宽安全断言。
 
-- 只执行 Git 与 Python 的 `plan` 和 `desktop` 使用 `ubuntu-24.04`。`quick`、`frontend`、`native` 和 `package` 保持 `macos-26`。前端覆盖率固定 6 个测试文件并发，Cargo 构建固定 3 个任务，覆盖率编译固定 2 个任务。各构建作业记录实际 CPU、内存和有效并发配置。
+- `plan`、`quick` 和 `desktop` 使用 `ubuntu-24.04`。`frontend`、`native` 和 `package` 使用 `macos-26`。前端覆盖率固定 6 个测试文件并发，Cargo 构建固定 3 个任务，覆盖率编译固定 2 个任务。各构建作业记录实际 CPU、内存和有效并发配置。
 - 缓存恢复前，用 `native-coverage.py --prepare-cache` 为 CI 新建的空 target 目录写入标准 `CACHEDIR.TAG`；已有目录一律拒绝，不能给未知目录补标签后删除。原生额外初始化独立 coverage 目录；不改缓存路径或键，继续复用现有依赖。覆盖率清理的非零退出和工具吞掉退出码后输出的 warning 都必须阻止后续编译及放行。
 - 耗时步骤通过 macOS `/usr/bin/time -l` 将墙钟、CPU、峰值内存和 I/O 指标写入现有日志；原生另记录清理/编译/报告阶段及分组耗时。仅打包开启 Cargo fingerprint info，以定位重编译原因；不新增性能报告或上传产物。
 
@@ -65,7 +65,7 @@ python3 scripts/webkit-memory-smoke.py
 - 计划成功且选择全量路线后，`package` 与前端和原生检查分别排队，同时保留 `!cancelled()`。打包先用现有构建钩子准备前端和终端资源并生成隔离验收包，再以普通配置执行一次 `cargo test --doc`，随后用 `pnpm test:native-schema` 检查生成的权限 schema，并以普通配置执行一次 `cargo clippy --locked --all-targets -- -D warnings`。实际后台生命周期和签名归档继续使用此前生成的验收包。日常 `pnpm test` 同样包含权限检查，需要先生成 schema。上传的归档是本次 CI 的测试包，可以在前端或原生结果出来前生成。最终 `desktop` 门禁仍要求所选检查全部通过。
 - `desktop` 以 `always()` 运行轻量 checkout 和 Python 路线门禁，不执行构建/上传；长打包作业不得使用 `always()`。[GitHub 取消语义](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-cancellation)
 - 测试产物名包含 `github.run_attempt`，同一提交重跑时保留各次独立产物，避免不可变同名产物冲突；归档内部文件名和签名验收不变。
-- 原生和打包继续使用按 OS、架构、工具链、Cargo 锁文件/清单/config 及作业用途隔离的 `v3-lines` 缓存。打包使用 `package-v3-lines-docs` 保存普通 doctest 产物，并回退已有打包和前端缓存。原生保留当前缓存键。原生缓存完全未命中时，仅恢复与打包路径清单相同的普通编译缓存，优先复用包含 doctest 的打包键，其次是旧打包或前端键。不把工作流排版或每个提交 SHA 加入缓存身份，避免不相关 CI 修改使依赖缓存失效、每个提交重复保存大缓存。缓存仅保存依赖和编译输出。覆盖率工具下载上游 `cargo-llvm-cov 0.9.1` ARM64 归档，校验仓库固定的 SHA-256 后解包，并校验 Cargo 实际调用的工具路径和版本。下载失败时回退到同版本的锁定源码安装，校验失败时停止。覆盖率继续使用工具默认清理行为，缓存命中也必须实际执行测试。
+- 原生和打包继续使用按 OS、架构、工具链、Cargo 锁文件/清单/config 及作业用途隔离的 `v3-lines` 缓存。打包使用 `package-v3-lines-clippy` 保存普通 doctest 和 Clippy 的编译产物，优先回退到已有 `package-v3-lines-docs`，再回退到更早的打包和前端缓存。原生保留当前缓存键。原生缓存完全未命中时，仅恢复与打包路径清单相同的普通编译缓存，优先使用最新打包键。不把工作流排版或每个提交 SHA 加入缓存身份，避免不相关 CI 修改使依赖缓存失效、每个提交重复保存大缓存。缓存仅保存依赖和编译输出。覆盖率工具下载上游 `cargo-llvm-cov 0.9.1` ARM64 归档，校验仓库固定的 SHA-256 后解包，并校验 Cargo 实际调用的工具路径和版本。下载失败时回退到同版本的锁定源码安装，校验失败时停止。覆盖率继续使用工具默认清理行为，缓存命中也必须实际执行测试。
 - 工具/平台能力缺口在复核前注明。Windows 用例在 macOS 上不能视作运行通过；产品运行时的完整机器化 TDD 追溯未覆盖项不因 CI 优化而被改写为通过。
 
 ## 耗时对照
