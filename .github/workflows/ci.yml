@@ -146,20 +146,15 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/registry/src
             ~/.cargo/git/db
-            apps/desktop/src-tauri/target/debug/deps
-            apps/desktop/src-tauri/target/debug/build
-            apps/desktop/src-tauri/target/debug/.fingerprint
-            apps/desktop/src-tauri/target/debug/incremental
             apps/desktop/src-tauri/target/coverage/debug/deps
             apps/desktop/src-tauri/target/coverage/debug/build
             apps/desktop/src-tauri/target/coverage/debug/.fingerprint
             apps/desktop/src-tauri/target/coverage/debug/incremental
-          key: ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-native-v3-lines-docs-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock', 'apps/desktop/src-tauri/Cargo.toml', '.cargo/config.toml', 'apps/desktop/src-tauri/.cargo/config.toml') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-native-v3-lines-coverage-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock', 'apps/desktop/src-tauri/Cargo.toml', '.cargo/config.toml', 'apps/desktop/src-tauri/.cargo/config.toml') }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-native-v3-lines-docs-
-            ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-native-v3-lines-
-      # Cache versions include the paths. Restore ordinary outputs with the package path set.
-      - name: Restore compatible ordinary Rust cache
+            ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-native-v3-lines-coverage-
+      # Cache versions include paths. Use the old path set only to seed a missing coverage cache.
+      - name: Restore legacy combined Rust cache
         if: steps.native-cache.outputs.cache-hit == ''
         uses: actions/cache/restore@v4
         with:
@@ -172,13 +167,14 @@ jobs:
             apps/desktop/src-tauri/target/debug/build
             apps/desktop/src-tauri/target/debug/.fingerprint
             apps/desktop/src-tauri/target/debug/incremental
-          key: ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-package-v3-lines-clippy-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock', 'apps/desktop/src-tauri/Cargo.toml', '.cargo/config.toml', 'apps/desktop/src-tauri/.cargo/config.toml') }}
+            apps/desktop/src-tauri/target/coverage/debug/deps
+            apps/desktop/src-tauri/target/coverage/debug/build
+            apps/desktop/src-tauri/target/coverage/debug/.fingerprint
+            apps/desktop/src-tauri/target/coverage/debug/incremental
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-native-v3-lines-docs-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock', 'apps/desktop/src-tauri/Cargo.toml', '.cargo/config.toml', 'apps/desktop/src-tauri/.cargo/config.toml') }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-package-v3-lines-clippy-
-            ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-package-v3-lines-docs-
-            ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-package-v3-lines-
-            ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-frontend-v3-lines-docs-
-            ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-frontend-v3-lines-
+            ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-native-v3-lines-docs-
+            ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-native-v3-lines-
       - name: Record runner capacity
         run: node -e "const os=require('node:os');console.log(JSON.stringify({cpus:os.cpus().length,parallelism:os.availableParallelism(),memoryBytes:os.totalmem(),cpuModel:os.cpus()[0]?.model,buildJobs:process.env.CARGO_BUILD_JOBS,worktreeTestThreads:1,remainingTestThreads:5,testProcesses:1}))"
       - name: Select native shell fixture environment

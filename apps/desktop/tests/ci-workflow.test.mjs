@@ -220,7 +220,7 @@ test('Rust caches follow build inputs and avoid saving the same dependencies for
   assert.match(key,/runner\.os/);assert.match(key,/runner\.arch/);assert.match(key,/1\.98\.1/);
   assert.match(key,/-v3-lines-/);assert.match(key,/Cargo.lock/);assert.match(key,/Cargo.toml/);assert.match(key,/config.toml/);
   assert.doesNotMatch(key,/github.sha|workflows\/ci.yml/);
-  assert.match(cache,/target\/debug\/deps/);assert.doesNotMatch(cache,/path:.*\.cargo\s*$/m);
+  assert.doesNotMatch(cache,/path:.*\.cargo\s*$/m);
   assert.ok(cache.includes(`\${{ runner.os }}-\${{ runner.arch }}-rust-1.98.1-${name}-v3-lines-`),'restore previously validated dependency outputs, then let Cargo check fingerprints');
  }
 });
@@ -251,27 +251,36 @@ test('CI fixes standard runner and test concurrency without changing the package
 });
 
 test('package can save Clippy and doctest outputs while reusing older package caches',()=>{
- const native=ciJob('native');
- assert.match(native,/key: .*native-v3-lines-docs-/);
- assert.match(native,/restore-keys: \|\n\s+.*native-v3-lines-docs-\n\s+.*native-v3-lines-\n/);
  const packaged=ciJob('package');
+ assert.match(packaged,/target\/debug\/deps/);
+ assert.doesNotMatch(packaged,/target\/coverage\/debug/);
  assert.match(packaged,/key: .*package-v3-lines-clippy-/);
  assert.match(packaged,/restore-keys: \|\n\s+.*package-v3-lines-clippy-\n\s+.*package-v3-lines-docs-\n\s+.*package-v3-lines-\n/);
 });
 
-test('a total native cache miss restores only version-compatible ordinary build paths',()=>{
- const native=ciJob('native'),packaged=ciJob('package');
+test('native restores only coverage outputs on a hit and can migrate the previous combined cache after a total miss',()=>{
+ const native=ciJob('native');
  assert.match(native,/name: Restore Rust compilation cache\n        id: native-cache\n/);
- const fallback=native.split('      - name: Restore compatible ordinary Rust cache\n')[1]?.split('\n      - ',1)[0];
+ const primary=native.split('      - name: Restore Rust compilation cache\n')[1]?.split(/\n      [#-]/,1)[0];
+ const fallback=native.split('      - name: Restore legacy combined Rust cache\n')[1]?.split('\n      - ',1)[0];
+ assert.ok(primary);
+ assert.match(primary,/uses: actions\/cache@v4/);
+ assert.match(primary,/key: .*native-v3-lines-coverage-/);
+ assert.match(primary,/restore-keys: \|\n\s+.*native-v3-lines-coverage-\s*$/);
+ assert.doesNotMatch(primary,/target\/debug\//);
  assert.ok(fallback);
  assert.match(fallback,/if: steps\.native-cache\.outputs\.cache-hit == ''/);
  assert.match(fallback,/uses: actions\/cache\/restore@v4/);
  const paths=/        with:\n          path: \|\n([\s\S]+?)          key:/;
- assert.equal(fallback.match(paths)?.[1],packaged.match(paths)?.[1]);
+ const legacyPaths=fallback.match(paths)?.[1];
+ assert.ok(legacyPaths);
+ assert.match(legacyPaths,/target\/debug\/deps/);
+ assert.equal(legacyPaths.replace(/^.*\/target\/debug\/.*\n/gm,''),primary.match(paths)?.[1]);
+ for(const directory of ['deps','build','.fingerprint','incremental'])assert.ok(primary.includes('/target/coverage/debug/'+directory));
  const key=/^          key: (.*)$/m;
- assert.match(fallback,/key: .*package-v3-lines-clippy-/);
- assert.equal(fallback.match(key)?.[1],packaged.match(key)?.[1]);
- assert.match(fallback,/.*frontend-v3-lines-docs-\n\s+.*frontend-v3-lines-/);
+ assert.equal(fallback.match(key)?.[1],primary.match(key)?.[1]?.replace('-v3-lines-coverage-','-v3-lines-docs-'));
+ assert.match(fallback,/restore-keys: \|\n\s+.*native-v3-lines-docs-\n\s+.*native-v3-lines-\s*$/);
+ assert.doesNotMatch(native,/package-v3-lines|frontend-v3-lines/);
 });
 
 test('native CI checks the pinned ARM64 coverage archive before exposing the tool',()=>{
