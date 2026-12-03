@@ -1,5 +1,7 @@
 // Author: Jeff.Liu.
 mod receipts;
+#[cfg(all(test, unix))]
+pub(crate) use receipts::with_receipt_fixture_budget;
 pub(super) use receipts::{
     discard_stopped, note_session_start, observe_boundary, read_frozen, starts_checkpoint,
     Boundary, Observation,

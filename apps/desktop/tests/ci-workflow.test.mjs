@@ -24,17 +24,29 @@ test('only CI lowers dev and test debug information while preserving line tables
  for(const profile of ['DEV','TEST'])assert.match(environment,new RegExp(`^  CARGO_PROFILE_${profile}_DEBUG: line-tables-only$`,'m'));
  assert.doesNotMatch(workflow,/CARGO_PROFILE_(?:DEV|TEST)_DEBUG: (?:0|false|none)|-C\s*debuginfo=0/);
 });
-test('CI generates native permission schemas before macOS frontend tests',()=>{
- const workflow=ciJob('frontend');
- const runtime=workflow.indexOf('- run: /usr/bin/time -l pnpm build:terminal');
- const schema=workflow.indexOf('run: /usr/bin/time -l cargo test --doc --manifest-path src-tauri/Cargo.toml --locked');
- const tests=workflow.indexOf('- run: /usr/bin/time -l pnpm test:coverage');
- assert.ok(runtime>=0&&schema>runtime&&tests>schema,'build runtime and native schema before frontend tests');
- assert.equal(workflow.match(/- run: \/usr\/bin\/time -l pnpm build:terminal\r?\n/g)?.length,1,'build the native fixture runtime once');
- assert.equal(workflow.match(/- run: \/usr\/bin\/time -l pnpm build:terminal --script-only --notice-mode developer\r?\n/g)?.length,1,'build the configured app script once');
- assert.ok(workflow.indexOf('- run: /usr/bin/time -l pnpm build:terminal --script-only')<schema,'script resources must exist before native schema generation');
- const step=workflow.slice(workflow.lastIndexOf('\n      -',schema),workflow.indexOf('\n      -',schema+1));
- assert.doesNotMatch(step,/\bif:/,'all CI platforms need their native schema');
+test('frontend detects build and WebKit regressions before coverage without compiling Rust',()=>{
+ const frontend=ciJob('frontend');
+ const build=frontend.indexOf('- run: /usr/bin/time -l pnpm build\n');
+ const smoke=frontend.indexOf('python3 ../../scripts/webkit-memory-smoke.py');
+ const coverage=frontend.indexOf('pnpm test:coverage');
+ assert.ok(build>=0&&smoke>build&&coverage>smoke);
+ assert.doesNotMatch(frontend,/\b(?:cargo|rust-toolchain)\b|test:native-schema/);
+});
+test('native permission proof uses the freshly generated schema and still runs in the default local suite',()=>{
+ const native=ciJob('native');
+ const packaged=ciJob('package');
+ const build=packaged.indexOf('pnpm tauri build');
+ const ordinary=packaged.indexOf('unset TAURI_CONFIG');
+ const doc=packaged.indexOf('cargo test --doc --manifest-path src-tauri/Cargo.toml --locked -- --test-threads=2');
+ const proof=packaged.indexOf('pnpm test:native-schema');
+ const lifecycle=packaged.indexOf('background-platform-smoke.py --desktop');
+ assert.ok(build>=0&&ordinary>build&&doc>ordinary&&proof>doc&&lifecycle>proof);
+ assert.doesNotMatch(native,/cargo test --doc|pnpm test:native-schema/);
+ const config=JSON.parse(readFileSync(new URL('apps/desktop/package.json',root),'utf8'));
+ assert.ok(config.scripts.test.includes('tests/native/*.test.mjs'));
+ assert.equal(config.scripts['test:native-schema'],'node --test tests/native/*.test.mjs');
+ assert.doesNotMatch(config.scripts['test:coverage'],/tests\/native|tests\/\*\*/);
+ assert.match(readFileSync(new URL('apps/desktop/tests/native/permissions.test.mjs',root),'utf8'),/gen\/schemas\/desktop-schema\.json/);
 });
 test('Windows checkout keeps inspected Rust source LF and upstream notice bytes unconverted',()=>{
  const result=execFileSync('git',['check-attr','text','eol','--','apps/desktop/src-tauri/src/system_entry.rs','apps/desktop/src-tauri/src/lib.rs','scripts/third-party-notices/bodies/fixture'],{cwd:root,encoding:'utf8'});
@@ -53,10 +65,15 @@ test('CI pins a supported Python before checksum-bound runtime preparation',()=>
  }
 });
 
-test('CI uses the validated Rust toolchain while retaining strict platform linting',()=>{
+test('CI runs strict ordinary Rust linting once in parallel packaging after resources are ready',()=>{
  const workflow=readFileSync(new URL('.github/workflows/ci.yml',root),'utf8');
- assert.match(workflow,/uses: dtolnay\/rust-toolchain@1\.98\.1/);
- assert.match(workflow,/cargo clippy --manifest-path src-tauri\/Cargo.toml --all-targets -- -D warnings/);
+ const packaged=ciJob('package');
+ assert.match(packaged,/uses: dtolnay\/rust-toolchain@1\.98\.1\n\s+with:\n\s+components: [^\n]*\bclippy\b/);
+ const lint=packaged.search(/run: \|\n[ ]+unset TAURI_CONFIG\n[ ]+\/usr\/bin\/time -l cargo clippy --manifest-path src-tauri\/Cargo.toml --locked --all-targets -- -D warnings\n/);
+ const build=packaged.indexOf('pnpm tauri build');
+ const lifecycle=packaged.indexOf('background-platform-smoke.py --desktop');
+ assert.ok(build>=0&&lint>build&&lifecycle>lint,'lint uses the bundle build resources in ordinary configuration and blocks lifecycle validation on failure');
+ assert.equal(workflow.match(/\bcargo clippy\b/g)?.length,1);
  assert.doesNotMatch(workflow,/RUSTFLAGS:.*allow|clippy.*-A /);
 });
 
@@ -70,17 +87,27 @@ test('MSVC test executables receive the same Common Controls v6 manifest as the 
  assert.match(xml,/Microsoft\.Windows\.Common-Controls/);assert.match(xml,/version="6\.0\.0\.0"/);
 });
 
-test('CI supports macOS only while retaining coverage and package lifecycle checks',()=>{
+test('portable planning, quick fixtures and gate use Ubuntu while desktop checks stay on macOS',()=>{
  const workflow=readFileSync(new URL('.github/workflows/ci.yml',root),'utf8');
- assert.match(workflow,/runs-on: macos-26/);
- assert.doesNotMatch(workflow,/ubuntu-|windows-latest|matrix\.|apt-get|xvfb|--bundles nsis|--bundles deb/);
+ for(const name of ['plan','linux-pty','desktop'])assert.match(ciJob(name),/^    runs-on: ubuntu-24\.04$/m);
+ for(const name of ['frontend','native','package'])assert.match(ciJob(name),/^    runs-on: macos-26$/m);
+ assert.doesNotMatch(workflow,/windows-latest|matrix\.|apt-get|xvfb|--bundles nsis|--bundles deb/);
  for(const command of ['pnpm test:coverage','python3 ../../scripts/native-coverage.py','--bundles app','background-platform-smoke.py --desktop','codesign --force --deep'])assert.ok(workflow.includes(command),command);
 });
-test('CI runs PRs once and cancels superseded checks',()=>{
- const workflow=readFileSync(new URL('.github/workflows/ci.yml',root),'utf8').replace(/\r\n/g,'\n');
- assert.match(workflow,/on:\n  push:\n    branches: \[main\]\n  pull_request:/);
- assert.match(workflow,/concurrency:[\s\S]*group:.*github\.event\.pull_request\.number.*github\.ref/);
- assert.match(workflow,/cancel-in-progress: true/);
+test('only readiness starts the final gate and draft pushes use a distinct static workflow',()=>{
+ const final=readFileSync(new URL('.github/workflows/ci.yml',root),'utf8');
+ assert.match(final,/on:\n  pull_request:\n    branches: \[main\]\n    types: \[ready_for_review\]/);
+ assert.doesNotMatch(final,/^  (?:push|workflow_dispatch):/m);
+ assert.match(final,/^run-name:.*pull_request\.number.*base\.sha.*head\.sha/m);
+ assert.match(final,/group:.*pull_request\.number.*base\.sha.*head\.sha/);
+ assert.match(final,/cancel-in-progress: false/);
+ const preview=readFileSync(new URL('.github/workflows/ci-preview.yml',root),'utf8');
+ assert.match(preview,/types: \[opened, synchronize, reopened\]/);
+ assert.match(preview,/cancel-in-progress: true/);
+ assert.match(preview,/^  desktop-preview:\n    runs-on: ubuntu-24\.04$/m);
+ assert.match(preview,/git diff --check/);
+ assert.match(preview,/pnpm exec tsc --noEmit/);
+ assert.doesNotMatch(preview,/^  desktop:|unittest|cargo test|pnpm test|node --test|macos-26|tauri build/m);
 });
 
 test('native CI gives cold builds enough time and selects the Zsh fixture environment',()=>{const workflow=readFileSync(new URL('.github/workflows/ci.yml',root),'utf8');assert.match(workflow,/timeout-minutes: 45/);assert.match(workflow,/SHELL=\/bin\/zsh/);});
@@ -110,51 +137,64 @@ test('impact selection covers the complete PR and full jobs depend on the plan',
  assert.ok(plan.includes('BASE_SHA: ${{ github.event.pull_request.base.sha }}'));
  assert.ok(plan.includes('HEAD_SHA: ${{ github.event.pull_request.head.sha }}'));
  assert.ok(plan.includes('EVENT_NAME: ${{ github.event_name }}'));
- assert.match(plan,/python3 -m unittest scripts.test_ci_impact -v/);
+ assert.match(plan,/EVENT_ACTION: \$\{\{ github\.event\.action \}\}/);
+ assert.match(plan,/GH_TOKEN: \$\{\{ github\.token \}\}/);
+ assert.doesNotMatch(plan,/unittest/);
  assert.match(plan,/python3 scripts\/ci_impact.py plan/);
  for(const name of ['frontend','native']){
   const job=ciJob(name);assert.match(job,/needs: \[plan\]/);
   assert.ok(job.includes("if: ${{ needs.plan.outputs.route == 'full' }}"));
  }
 });
-test('quick checks use only mapped fixtures and never bootstrap native builds or GUI',()=>{
- const quick=ciJob('quick');
- assert.match(quick,/needs: \[plan\]/);
- assert.ok(quick.includes("needs.plan.outputs.route == 'quick' || needs.plan.outputs.exercise_quick == 'true'"));
- assert.match(quick,/pnpm install --frozen-lockfile/);
- assert.doesNotMatch(quick,/pnpm build|build:terminal/);
- assert.match(quick,/python3 -m unittest scripts.test_loopback_fixtures scripts.test_terminal_latency_probe -v/);
- assert.doesNotMatch(quick,/cargo|rust-toolchain|swiftc|webkit-memory-smoke.py|background-platform-smoke|memory-self-smoke.py|upload-artifact/);
+test('Python suites run once on macOS and only the Linux-specific PTY contract repeats on Ubuntu',()=>{
+ const workflow=readFileSync(new URL('.github/workflows/ci.yml',root),'utf8');
+ const frontend=ciJob('frontend');
+ const pty=ciJob('linux-pty');
+ const caseName='test_t06_large_paste_marker_survives_actual_production_alternate_projection';
+ const fixture=readFileSync(new URL('scripts/test_terminal_latency_probe.py',root),'utf8');
+ assert.ok(fixture.includes('@unittest.skipUnless(sys.platform in {"darwin", "linux"}, "T06 native PTY fixture")\n    def '+caseName));
+ assert.match(pty,/needs: \[plan\]/);
+ assert.ok(pty.includes("if: ${{ needs.plan.outputs.route == 'full' }}"));
+ assert.ok(pty.includes('python3 -m scripts.ci_python_suite scripts.test_terminal_latency_probe.LatencyTests.'+caseName));
+ assert.match(pty,/pnpm install --frozen-lockfile/);
+ assert.doesNotMatch(pty,/pnpm build|cargo|swiftc|webkit-memory-smoke|background-platform-smoke|upload-artifact/);
+ const audit=frontend.indexOf('python3 -m scripts.ci_python_suite\n');
+ assert.ok(audit>frontend.indexOf('pnpm build\n')&&frontend.indexOf('pnpm test:coverage')>audit);
+ assert.equal(workflow.match(/python3 -m scripts\.ci_python_suite/g)?.length,2);
+ assert.doesNotMatch(workflow,/python3 -m unittest/);
 });
-test('desktop always validates the selected route and all corresponding job results',()=>{
+test('desktop validates the selected route, previous proof and every corresponding job result',()=>{
  const gate=ciJob('desktop');
- assert.match(gate,/needs: \[plan, quick, frontend, native, package\]/);
+ assert.match(gate,/needs: \[plan, linux-pty, frontend, native, package\]/);
  assert.match(gate,/if: \$\{\{ always\(\) \}\}/);
  assert.match(gate,/python3 scripts\/ci_impact.py gate/);
- for(const name of ['plan','quick','frontend','native','package'])assert.ok(gate.includes(`${name.toUpperCase()}_RESULT: \${{ needs.${name}.result }}`));
+ for(const name of ['plan','linux-pty','frontend','native','package']){
+  assert.ok(gate.includes(`${name.toUpperCase().replace('-','_')}_RESULT: \${{ needs.${name}.result }}`));
+  assert.doesNotMatch(ciJob(name),/continue-on-error: true/);
+ }
  assert.ok(gate.includes('ROUTE: ${{ needs.plan.outputs.route }}'));
- assert.ok(gate.includes('EXERCISE_QUICK: ${{ needs.plan.outputs.exercise_quick }}'));
- for(const name of ['plan','quick','frontend','native','package','desktop'])assert.doesNotMatch(ciJob(name),/continue-on-error: true/);
+ assert.ok(gate.includes('PREVIOUS_RUN: ${{ needs.plan.outputs.previous_run }}'));
+ assert.doesNotMatch(gate,/continue-on-error: true/);
  assert.ok(ciJob('package').includes('name: yam-test-package-macos-${{ github.run_attempt }}'));
 });
-test('native coverage runs the full suite once with ordinary cfg semantics and preserves normal linting',()=>{
+test('native coverage runs the full suite once with ordinary cfg semantics',()=>{
  const native=ciJob('native');
  assert.equal(native.match(/run: \/usr\/bin\/time -l python3 ..\/..\/scripts\/native-coverage.py/g)?.length,1);
- assert.match(ciJob('plan'),/python3 -m unittest scripts.test_native_coverage -v/);
- assert.doesNotMatch(native,/run: (?:\/usr\/bin\/time -l )?cargo test|--no-run|--no-clean|--ignore-filename-regex|--exclude|--lib\b|--test-name-pattern/);
- assert.match(native,/cargo clippy --manifest-path src-tauri\/Cargo.toml --all-targets -- -D warnings/);
- const frontend=ciJob('frontend'),packaged=ciJob('package');
- assert.match(frontend,/cargo test --doc --manifest-path src-tauri\/Cargo.toml --locked -- --test-threads=2/);
- assert.doesNotMatch(frontend,/cargo check --manifest-path/,'doctests also generate schemas and reusable ordinary code');
- assert.doesNotMatch(packaged,/cargo test --doc/,'ordinary doctests must run once before the package gate');
+ assert.match(ciJob('frontend'),/python3 -m scripts.ci_python_suite/);
+ assert.doesNotMatch(native,/run: (?:\/usr\/bin\/time -l )?cargo test\b(?! --doc\b)|--no-run|--no-clean|--ignore-filename-regex|--exclude|--lib\b|--test-name-pattern/);
+ assert.doesNotMatch(native,/\bcargo clippy\b|^\s+components:.*\bclippy\b/m);
+ const workflow=readFileSync(new URL('.github/workflows/ci.yml',root),'utf8');
+ assert.equal(workflow.match(/cargo test --doc\b/g)?.length,1,'ordinary doctests must run once before the package gate');
+ const format=native.indexOf('cargo fmt --manifest-path');
+ assert.ok(format>=0&&format<native.indexOf('pnpm install --frozen-lockfile'));
 });
-test('both CI workers prepare native resources and cache only reusable compilation outputs',()=>{
+test('both CI workers prepare terminal resources before verification',()=>{
  for(const name of ['frontend','native']){
   const job=ciJob(name);
   for(const command of ['pnpm install --frozen-lockfile','pnpm build:terminal','pnpm build:terminal --script-only --notice-mode developer'])assert.ok(job.includes(command),`${name}: ${command}`);
-  assert.ok(job.indexOf('pnpm build:terminal --script-only')<job.indexOf(name==='frontend'?'cargo test --doc':'cargo fmt'));
-  assert.match(job,/actions\/cache@v4/);assert.match(job,/runner.os/);assert.match(job,/runner.arch/);assert.match(job,/1.98.1/);assert.match(job,/Cargo.lock/);assert.match(job,/-v3-lines-/);
-  assert.match(job,/target\/debug\/deps/);assert.doesNotMatch(job,/path:.*\.cargo\s*$/m);
+  assert.equal(job.match(/- run: \/usr\/bin\/time -l pnpm build:terminal\r?\n/g)?.length,1);
+  assert.equal(job.match(/- run: \/usr\/bin\/time -l pnpm build:terminal --script-only --notice-mode developer\r?\n/g)?.length,1);
+  assert.ok(job.indexOf('pnpm build:terminal --script-only')<job.indexOf(name==='frontend'?'pnpm build\n':'python3 ../../scripts/native-coverage.py\n'));
  }
  const native=ciJob('native');
  assert.match(native,/target\/coverage\/debug\/deps/);
@@ -163,11 +203,16 @@ test('both CI workers prepare native resources and cache only reusable compilati
  assert.ok(native.includes('test "$(cargo llvm-cov --version)" = "cargo-llvm-cov 0.9.1"'));
 });
 
-test('superseded packaging remains cancellable and the final desktop gate cannot mask its result',()=>{
+test('full-route packaging queues after the plan independently of tests and remains cancellable',()=>{
  const packaged=ciJob('package'),gate=ciJob('desktop');
- assert.match(packaged,/needs: \[plan, frontend, native\]/);
- assert.ok(packaged.includes("!cancelled() && needs.plan.result == 'success' && needs.plan.outputs.route == 'full' && needs.frontend.result == 'success' && needs.native.result == 'success'"));
- assert.doesNotMatch(packaged,/always\(\)/);
+ assert.match(packaged,/^    needs: \[plan\]$/m);
+ assert.ok(packaged.includes("!cancelled() && needs.plan.result == 'success' && needs.plan.outputs.route == 'full'"));
+ assert.doesNotMatch(packaged,/always\(\)|needs\.(?:frontend|native)\./);
+ const build=packaged.indexOf('pnpm tauri build');
+ const verify=packaged.indexOf('background-platform-smoke.py --desktop');
+ const sign=packaged.indexOf('codesign --force --deep');
+ const upload=packaged.indexOf('uses: actions/upload-artifact@v4');
+ assert.ok(build>=0&&verify>build&&sign>verify&&upload>sign);
  assert.match(gate,/PACKAGE_RESULT: \$\{\{ needs.package.result \}\}/);
  assert.doesNotMatch(gate,/pnpm|cargo|upload-artifact/,'the always-running gate must remain short');
  assert.match(gate,/timeout-minutes: 2/);
@@ -177,46 +222,95 @@ test('native self-sampling stays beside the freshly executed coverage test binar
  assert.doesNotMatch(frontend,/memory-self-smoke.py/);
  assert.ok(native.indexOf('memory-self-smoke.py')>native.indexOf('python3 ../../scripts/native-coverage.py'));
  assert.match(native,/^    env:\n      CARGO_LLVM_COV_TARGET_DIR:.*target\/coverage/m);
- assert.match(frontend,/scripts.test_memory_self_smoke/,'fixture selection must be tested without starting an application');
+ assert.match(frontend,/python3 -m scripts.ci_python_suite/,'the checked Python suite includes self-sampler selection');
 });
 
 test('Rust caches follow build inputs and avoid saving the same dependencies for every commit',()=>{
- for(const name of ['frontend','native','package']){
+ for(const name of ['native','package']){
   const job=ciJob(name),cache=job.slice(job.indexOf('      - name: Restore Rust compilation cache'),job.indexOf('      - name: Select native shell'));
   const key=cache.match(/^\s+key: (.*)$/m)?.[1];assert.ok(key);
+  assert.match(key,/runner\.os/);assert.match(key,/runner\.arch/);assert.match(key,/1\.98\.1/);
   assert.match(key,/-v3-lines-/);assert.match(key,/Cargo.lock/);assert.match(key,/Cargo.toml/);assert.match(key,/config.toml/);
   assert.doesNotMatch(key,/github.sha|workflows\/ci.yml/);
+  assert.doesNotMatch(cache,/path:.*\.cargo\s*$/m);
   assert.ok(cache.includes(`\${{ runner.os }}-\${{ runner.arch }}-rust-1.98.1-${name}-v3-lines-`),'restore previously validated dependency outputs, then let Cargo check fingerprints');
  }
-});
-test('frontend saves its new ordinary code outputs while reusing the previous cache',()=>{
- const frontend=ciJob('frontend');
- assert.match(frontend,/key: .*frontend-v3-lines-docs-/);
- assert.match(frontend,/restore-keys: \|\n\s+.*frontend-v3-lines-docs-\n\s+.*frontend-v3-lines-\n/);
 });
 
 
 test('CI fixes standard runner and test concurrency without changing the package gate',()=>{
  const workflow=readFileSync(new URL('.github/workflows/ci.yml',root),'utf8');
- assert.equal(workflow.match(/runs-on: macos-26$/gm)?.length,6);
  assert.doesNotMatch(workflow,/runs-on: macos-latest|xlarge/);
  assert.match(workflow,/^  CARGO_BUILD_JOBS: 3$/m);
  assert.match(ciJob('native'),/CARGO_BUILD_JOBS: 2/);
  const config=JSON.parse(readFileSync(new URL('apps/desktop/package.json',root),'utf8'));
  assert.match(config.scripts['test:coverage'],/--test-concurrency=6\b/);
  assert.match(ciJob('frontend'),/testConcurrency:6/);
- assert.match(ciJob('native'),/worktreeTestThreads:1,remainingTestThreads:5,testProcesses:2/);
+ assert.match(ciJob('native'),/worktreeTestThreads:1,remainingTestThreads:5,testProcesses:1/);
  assert.doesNotMatch(ciJob('package'),/testConcurrency:/);
  for(const name of ['frontend','native','package']){
   const job=ciJob(name);
-  assert.ok(job.indexOf('--prepare-cache src-tauri/target')<job.indexOf('uses: actions/cache@v4'));
-  assert.match(job,/cpuModel/);assert.match(job,/buildJobs/);
+  assert.match(job,/cpuModel/);
+ }
+ for(const name of ['native','package']){
+  const job=ciJob(name),prepare=job.indexOf('--prepare-cache src-tauri/target');
+  assert.ok(prepare>=0&&prepare<job.indexOf('uses: actions/cache@v4'));
+  assert.match(job,/buildJobs/);
  }
  assert.match(ciJob('native'),/--prepare-cache src-tauri\/target src-tauri\/target\/coverage/);
  for(const command of ['pnpm test:coverage','cargo clippy','cargo test --doc','pnpm tauri build'])assert.ok(workflow.includes('/usr/bin/time -l '+command),command);
  assert.match(ciJob('package'),/CARGO_LOG: cargo::core::compiler::fingerprint=info/);
 });
 
+test('package can save Clippy and doctest outputs while reusing older package caches',()=>{
+ const packaged=ciJob('package');
+ assert.match(packaged,/target\/debug\/deps/);
+ assert.doesNotMatch(packaged,/target\/coverage\/debug/);
+ assert.match(packaged,/key: .*package-v3-lines-clippy-/);
+ assert.match(packaged,/restore-keys: \|\n\s+.*package-v3-lines-clippy-\n\s+.*package-v3-lines-docs-\n\s+.*package-v3-lines-\n/);
+});
+
+test('native restores only coverage outputs on a hit and can migrate the previous combined cache after a total miss',()=>{
+ const native=ciJob('native');
+ assert.match(native,/name: Restore Rust compilation cache\n        id: native-cache\n/);
+ const primary=native.split('      - name: Restore Rust compilation cache\n')[1]?.split(/\n      [#-]/,1)[0];
+ const fallback=native.split('      - name: Restore legacy combined Rust cache\n')[1]?.split('\n      - ',1)[0];
+ assert.ok(primary);
+ assert.match(primary,/uses: actions\/cache@v4/);
+ assert.match(primary,/key: .*native-v3-lines-coverage-/);
+ assert.match(primary,/restore-keys: \|\n\s+.*native-v3-lines-coverage-\s*$/);
+ assert.doesNotMatch(primary,/target\/debug\//);
+ assert.ok(fallback);
+ assert.match(fallback,/if: steps\.native-cache\.outputs\.cache-hit == ''/);
+ assert.match(fallback,/uses: actions\/cache\/restore@v4/);
+ const paths=/        with:\n          path: \|\n([\s\S]+?)          key:/;
+ const legacyPaths=fallback.match(paths)?.[1];
+ assert.ok(legacyPaths);
+ assert.match(legacyPaths,/target\/debug\/deps/);
+ assert.equal(legacyPaths.replace(/^.*\/target\/debug\/.*\n/gm,''),primary.match(paths)?.[1]);
+ for(const directory of ['deps','build','.fingerprint','incremental'])assert.ok(primary.includes('/target/coverage/debug/'+directory));
+ const key=/^          key: (.*)$/m;
+ assert.equal(fallback.match(key)?.[1],primary.match(key)?.[1]?.replace('-v3-lines-coverage-','-v3-lines-docs-'));
+ assert.match(fallback,/restore-keys: \|\n\s+.*native-v3-lines-docs-\n\s+.*native-v3-lines-\s*$/);
+ assert.doesNotMatch(native,/package-v3-lines|frontend-v3-lines/);
+});
+
+test('native CI checks the pinned ARM64 coverage archive before exposing the tool',()=>{
+ const native=ciJob('native');
+ const install=native.indexOf('name: Install verified coverage tool');
+ const verify=native.indexOf('name: Verify coverage tool version');
+ const run=native.indexOf('run: /usr/bin/time -l python3 ../../scripts/native-coverage.py');
+ assert.ok(install>=0&&verify>install&&run>verify);
+ const step=native.slice(install,verify);
+ assert.match(step,/releases\/download\/v0\.9\.1\/cargo-llvm-cov-aarch64-apple-darwin\.tar\.gz/);
+ assert.match(step,/7e821a6c90c0884f79f759f5d9be50799ade67bb82515186d922f26032ef43b8/);
+ const checksum=step.indexOf('shasum -a 256 --check');
+ const extract=step.indexOf('tar -xzf');
+ assert.ok(checksum>=0&&extract>checksum&&step.indexOf('>> "$GITHUB_PATH"')>extract);
+ assert.match(step,/if curl[\s\S]+; then\n[\s\S]+shasum -a 256 --check[\s\S]+\n          else\n[\s\S]+cargo install cargo-llvm-cov --version 0\.9\.1 --locked --root "\$install_root"\n          fi/);
+ assert.doesNotMatch(native,/path: ~\/\.cargo\/bin\/cargo-llvm-cov/);
+});
+
 test('CI pins the bundled Node runtime with network permission denial for calibration validators',()=>{
- for(const name of ['quick','frontend','native','package'])assert.match(ciJob(name),/node-version: ['"]26\.10\.0['"]/);
+ for(const name of ['linux-pty','frontend','native','package'])assert.match(ciJob(name),/node-version: ['"]26\.10\.0['"]/);
 });

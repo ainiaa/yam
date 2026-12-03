@@ -1,4 +1,4 @@
-"""Author: Jeff.Liu. Conservative CI routing for a fixed, tested fixture group."""
+"""Author: Jeff.Liu. Bind the final CI gate to an exact merge candidate."""
 import json
 import os
 from pathlib import Path
@@ -7,19 +7,14 @@ import subprocess
 import sys
 
 
-QUICK_PATHS = frozenset({
-    "apps/desktop/tests/fixtures/provider_api.py",
-    "scripts/terminal-latency-probe.py",
-    "scripts/test_loopback_fixtures.py",
-    "scripts/test_terminal_latency_probe.py",
-})
-CI_PATHS = frozenset({
-    ".github/workflows/ci.yml",
-    "scripts/ci_impact.py",
-    "scripts/test_ci_impact.py",
-    "apps/desktop/tests/ci-workflow.test.mjs",
+DOC_PATHS = frozenset({
+    "docs/M1-session-design.md",
+    "docs/M2-stability-design.md",
+    "docs/M3-notification-design.md",
+    "docs/M4-adapter-design.md",
 })
 ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW_PATH = ".github/workflows/ci.yml"
 
 
 def parse_changes(raw):
@@ -39,8 +34,8 @@ def parse_changes(raw):
 
 
 def classify(changes):
-    return "quick" if changes and all(
-        status == "M" and old == new and old in {"100644", "100755"} and path in QUICK_PATHS
+    return "docs" if changes and all(
+        status == "M" and old == new == "100644" and path in DOC_PATHS
         for status, old, new, path in changes
     ) else "full"
 
@@ -57,37 +52,85 @@ def read_changes(base, head, root):
 
 
 def plan(event, base, head, root=ROOT):
-    fallback = {"route": "full", "exercise_quick": "false"}
+    fallback = {"route": "full", "previous_run": ""}
     if event != "pull_request" or not all(re.fullmatch(r"[0-9a-f]{40}", ref) for ref in [base, head]):
         return fallback
     try:
         changes = read_changes(base, head, root)
     except (OSError, ValueError, subprocess.SubprocessError):
         return fallback
-    return {"route": classify(changes),
-            "exercise_quick": "true" if any(path in CI_PATHS for _, _, _, path in changes) else "false"}
+    return {"route": classify(changes), "previous_run": ""}
 
 
-def admit(route, exercise, planned, quick, frontend, native, package):
+def merge_parents(root):
+    return subprocess.run(["git", "rev-list", "--parents", "-n", "1", "HEAD"], cwd=root,
+                          check=True, capture_output=True, text=True, timeout=15).stdout.split()
+
+
+def successful_candidate_run(runs, title, head, current_run):
+    for run in runs:
+        run_id = run.get("id")
+        if (type(run_id) is int and run_id > 0 and run_id != current_run
+                and run.get("path") == WORKFLOW_PATH and run.get("event") == "pull_request"
+                and run.get("head_sha") == head and run.get("display_title") == title
+                and run.get("status") == "completed" and run.get("conclusion") == "success"):
+            return str(run_id)
+    return ""
+
+
+def lookup_candidate(repository, title, head, current_run):
+    response = subprocess.run([
+        "gh", "api", "--method", "GET", "--paginate", "--slurp",
+        f"repos/{repository}/actions/workflows/ci.yml/runs", "-f", "event=pull_request",
+        "-f", "status=success", "-f", f"head_sha={head}", "-F", "per_page=100",
+    ], check=True, capture_output=True, text=True, timeout=20)
+    pages = json.loads(response.stdout)
+    if not pages or any(not isinstance(page.get("workflow_runs"), list) for page in pages):
+        raise ValueError("GitHub returned no usable prior-run inventory")
+    return successful_candidate_run((run for page in pages for run in page["workflow_runs"]),
+                                    title, head, current_run)
+
+
+def final_plan(env, root=ROOT):
+    if (env.get("EVENT_NAME"), env.get("EVENT_ACTION")) != ("pull_request", "ready_for_review"):
+        raise ValueError("Final verification requires the PR ready-for-review event")
+    base, head, merge = (env.get(key, "") for key in ("BASE_SHA", "HEAD_SHA", "GITHUB_SHA"))
+    if (not all(re.fullmatch(r"[0-9a-f]{40}", ref) for ref in (base, head, merge))
+            or merge_parents(root) != [merge, base, head]):
+        raise ValueError("Checkout does not match the final PR merge candidate")
+    number, run_id = env.get("PR_NUMBER", ""), env.get("GITHUB_RUN_ID", "")
+    if not all(re.fullmatch(r"[1-9][0-9]*", value) for value in (number, run_id)):
+        raise ValueError("Final verification requires a PR and workflow run number")
+    title = f"Desktop final #{number} {base} {head}"
+    previous = lookup_candidate(env["GITHUB_REPOSITORY"], title, head, int(run_id))
+    if previous:
+        return {"route": "reused", "previous_run": previous}
+    # The base is a verified parent, so the diff here covers the actual merged tree.
+    return plan("pull_request", base, merge, root)
+
+
+def admit(route, previous_run, planned, pty, frontend, native, package):
     if planned != "success":
         return False
-    if (route, exercise) == ("quick", "false"):
-        return quick == "success" and (frontend, native, package) == ("skipped",) * 3
-    if route == "full" and (frontend, native, package) == ("success",) * 3:
-        return (exercise == "false" and quick == "skipped") or (exercise == "true" and quick == "success")
-    return False
+    results = (pty, frontend, native, package)
+    if route == "reused":
+        return re.fullmatch(r"[1-9][0-9]*", previous_run) is not None and results == ("skipped",) * 4
+    if previous_run:
+        return False
+    return ((route == "docs" and results == ("skipped",) * 4)
+            or (route == "full" and results == ("success",) * 4))
 
 
 def main():
     if sys.argv[1:] == ["plan"]:
-        selected = plan(os.environ.get("EVENT_NAME", ""), os.environ.get("BASE_SHA", ""), os.environ.get("HEAD_SHA", ""))
+        selected = final_plan(os.environ)
         print(json.dumps(selected, sort_keys=True))
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
             for name, value in selected.items():
                 output.write(name + "=" + value + "\n")
         return 0
     if sys.argv[1:] == ["gate"]:
-        keys = ["ROUTE", "EXERCISE_QUICK", "PLAN_RESULT", "QUICK_RESULT", "FRONTEND_RESULT", "NATIVE_RESULT", "PACKAGE_RESULT"]
+        keys = ["ROUTE", "PREVIOUS_RUN", "PLAN_RESULT", "LINUX_PTY_RESULT", "FRONTEND_RESULT", "NATIVE_RESULT", "PACKAGE_RESULT"]
         allowed = admit(*(os.environ.get(key, "") for key in keys))
         print("selected CI route passed" if allowed else "selected CI route did not pass")
         return 0 if allowed else 1

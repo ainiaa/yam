@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Author: Jeff.Liu. Compile once, isolate test groups, then enforce merged coverage."""
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -121,11 +121,12 @@ def run_groups(groups, env, timeout=600, *, cwd=None):
                 with lock:
                     active.remove(process)
 
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        futures = [executor.submit(worker, group) for group in groups]
+    # A separate worker registers the process even if the supervisor is interrupted during startup.
+    with ThreadPoolExecutor(max_workers=1) as executor:
         try:
-            for future in as_completed(futures):
-                future.result()
+            # Git worktree deadlines need an execution window without the other native tests.
+            for group in groups:
+                executor.submit(worker, group).result()
         finally:
             with lock:
                 stopped.set()
@@ -163,7 +164,7 @@ def run(manifest):
 
     env.update(parse_environment(cargo(["llvm-cov", "show-env", "--no-cfg-coverage"], capture=True)))
     if "%p" not in env.get("LLVM_PROFILE_FILE", ""):
-        raise ValueError("Parallel coverage profiles must contain a process ID")
+        raise ValueError("Coverage profiles must contain a process ID")
     cargo(["llvm-cov", "clean", "--workspace", "--locked", "--color", "never"])
     binaries = test_binaries(cargo(["test", "--no-run", "--locked", "--message-format=json"], capture=True))
     listing_env = dict(env, LLVM_PROFILE_FILE=os.devnull)

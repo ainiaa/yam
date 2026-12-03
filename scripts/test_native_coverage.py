@@ -1,13 +1,15 @@
-"""Author: Jeff.Liu. Parallel coverage must preserve the complete test gate."""
+"""Author: Jeff.Liu. Isolated coverage groups must preserve the complete test gate."""
 import contextlib
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -65,22 +67,23 @@ class NativeCoverageTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 coverage.audit_results(expected, bad)
 
-    def test_workers_overlap_and_remove_their_private_temporary_directories(self):
+    def test_worktree_finishes_before_other_tests_and_groups_remove_private_directories(self):
         with tempfile.TemporaryDirectory() as directory:
             code = """import os,pathlib,time
-p=pathlib.Path(os.environ['BARRIER']);p.joinpath(NAME).touch()
-end=time.monotonic()+3
-while len(list(p.iterdir()))<2:
- if time.monotonic()>end:raise SystemExit(9)
- time.sleep(.01)
+p=pathlib.Path(os.environ['WORKTREE_DONE'])
+if NAME=='worktree':
+ time.sleep(.3)
+ p.touch()
+else:
+ assert p.exists(), 'other tests must not compete with the worktree group'
 print('PRIVATE_TMP='+os.environ['TMPDIR'])
 print('test '+NAME+' ... ok')
 print('test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s')
 """
-            groups = [(name, [sys.executable, "-c", "NAME=" + repr(name) + "\n" + code], {name: False}) for name in ["a", "b"]]
+            groups = [(name, [sys.executable, "-c", "NAME=" + repr(name) + "\n" + code], {name: False}) for name in ["worktree", "remaining"]]
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
-                coverage.run_groups(groups, dict(os.environ, BARRIER=directory), timeout=5)
+                coverage.run_groups(groups, dict(os.environ, WORKTREE_DONE=str(Path(directory) / "done")), timeout=5)
             paths = [line.partition("=")[2] for line in output.getvalue().splitlines() if line.startswith("PRIVATE_TMP=")]
             self.assertEqual(len(set(paths)), 2)
             self.assertTrue(all(not Path(path).exists() for path in paths))
@@ -97,18 +100,43 @@ print('test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered ou
             with contextlib.redirect_stdout(io.StringIO()):
                 coverage.run_groups([("cwd", [sys.executable, "-c", code], {"cwd": False})], os.environ.copy(), cwd=package)
 
-    def test_peer_failure_cancels_the_running_worker(self):
+    def test_failure_does_not_start_the_next_group(self):
         with tempfile.TemporaryDirectory() as directory:
-            waiting = Path(directory) / "waiting"
-            delayed = Path(directory) / "must-not-survive"
-            wait_code = f"import pathlib,time;pathlib.Path({str(waiting)!r}).touch();time.sleep(1);pathlib.Path({str(delayed)!r}).touch();time.sleep(5)"
-            fail_code = f"import pathlib,time\np=pathlib.Path({str(waiting)!r})\nwhile not p.exists():time.sleep(.01)\nraise SystemExit(4)"
-            groups = [("waiting", [sys.executable, "-c", wait_code], {}), ("failure", [sys.executable, "-c", fail_code], {})]
+            started = Path(directory) / "started"
+            fail_code = "import time;time.sleep(.3);raise SystemExit(4)"
+            next_code = f"import pathlib;pathlib.Path({str(started)!r}).touch();print('test result: ok. 0 passed; 0 failed; 0 ignored;')"
+            groups = [("failure", [sys.executable, "-c", fail_code], {}), ("next", [sys.executable, "-c", next_code], {})]
             with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(subprocess.CalledProcessError):
                 coverage.run_groups(groups, os.environ.copy(), timeout=3)
-            self.assertTrue(waiting.exists())
-            # wait() confirms the sibling is gone before returning, not merely signalled.
-            self.assertFalse(delayed.exists())
+            self.assertFalse(started.exists())
+
+    def test_cancellation_during_start_reaps_the_process_and_removes_its_directory(self):
+        original_popen = subprocess.Popen
+        children = []
+
+        def start_then_interrupt(*args, **kwargs):
+            child = original_popen(*args, **kwargs)
+            children.append((child, Path(kwargs["env"]["TMPDIR"])))
+            os.kill(os.getpid(), signal.SIGINT)
+            time.sleep(.1)
+            return child
+
+        group = ("starting", [sys.executable, "-c", "import time; time.sleep(10)"], {})
+        try:
+            with mock.patch.object(coverage.subprocess, "Popen", side_effect=start_then_interrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    coverage.run_groups([group], os.environ.copy(), timeout=3)
+            child, directory = children[0]
+            self.assertIsNotNone(child.returncode)
+            self.assertFalse(directory.exists())
+        finally:
+            for child, _ in children:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                child.wait()
+                child.stdout.close()
 
     def test_cache_initialization_marks_only_new_owned_directories(self):
         with tempfile.TemporaryDirectory() as directory:

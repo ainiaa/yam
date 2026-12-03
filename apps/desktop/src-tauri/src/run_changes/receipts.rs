@@ -340,6 +340,29 @@ fn read_frozen_snapshot(
 // late samples no authority to describe a boundary that has already been acknowledged.
 const CAPTURE_WAIT: Duration = Duration::from_millis(150);
 
+#[cfg(all(test, unix))]
+std::thread_local! {
+    static FIXTURE_CAPTURE_WAIT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn with_receipt_fixture_budget<T>(observe: impl FnOnce(Instant) -> T) -> T {
+    struct Restore(Option<Duration>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FIXTURE_CAPTURE_WAIT.set(self.0);
+        }
+    }
+    let wait = Duration::from_secs(5);
+    let _restore = Restore(FIXTURE_CAPTURE_WAIT.replace(Some(wait)));
+    observe(Instant::now() + wait)
+}
+
+fn capture_deadline(now: Instant, sender_deadline: Option<Instant>, wait: Duration) -> Instant {
+    let owner_deadline = now + wait;
+    owner_deadline.min(sender_deadline.unwrap_or(owner_deadline))
+}
+
 #[cfg(unix)]
 fn capture_turn(
     root: &Path,
@@ -754,8 +777,10 @@ fn observe_boundary_with_workers(
         return;
     }
     let directory = history.root.join("run-baselines");
-    let deadline = (Instant::now() + CAPTURE_WAIT)
-        .min(sender_deadline.unwrap_or_else(|| Instant::now() + CAPTURE_WAIT));
+    let wait = CAPTURE_WAIT;
+    #[cfg(all(test, unix))]
+    let wait = FIXTURE_CAPTURE_WAIT.get().unwrap_or(wait);
+    let deadline = capture_deadline(Instant::now(), sender_deadline, wait);
     let stop = matches!(boundary, Boundary::Stop(_));
     let confirm_stop = matches!(boundary, Boundary::ConfirmStop(_));
     let receipt = match boundary {
@@ -1123,6 +1148,38 @@ fn observe_boundary_with_workers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_deadline_caps_the_owner_wait_and_honors_shorter_sender_deadlines() {
+        let now = Instant::now();
+        let owner_limit = now + Duration::from_millis(150);
+        let sender_limit = now + Duration::from_millis(40);
+        let expired = now - Duration::from_millis(1);
+        assert_eq!(capture_deadline(now, None, CAPTURE_WAIT), owner_limit);
+        assert_eq!(
+            capture_deadline(now, Some(now + Duration::from_millis(280)), CAPTURE_WAIT),
+            owner_limit
+        );
+        assert_eq!(
+            capture_deadline(now, Some(sender_limit), CAPTURE_WAIT),
+            sender_limit
+        );
+        assert_eq!(capture_deadline(now, Some(expired), CAPTURE_WAIT), expired);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn receipt_fixture_budget_is_restored_after_a_panic() {
+        let result = std::panic::catch_unwind(|| {
+            with_receipt_fixture_budget(|_| {
+                assert_eq!(FIXTURE_CAPTURE_WAIT.get(), Some(Duration::from_secs(5)));
+                panic!("fixture terminated");
+            });
+        });
+        assert!(result.is_err());
+        assert_eq!(FIXTURE_CAPTURE_WAIT.get(), None);
+    }
+
     #[test]
     fn saturated_round_workers_keep_start_completion_and_confirmation_diagnostics() {
         use std::sync::atomic::AtomicUsize;

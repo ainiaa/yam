@@ -1,11 +1,15 @@
-name: Desktop checks
+name: Desktop final verification
+run-name: 'Desktop final #${{ github.event.pull_request.number }} ${{ github.event.pull_request.base.sha }} ${{ github.event.pull_request.head.sha }}'
 on:
-  push:
-    branches: [main]
   pull_request:
+    branches: [main]
+    types: [ready_for_review]
+permissions:
+  actions: read
+  contents: read
 concurrency:
-  group: desktop-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: desktop-final-${{ github.event.pull_request.number }}-${{ github.event.pull_request.base.sha }}-${{ github.event.pull_request.head.sha }}
+  cancel-in-progress: false
 env:
   # Keep local debugging unchanged; CI retains file/line backtraces.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -14,10 +18,10 @@ env:
 jobs:
   plan:
     timeout-minutes: 5
-    runs-on: macos-26
+    runs-on: ubuntu-24.04
     outputs:
       route: ${{ steps.impact.outputs.route }}
-      exercise_quick: ${{ steps.impact.outputs.exercise_quick }}
+      previous_run: ${{ steps.impact.outputs.previous_run }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -25,21 +29,22 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python3 -m unittest scripts.test_ci_impact -v
-      - run: python3 -m unittest scripts.test_native_coverage -v
-      - name: Select checks from the complete PR diff
+      - name: Identify the final merge candidate and its required checks
         id: impact
         env:
           EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GH_TOKEN: ${{ github.token }}
         run: python3 scripts/ci_impact.py plan
 
-  quick:
+  linux-pty:
     needs: [plan]
-    if: ${{ needs.plan.outputs.route == 'quick' || needs.plan.outputs.exercise_quick == 'true' }}
+    if: ${{ needs.plan.outputs.route == 'full' }}
     timeout-minutes: 10
-    runs-on: macos-26
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -55,8 +60,8 @@ jobs:
           python-version: '3.12'
       - run: pnpm install --frozen-lockfile
         working-directory: apps/desktop
-      - name: Run mapped fixture and terminal checks without GUI
-        run: python3 -m unittest scripts.test_loopback_fixtures scripts.test_terminal_latency_probe -v
+      - name: Verify terminal projection through a Linux PTY
+        run: python3 -m scripts.ci_python_suite scripts.test_terminal_latency_probe.LatencyTests.test_t06_large_paste_marker_survives_actual_production_alternate_projection
 
   frontend:
     needs: [plan]
@@ -79,54 +84,21 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - uses: dtolnay/rust-toolchain@1.98.1
-        with:
-          components: rustfmt, clippy
-      # Seed tags before restore: legacy partial caches omit them. Keep cache
-      # paths/keys unchanged so this repair does not invalidate dependency caches.
-      - name: Initialize empty owned Rust cache directories
-        run: python3 ../../scripts/native-coverage.py --prepare-cache src-tauri/target
-      - name: Restore Rust compilation cache
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/registry/src
-            ~/.cargo/git/db
-            apps/desktop/src-tauri/target/debug/deps
-            apps/desktop/src-tauri/target/debug/build
-            apps/desktop/src-tauri/target/debug/.fingerprint
-            apps/desktop/src-tauri/target/debug/incremental
-          key: ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-frontend-v3-lines-docs-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock', 'apps/desktop/src-tauri/Cargo.toml', '.cargo/config.toml', 'apps/desktop/src-tauri/.cargo/config.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-frontend-v3-lines-docs-
-            ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-frontend-v3-lines-
       - name: Record runner capacity
-        run: node -e "const os=require('node:os');console.log(JSON.stringify({cpus:os.cpus().length,parallelism:os.availableParallelism(),memoryBytes:os.totalmem(),cpuModel:os.cpus()[0]?.model,buildJobs:process.env.CARGO_BUILD_JOBS,testConcurrency:6}))"
+        run: node -e "const os=require('node:os');console.log(JSON.stringify({cpus:os.cpus().length,parallelism:os.availableParallelism(),memoryBytes:os.totalmem(),cpuModel:os.cpus()[0]?.model,testConcurrency:6}))"
       - name: Select native shell fixture environment
         shell: bash
         run: echo "SHELL=/bin/zsh" >> "$GITHUB_ENV"
       - run: pnpm install --frozen-lockfile
       - run: /usr/bin/time -l pnpm build:terminal
       - run: /usr/bin/time -l pnpm build:terminal --script-only --notice-mode developer
-      - name: Check delivery policy before expensive builds
-        working-directory: .
-        run: python3 -m unittest scripts.test_project_quality scripts.test_project_mutation scripts.test_memory_self_smoke -v
-      - name: Generate native schemas and verify ordinary Rust documentation tests
-        run: /usr/bin/time -l cargo test --doc --manifest-path src-tauri/Cargo.toml --locked -- --test-threads=2
-      - run: /usr/bin/time -l pnpm test:coverage
-      - name: Verify loopback fixtures avoid DNS
-        run: python3 -m unittest discover -s ../../scripts -p test_loopback_fixtures.py
       - run: /usr/bin/time -l pnpm build
       - name: Verify frontend renders in native WebKit
         run: /usr/bin/time -l python3 ../../scripts/webkit-memory-smoke.py
-      - name: Verify asynchronous WebKit startup regression
-        run: python3 -m unittest discover -s ../../scripts -p test_webkit_memory_smoke.py
-      - name: Verify lifecycle validation protocol
-        run: python3 -m unittest discover -s ../../scripts -p test_background_smoke.py
-      - name: Verify macOS release workflow without signing or uploading
-        run: python3 -m unittest discover -s ../../scripts -p test_macos_release.py
+      - name: Run and audit the complete Python suite on macOS
+        working-directory: .
+        run: python3 -m scripts.ci_python_suite
+      - run: /usr/bin/time -l pnpm test:coverage
 
   native:
     needs: [plan]
@@ -140,6 +112,10 @@ jobs:
         working-directory: apps/desktop
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          components: rustfmt
+      - run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
       - uses: pnpm/action-setup@v4
         with:
           version: 10
@@ -151,15 +127,30 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - uses: dtolnay/rust-toolchain@1.98.1
-        with:
-          components: rustfmt, clippy
       # Seed tags before restore: legacy partial caches omit them. Keep cache
       # paths/keys unchanged so this repair does not invalidate dependency caches.
       - name: Initialize empty owned Rust cache directories
         run: python3 ../../scripts/native-coverage.py --prepare-cache src-tauri/target src-tauri/target/coverage
       - name: Restore Rust compilation cache
+        id: native-cache
         uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            apps/desktop/src-tauri/target/coverage/debug/deps
+            apps/desktop/src-tauri/target/coverage/debug/build
+            apps/desktop/src-tauri/target/coverage/debug/.fingerprint
+            apps/desktop/src-tauri/target/coverage/debug/incremental
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-native-v3-lines-coverage-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock', 'apps/desktop/src-tauri/Cargo.toml', '.cargo/config.toml', 'apps/desktop/src-tauri/.cargo/config.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-native-v3-lines-coverage-
+      # Cache versions include paths. Use the old path set only to seed a missing coverage cache.
+      - name: Restore legacy combined Rust cache
+        if: steps.native-cache.outputs.cache-hit == ''
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry/index
@@ -174,33 +165,42 @@ jobs:
             apps/desktop/src-tauri/target/coverage/debug/build
             apps/desktop/src-tauri/target/coverage/debug/.fingerprint
             apps/desktop/src-tauri/target/coverage/debug/incremental
-          key: ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-native-v3-lines-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock', 'apps/desktop/src-tauri/Cargo.toml', '.cargo/config.toml', 'apps/desktop/src-tauri/.cargo/config.toml') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-native-v3-lines-docs-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock', 'apps/desktop/src-tauri/Cargo.toml', '.cargo/config.toml', 'apps/desktop/src-tauri/.cargo/config.toml') }}
           restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-native-v3-lines-docs-
             ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-native-v3-lines-
       - name: Record runner capacity
-        run: node -e "const os=require('node:os');console.log(JSON.stringify({cpus:os.cpus().length,parallelism:os.availableParallelism(),memoryBytes:os.totalmem(),cpuModel:os.cpus()[0]?.model,buildJobs:process.env.CARGO_BUILD_JOBS,worktreeTestThreads:1,remainingTestThreads:5,testProcesses:2}))"
+        run: node -e "const os=require('node:os');console.log(JSON.stringify({cpus:os.cpus().length,parallelism:os.availableParallelism(),memoryBytes:os.totalmem(),cpuModel:os.cpus()[0]?.model,buildJobs:process.env.CARGO_BUILD_JOBS,worktreeTestThreads:1,remainingTestThreads:5,testProcesses:1}))"
       - name: Select native shell fixture environment
         shell: bash
         run: echo "SHELL=/bin/zsh" >> "$GITHUB_ENV"
       - run: pnpm install --frozen-lockfile
       - run: /usr/bin/time -l pnpm build:terminal
       - run: /usr/bin/time -l pnpm build:terminal --script-only --notice-mode developer
-      - run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
-      - run: /usr/bin/time -l cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
-      - name: Restore pinned coverage tool
-        id: coverage-tool
-        uses: actions/cache@v4
-        with:
-          path: ~/.cargo/bin/cargo-llvm-cov
-          key: ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-cargo-llvm-cov-0.9.1
       - name: Install LLVM tools
         run: rustup component add llvm-tools-preview
-      - name: Install pinned coverage tool on cache miss
-        if: steps.coverage-tool.outputs.cache-hit != 'true'
-        run: cargo install cargo-llvm-cov --version 0.9.1 --locked
+      - name: Install verified coverage tool
+        shell: bash
+        run: |
+          archive="$(mktemp "$RUNNER_TEMP/cargo-llvm-cov.XXXXXX")"
+          trap 'rm -f "$archive"' EXIT
+          install_root="$RUNNER_TEMP/yam-coverage"
+          if curl --fail --silent --show-error --location --retry 1 --retry-max-time 16 --connect-timeout 8 --max-time 15 \
+            --proto '=https' --proto-redir '=https' --output "$archive" \
+            https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.9.1/cargo-llvm-cov-aarch64-apple-darwin.tar.gz; then
+            printf '%s  %s\n' '7e821a6c90c0884f79f759f5d9be50799ade67bb82515186d922f26032ef43b8' "$archive" | shasum -a 256 --check
+            mkdir -p "$install_root/bin"
+            tar -xzf "$archive" -C "$install_root/bin" cargo-llvm-cov
+          else
+            echo "::warning::Coverage binary download failed, compiling the pinned version from source"
+            cargo install cargo-llvm-cov --version 0.9.1 --locked --root "$install_root"
+          fi
+          printf '%s\n' "$install_root/bin" >> "$GITHUB_PATH"
       - name: Verify coverage tool version
-        run: test "$(cargo llvm-cov --version)" = "cargo-llvm-cov 0.9.1"
-      - name: Compile native tests once, run isolated groups in parallel and enforce coverage
+        run: |
+          test "$(command -v cargo-llvm-cov)" = "$RUNNER_TEMP/yam-coverage/bin/cargo-llvm-cov"
+          test "$(cargo llvm-cov --version)" = "cargo-llvm-cov 0.9.1"
+      - name: Compile native tests once, run isolated groups and enforce coverage
         env:
           CARGO_BUILD_JOBS: 2
         run: /usr/bin/time -l python3 ../../scripts/native-coverage.py
@@ -208,8 +208,8 @@ jobs:
         run: python3 ../../scripts/memory-self-smoke.py
 
   package:
-    needs: [plan, frontend, native]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.route == 'full' && needs.frontend.result == 'success' && needs.native.result == 'success' }}
+    needs: [plan]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.route == 'full' }}
     timeout-minutes: 45
     runs-on: macos-26
     defaults:
@@ -247,8 +247,10 @@ jobs:
             apps/desktop/src-tauri/target/debug/build
             apps/desktop/src-tauri/target/debug/.fingerprint
             apps/desktop/src-tauri/target/debug/incremental
-          key: ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-package-v3-lines-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock', 'apps/desktop/src-tauri/Cargo.toml', '.cargo/config.toml', 'apps/desktop/src-tauri/.cargo/config.toml') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-package-v3-lines-clippy-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock', 'apps/desktop/src-tauri/Cargo.toml', '.cargo/config.toml', 'apps/desktop/src-tauri/.cargo/config.toml') }}
           restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-package-v3-lines-clippy-
+            ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-package-v3-lines-docs-
             ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-package-v3-lines-
             ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-frontend-v3-lines-
       - name: Record runner capacity
@@ -263,6 +265,16 @@ jobs:
         env:
           CARGO_LOG: cargo::core::compiler::fingerprint=info
         run: /usr/bin/time -l pnpm tauri build --debug --bundles app --config src-tauri/target/ci-validation.json
+      - name: Generate native schemas and verify ordinary Rust documentation tests
+        run: |
+          unset TAURI_CONFIG
+          /usr/bin/time -l cargo test --doc --manifest-path src-tauri/Cargo.toml --locked -- --test-threads=2
+      - name: Verify the generated native permission schema
+        run: pnpm test:native-schema
+      - name: Verify ordinary Rust linting with Clippy
+        run: |
+          unset TAURI_CONFIG
+          /usr/bin/time -l cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
       - name: Validate actual background process lifecycle
         run: python3 ../../scripts/background-platform-smoke.py --desktop --executable "src-tauri/target/debug/bundle/macos/YAM.app/Contents/MacOS/yam-desktop" --identifier com.yam.platform-validation
       - name: Sign and archive macOS test package
@@ -278,18 +290,21 @@ jobs:
           retention-days: 7
 
   desktop:
-    needs: [plan, quick, frontend, native, package]
+    needs: [plan, linux-pty, frontend, native, package]
     if: ${{ always() }}
     timeout-minutes: 2
-    runs-on: macos-26
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - name: Require every check selected by the impact plan
         env:
           ROUTE: ${{ needs.plan.outputs.route }}
-          EXERCISE_QUICK: ${{ needs.plan.outputs.exercise_quick }}
+          PREVIOUS_RUN: ${{ needs.plan.outputs.previous_run }}
           PLAN_RESULT: ${{ needs.plan.result }}
-          QUICK_RESULT: ${{ needs.quick.result }}
+          LINUX_PTY_RESULT: ${{ needs.linux-pty.result }}
           FRONTEND_RESULT: ${{ needs.frontend.result }}
           NATIVE_RESULT: ${{ needs.native.result }}
           PACKAGE_RESULT: ${{ needs.package.result }}
