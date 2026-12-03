@@ -65,10 +65,15 @@ test('CI pins a supported Python before checksum-bound runtime preparation',()=>
  }
 });
 
-test('CI uses the validated Rust toolchain while retaining strict platform linting',()=>{
+test('CI runs strict ordinary Rust linting once in parallel packaging after resources are ready',()=>{
  const workflow=readFileSync(new URL('.github/workflows/ci.yml',root),'utf8');
- assert.match(workflow,/uses: dtolnay\/rust-toolchain@1\.98\.1/);
- assert.match(workflow,/cargo clippy --manifest-path src-tauri\/Cargo.toml --all-targets -- -D warnings/);
+ const packaged=ciJob('package');
+ assert.match(packaged,/uses: dtolnay\/rust-toolchain@1\.98\.1\n\s+with:\n\s+components: [^\n]*\bclippy\b/);
+ const lint=packaged.search(/run: \|\n[ ]+unset TAURI_CONFIG\n[ ]+\/usr\/bin\/time -l cargo clippy --manifest-path src-tauri\/Cargo.toml --locked --all-targets -- -D warnings\n/);
+ const build=packaged.indexOf('pnpm tauri build');
+ const lifecycle=packaged.indexOf('background-platform-smoke.py --desktop');
+ assert.ok(build>=0&&lint>build&&lifecycle>lint,'lint uses the bundle build resources in ordinary configuration and blocks lifecycle validation on failure');
+ assert.equal(workflow.match(/\bcargo clippy\b/g)?.length,1);
  assert.doesNotMatch(workflow,/RUSTFLAGS:.*allow|clippy.*-A /);
 });
 
@@ -150,12 +155,12 @@ test('desktop always validates the selected route and all corresponding job resu
  for(const name of ['plan','quick','frontend','native','package','desktop'])assert.doesNotMatch(ciJob(name),/continue-on-error: true/);
  assert.ok(ciJob('package').includes('name: yam-test-package-macos-${{ github.run_attempt }}'));
 });
-test('native coverage runs the full suite once with ordinary cfg semantics and preserves normal linting',()=>{
+test('native coverage runs the full suite once with ordinary cfg semantics',()=>{
  const native=ciJob('native');
  assert.equal(native.match(/run: \/usr\/bin\/time -l python3 ..\/..\/scripts\/native-coverage.py/g)?.length,1);
  assert.match(ciJob('plan'),/python3 -m unittest scripts.test_native_coverage -v/);
  assert.doesNotMatch(native,/run: (?:\/usr\/bin\/time -l )?cargo test\b(?! --doc\b)|--no-run|--no-clean|--ignore-filename-regex|--exclude|--lib\b|--test-name-pattern/);
- assert.match(native,/cargo clippy --manifest-path src-tauri\/Cargo.toml --all-targets -- -D warnings/);
+ assert.doesNotMatch(native,/\bclippy\b/);
  const workflow=readFileSync(new URL('.github/workflows/ci.yml',root),'utf8');
  assert.equal(workflow.match(/cargo test --doc\b/g)?.length,1,'ordinary doctests must run once before the package gate');
  const format=native.indexOf('cargo fmt --manifest-path');
@@ -167,7 +172,7 @@ test('both CI workers prepare terminal resources before verification',()=>{
   for(const command of ['pnpm install --frozen-lockfile','pnpm build:terminal','pnpm build:terminal --script-only --notice-mode developer'])assert.ok(job.includes(command),`${name}: ${command}`);
   assert.equal(job.match(/- run: \/usr\/bin\/time -l pnpm build:terminal\r?\n/g)?.length,1);
   assert.equal(job.match(/- run: \/usr\/bin\/time -l pnpm build:terminal --script-only --notice-mode developer\r?\n/g)?.length,1);
-  assert.ok(job.indexOf('pnpm build:terminal --script-only')<job.indexOf(name==='frontend'?'pnpm build\n':'cargo clippy'));
+  assert.ok(job.indexOf('pnpm build:terminal --script-only')<job.indexOf(name==='frontend'?'pnpm build\n':'python3 ../../scripts/native-coverage.py\n'));
  }
  const native=ciJob('native');
  assert.match(native,/target\/coverage\/debug\/deps/);

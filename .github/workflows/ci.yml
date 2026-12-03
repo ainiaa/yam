@@ -117,7 +117,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.1
         with:
-          components: rustfmt, clippy
+          components: rustfmt
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
       - uses: pnpm/action-setup@v4
         with:
@@ -183,7 +183,6 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: /usr/bin/time -l pnpm build:terminal
       - run: /usr/bin/time -l pnpm build:terminal --script-only --notice-mode developer
-      - run: /usr/bin/time -l cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
       - name: Install LLVM tools
         run: rustup component add llvm-tools-preview
       - name: Install verified coverage tool
@@ -277,6 +276,10 @@ jobs:
           /usr/bin/time -l cargo test --doc --manifest-path src-tauri/Cargo.toml --locked -- --test-threads=2
       - name: Verify the generated native permission schema
         run: pnpm test:native-schema
+      - name: Verify ordinary Rust linting with Clippy
+        run: |
+          unset TAURI_CONFIG
+          /usr/bin/time -l cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
       - name: Validate actual background process lifecycle
         run: python3 ../../scripts/background-platform-smoke.py --desktop --executable "src-tauri/target/debug/bundle/macos/YAM.app/Contents/MacOS/yam-desktop" --identifier com.yam.platform-validation
       - name: Sign and archive macOS test package
