@@ -11,14 +11,17 @@ class RuntimeTests(unittest.TestCase):
   workflow=(root/'.github/workflows/ci.yml').read_text()
   build='pnpm build:terminal --script-only --notice-mode developer'
   jobs = {
-   'frontend': ('native', 'cargo test --doc --manifest-path'),
-   'native': ('package', 'cargo clippy --manifest-path'),
+   'frontend': ('native', 'python3 -m scripts.ci_python_suite'),
+   'native': ('package', 'python3 ../../scripts/native-coverage.py\n'),
   }
-  for job,(following,cargo) in jobs.items():
+  for job,(following,verify) in jobs.items():
    with self.subTest(job=job):
     steps=workflow.split(f'\n  {job}:\n',1)[1].split(f'\n  {following}:\n',1)[0]
     self.assertLess(steps.index('pnpm build:terminal\n'),steps.index(build))
-    self.assertLess(steps.index(build),steps.index(cargo))
+    self.assertLess(steps.index(build),steps.index(verify))
+  package=workflow.split('\n  package:\n',1)[1].split('\n  desktop:\n',1)[0]
+  self.assertLess(package.index('pnpm tauri build'),package.index('cargo test --doc --manifest-path'))
+  self.assertLess(package.index('pnpm tauri build'),package.index('cargo clippy --manifest-path'))
   config=json.loads((root/'apps/desktop/src-tauri/tauri.conf.json').read_text())
   self.assertIn('target/terminal-runtime/yam-terminal.cjs',config['bundle']['resources'])
   self.assertTrue(any('DEVELOPER-INCOMPLETE-NOTICES' in resource for resource in config['bundle']['resources']))
