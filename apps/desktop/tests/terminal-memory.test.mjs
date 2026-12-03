@@ -117,10 +117,35 @@ test('ordinary PTY print fragments may continue at an already synchronized nonze
  const h=fixture();h.view.instance.buffer.active.cursorX=35;const part=h.chunk(' 中文🙂\r\n');assert.equal(h.append(h.view,'s',part),true);h.complete();await new Promise(setImmediate);assert.equal(h.view.cursor,part.end_offset);assert.deepEqual(h.writes,[part.data]);
 });
 
+// Check incomplete output on the active screen and recheck retained history at line boundaries.
+function assertTerminalScene(visible,owner,fragment){
+ const options=fragment.endsWith('\r\n')?undefined:{scrollback:0};
+ assert.equal(visible.serialize(options),owner.serialize(options));
+}
+
+test('scene checks catch active-screen divergence immediately and older history at a line boundary',async()=>{
+ const owner=new headless.Terminal({cols:16,rows:2,scrollback:6,allowProposedApi:true});
+ const renderer=new headless.Terminal({cols:16,rows:2,scrollback:6,allowProposedApi:true});
+ const source=new serialize.SerializeAddon(),visible=new serialize.SerializeAddon();
+ owner.loadAddon(source);renderer.loadAddon(visible);
+ try{
+  await write(owner,'old line\r\nscreen\r\npartial');
+  await write(renderer,'bad line\r\nscreen\r\npartial');
+  assert.ok(owner.buffer.active.baseY>0);
+  assert.doesNotThrow(()=>assertTerminalScene(visible,source,'partial'));
+  await write(owner,'\r\n');
+  await write(renderer,'\r\n');
+  assert.throws(()=>assertTerminalScene(visible,source,'\r\n'),{code:'ERR_ASSERTION'});
+  await write(renderer,'!');
+  assert.throws(()=>assertTerminalScene(visible,source,'!'),{code:'ERR_ASSERTION'});
+ }finally{owner.dispose();renderer.dispose();}
+});
+
 test('fragmented text, combining characters, ZWJ and pending wrap preserve the exact owner scene',async()=>{
  const owner=new headless.Terminal({cols:100,rows:24,scrollback:2000,allowProposedApi:true}),renderer=new headless.Terminal({cols:100,rows:24,scrollback:2000,allowProposedApi:true,convertEol:true}),addon=new serialize.SerializeAddon(),visible=new serialize.SerializeAddon();owner.loadAddon(addon);renderer.loadAddon(visible);
  try{await write(owner,Buffer.from('\x1b[38;2;20;180;90;48;5;17;4m'+Array.from({length:2200},(_,i)=>`初始🙂 ${i}\r\n`).join('')));const p=service.projection(owner,addon);assert.equal(p.plain_append,true);await applyTerminalFrame(renderer,{projection:{version:1,instance:'a'.repeat(64),session:'s',terminal_version:'6.0.0',serialize_version:'0.14.0',revision:1,...p},end_offset:100,status:'running'},'s');renderer.hasSelection=()=>false;const buffer=renderer._core._inputHandler._activeBuffer,h=fixture(renderer);
-  for(let i=0;i<35;i++)for(const data of ['x'.repeat(100),'中','文 e','\u0301 👩','‍','💻',` ${i} 中文🙂\r\n`]){await write(owner,Buffer.from(data));assert.equal(h.append(h.view,'s',h.chunk(data)),true,JSON.stringify(data));await h.view.parsing;await new Promise(setImmediate);assert.equal(visible.serialize(),addon.serialize());assert.equal(renderer.buffer.active.cursorX,owner.buffer.active.cursorX);}
+  assert.equal(visible.serialize(),addon.serialize());
+  for(let i=0;i<35;i++)for(const data of ['x'.repeat(100),'中','文 e','\u0301 👩','‍','💻',` ${i} 中文🙂\r\n`]){await write(owner,Buffer.from(data));assert.equal(h.append(h.view,'s',h.chunk(data)),true,JSON.stringify(data));await h.view.parsing;await new Promise(setImmediate);assertTerminalScene(visible,addon,data);assert.equal(renderer.buffer.active.cursorX,owner.buffer.active.cursorX);}
   assert.equal(renderer._core._inputHandler._activeBuffer,buffer);assert.equal(renderer.buffer.active.length,2024);assert.equal(renderer.buffer.active.viewportY,owner.buffer.active.viewportY);
  }finally{owner.dispose();renderer.dispose();}
 });
@@ -229,8 +254,9 @@ test('SGR output preserves real owner attributes, wrap, held viewport and active
   const h=await heldSearchFixture();try{
    if(!searching){h.controller.close();h.view.find=undefined;}
    const buffer=h.renderer._core._inputHandler._activeBuffer;
+   assert.equal(h.visible.serialize(),h.sourceAddon.serialize());
    for(let i=0;i<25;i++)for(const data of [`\x1b[38;2;${i};180;90;48;5;17;4m`,'中'.repeat(50),'文 e\u0301 👩‍💻',` new ${i}\x1b[0m\r\n`]){
-    await write(h.owner,Buffer.from(data));assert.equal(h.append(h.view,'s',h.chunk(data)),true,JSON.stringify(data));await h.drain();assert.equal(h.view.dirty,false);assert.equal(h.renderer.buffer.active.cursorX,h.owner.buffer.active.cursorX);assert.equal(h.renderer.buffer.active.viewportY,h.owner.buffer.active.viewportY);assert.equal(h.visible.serialize(),h.sourceAddon.serialize());
+    await write(h.owner,Buffer.from(data));assert.equal(h.append(h.view,'s',h.chunk(data)),true,JSON.stringify(data));await h.drain();assert.equal(h.view.dirty,false);assert.equal(h.renderer.buffer.active.cursorX,h.owner.buffer.active.cursorX);assert.equal(h.renderer.buffer.active.viewportY,h.owner.buffer.active.viewportY);assertTerminalScene(h.visible,h.sourceAddon,data);
    }
    assert.equal(h.renderer._core._inputHandler._activeBuffer,buffer);assert.equal(h.renderer.buffer.active.length,2024);if(searching)assert.equal(h.controller.state.count,26);
   }finally{h.dispose();}

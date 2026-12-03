@@ -34,11 +34,14 @@ test('frontend detects build and WebKit regressions before coverage without comp
 });
 test('native permission proof uses the freshly generated schema and still runs in the default local suite',()=>{
  const native=ciJob('native');
- const resources=native.indexOf('pnpm build:terminal --script-only');
- const doc=native.indexOf('cargo test --doc --manifest-path src-tauri/Cargo.toml --locked -- --test-threads=2');
- const proof=native.indexOf('pnpm test:native-schema');
- const coverage=native.indexOf('run: /usr/bin/time -l python3 ../../scripts/native-coverage.py');
- assert.ok(resources>=0&&doc>resources&&proof>doc&&coverage>proof);
+ const packaged=ciJob('package');
+ const build=packaged.indexOf('pnpm tauri build');
+ const ordinary=packaged.indexOf('unset TAURI_CONFIG');
+ const doc=packaged.indexOf('cargo test --doc --manifest-path src-tauri/Cargo.toml --locked -- --test-threads=2');
+ const proof=packaged.indexOf('pnpm test:native-schema');
+ const lifecycle=packaged.indexOf('background-platform-smoke.py --desktop');
+ assert.ok(build>=0&&ordinary>build&&doc>ordinary&&proof>doc&&lifecycle>proof);
+ assert.doesNotMatch(native,/cargo test --doc|pnpm test:native-schema/);
  const config=JSON.parse(readFileSync(new URL('apps/desktop/package.json',root),'utf8'));
  assert.ok(config.scripts.test.includes('tests/native/*.test.mjs'));
  assert.equal(config.scripts['test:native-schema'],'node --test tests/native/*.test.mjs');
@@ -232,10 +235,13 @@ test('CI fixes standard runner and test concurrency without changing the package
  assert.match(ciJob('package'),/CARGO_LOG: cargo::core::compiler::fingerprint=info/);
 });
 
-test('native doctest outputs can be saved while restoring the existing native cache',()=>{
+test('package saves ordinary doctest outputs and the existing native cache remains reusable',()=>{
  const native=ciJob('native');
  assert.match(native,/key: .*native-v3-lines-docs-/);
  assert.match(native,/restore-keys: \|\n\s+.*native-v3-lines-docs-\n\s+.*native-v3-lines-\n/);
+ const packaged=ciJob('package');
+ assert.match(packaged,/key: .*package-v3-lines-docs-/);
+ assert.match(packaged,/restore-keys: \|\n\s+.*package-v3-lines-docs-\n\s+.*package-v3-lines-\n/);
 });
 
 test('a total native cache miss restores only version-compatible ordinary build paths',()=>{
@@ -247,7 +253,7 @@ test('a total native cache miss restores only version-compatible ordinary build 
  assert.match(fallback,/uses: actions\/cache\/restore@v4/);
  const paths=/        with:\n          path: \|\n([\s\S]+?)          key:/;
  assert.equal(fallback.match(paths)?.[1],packaged.match(paths)?.[1]);
- assert.match(fallback,/key: .*package-v3-lines-/);
+ assert.match(fallback,/key: .*package-v3-lines-docs-/);
  assert.match(fallback,/.*frontend-v3-lines-docs-\n\s+.*frontend-v3-lines-/);
 });
 

@@ -169,8 +169,9 @@ jobs:
             apps/desktop/src-tauri/target/debug/build
             apps/desktop/src-tauri/target/debug/.fingerprint
             apps/desktop/src-tauri/target/debug/incremental
-          key: ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-package-v3-lines-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock', 'apps/desktop/src-tauri/Cargo.toml', '.cargo/config.toml', 'apps/desktop/src-tauri/.cargo/config.toml') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-package-v3-lines-docs-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock', 'apps/desktop/src-tauri/Cargo.toml', '.cargo/config.toml', 'apps/desktop/src-tauri/.cargo/config.toml') }}
           restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-package-v3-lines-docs-
             ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-package-v3-lines-
             ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-frontend-v3-lines-docs-
             ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-frontend-v3-lines-
@@ -183,10 +184,6 @@ jobs:
       - run: /usr/bin/time -l pnpm build:terminal
       - run: /usr/bin/time -l pnpm build:terminal --script-only --notice-mode developer
       - run: /usr/bin/time -l cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
-      - name: Generate native schemas and verify ordinary Rust documentation tests
-        run: /usr/bin/time -l cargo test --doc --manifest-path src-tauri/Cargo.toml --locked -- --test-threads=2
-      - name: Verify the generated native permission schema
-        run: pnpm test:native-schema
       - name: Install LLVM tools
         run: rustup component add llvm-tools-preview
       - name: Install verified coverage tool
@@ -257,8 +254,9 @@ jobs:
             apps/desktop/src-tauri/target/debug/build
             apps/desktop/src-tauri/target/debug/.fingerprint
             apps/desktop/src-tauri/target/debug/incremental
-          key: ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-package-v3-lines-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock', 'apps/desktop/src-tauri/Cargo.toml', '.cargo/config.toml', 'apps/desktop/src-tauri/.cargo/config.toml') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-package-v3-lines-docs-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock', 'apps/desktop/src-tauri/Cargo.toml', '.cargo/config.toml', 'apps/desktop/src-tauri/.cargo/config.toml') }}
           restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-package-v3-lines-docs-
             ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-package-v3-lines-
             ${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-frontend-v3-lines-
       - name: Record runner capacity
@@ -273,6 +271,12 @@ jobs:
         env:
           CARGO_LOG: cargo::core::compiler::fingerprint=info
         run: /usr/bin/time -l pnpm tauri build --debug --bundles app --config src-tauri/target/ci-validation.json
+      - name: Generate native schemas and verify ordinary Rust documentation tests
+        run: |
+          unset TAURI_CONFIG
+          /usr/bin/time -l cargo test --doc --manifest-path src-tauri/Cargo.toml --locked -- --test-threads=2
+      - name: Verify the generated native permission schema
+        run: pnpm test:native-schema
       - name: Validate actual background process lifecycle
         run: python3 ../../scripts/background-platform-smoke.py --desktop --executable "src-tauri/target/debug/bundle/macos/YAM.app/Contents/MacOS/yam-desktop" --identifier com.yam.platform-validation
       - name: Sign and archive macOS test package
